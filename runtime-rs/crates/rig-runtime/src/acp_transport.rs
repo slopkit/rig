@@ -185,7 +185,7 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     // the offered one and set it on the `101` response (see
     // `select_subprotocol`).
     let protocol = negotiated_subprotocol(request.headers());
-    if crate::authorized_admin(&state, request.headers()) {
+    if crate::auth::authorized_admin(&state, request.headers()) {
         return select_subprotocol(next.run(request).await, protocol.as_deref());
     }
     if !wants_upgrade(request.headers()) {
@@ -274,8 +274,8 @@ impl HttpRouters {
 /// that token's router ([`HttpRouters`]) under the scope a WebSocket upgrade
 /// with the same token gets ([`token_scope`]).
 async fn http_scoped(state: &AppState, request: Request) -> Response {
-    let presented = crate::presented_credential(request.headers()).or_else(|| {
-        crate::query_credential(request.uri().query().unwrap_or("")).map(str::to_string)
+    let presented = crate::auth::presented_credential(request.headers()).or_else(|| {
+        crate::auth::query_credential(request.uri().query().unwrap_or("")).map(str::to_string)
     });
     let Some(presented) = presented else {
         return crate::reject::unauthorized();
@@ -353,7 +353,7 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
     }
     // A non-administrative bearer (`rig acp` sends the runner's token as the
     // header) or cookie. One that cannot reach ACP leaves the query to decide.
-    if let Some(scope) = crate::presented_credential(headers)
+    if let Some(scope) = crate::auth::presented_credential(headers)
         .as_deref()
         .and_then(|token| session_scope(tokens, token))
     {
@@ -361,7 +361,7 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
     }
     // The `?access_token=`/`?token=` scan is `query_credential`'s job; this
     // surface only decides what an offered token has to carry.
-    crate::query_credential(query).and_then(|token| session_scope(tokens, token))
+    crate::auth::query_credential(query).and_then(|token| session_scope(tokens, token))
 }
 
 fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {
@@ -471,8 +471,12 @@ fn check_scope(
     let Some(allowed) = allowed else {
         return Ok(());
     };
-    let own =
-        resolved.is_some_and(|record| record.id == allowed) || requested.to_string() == allowed;
+    // The record the request resolves to decides: a session named like the
+    // bound id is still another session.
+    let own = match resolved {
+        Some(record) => record.id == allowed,
+        None => requested.to_string() == allowed,
+    };
     if own {
         Ok(())
     } else {
@@ -678,6 +682,14 @@ fn build_agent(
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
                 let (workdir, cwd) = session_target(&req, &rig)?;
+                if matches!(workdir, Some(WorkdirSpec::Host { .. })) {
+                    let administrative = caller.as_ref().is_none_or(Token::is_administrative);
+                    if let Some(reason) =
+                        rig_runtime_core::session_ns::host_workdir_refusal(administrative)
+                    {
+                        return Err(invalid_params(reason));
+                    }
+                }
                 let backend = rig.backend.clone().unwrap_or_else(|| "nix".to_string());
                 let id = uuid::Uuid::new_v4().to_string();
                 if let (Some(token), Some(agent)) = (caller.as_ref(), rig.agent.as_deref()) {
@@ -687,6 +699,13 @@ fn build_agent(
                         )));
                     }
                 }
+                registry
+                    .claim_workdir(
+                        workdir.as_ref(),
+                        &id,
+                        caller.as_ref().and_then(Token::tenant).as_deref(),
+                    )
+                    .map_err(|err| invalid_params(err.message))?;
                 let bag = caller_bag(&new_tokens, caller.as_ref())?;
                 let Some(agent) = rig.agent.clone() else {
                     // No agent: the client picks one from the `model` option.
@@ -936,11 +955,15 @@ fn build_agent(
                     .cwd
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned());
+                // A session token lists its own session only, and a connection
+                // that has not authorized yet lists nothing.
+                let allowed = allowed_session(&list_scope)?;
                 let caller = caller_of(&list_scope);
                 let sessions: Vec<SessionRecord> = list_registry
                     .list()
                     .map_err(|err| internal_error(err.message))?
                     .into_iter()
+                    .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
                     .filter(|record| caller.as_ref().is_none_or(|token| reaches(token, record)))
                     .collect();
                 responder.respond(ListSessionsResponse::new(list_infos(
@@ -1403,6 +1426,7 @@ fn new_session_spec(
         home_seed: None,
         bag: None,
         creator_token: None,
+        trigger_key: None,
     }
 }
 
@@ -1631,14 +1655,17 @@ fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
         }),
     );
     let workdir = std::path::Path::new(&fs.workdir_host_path);
-    if let Ok(status) = session_git::git_status(workdir) {
+    let user = rig_runtime_core::session_ns::session_identity(fs)
+        .ok()
+        .flatten();
+    if let Ok(status) = session_git::git_status(workdir, user) {
         send_ext(
             cx,
             "_rig/git_status",
             json!({"sessionId": session.id, "status": status}),
         );
     }
-    if let Ok(diff) = session_git::git_diff(workdir, None) {
+    if let Ok(diff) = session_git::git_diff(workdir, user, None) {
         send_ext(
             cx,
             "_rig/file_diff",
@@ -1700,12 +1727,12 @@ async fn run_prompt_turn(
     let mut cancelled = Box::pin(cancellation.cancelled());
 
     enum Outcome {
-        Done(HarnessRunResult),
+        Done(Box<HarnessRunResult>),
         Cancelled,
     }
     let outcome = loop {
         tokio::select! {
-            result = &mut turn => break Outcome::Done(result),
+            result = &mut turn => break Outcome::Done(Box::new(result)),
             res = cancel_rx.changed(), if cancel_open => {
                 match res {
                     Ok(()) => {
@@ -1770,14 +1797,22 @@ async fn run_prompt_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router;
+    use crate::test_support::{acp_answer, acp_post, call, delete, mint_jwt, put, test_state};
     use agent_client_protocol::{Channel, JsonRpcMessage, RawJsonRpcMessage, TransportFrame};
+    use axum::body::Body;
+    use axum::http::header;
     use axum::http::header::HeaderValue;
+    use axum::http::Request;
+    use axum::http::StatusCode;
     use futures_util::StreamExt as _;
     use rig_runtime_core::acp::AcpBridge;
     use rig_runtime_core::session::SessionWork;
     use rig_runtime_core::session_logs::SessionLogStore;
     use rig_runtime_core::session_turn::enqueue_session_turn;
     use rig_runtime_core::store::SessionStore;
+    use serde_json::json;
+    use tower::ServiceExt;
 
     /// Run two prompts through the real turn machinery, the way the prompt
     /// handler does, each one streaming its chunks as it produces them.
@@ -1896,7 +1931,7 @@ mod tests {
     fn session_new_maps_cwd_to_the_guest_workdir() {
         // Not `tempfile`: /tmp is reserved inside the sandbox (it is a tmpfs),
         // so a project there is refused by design.
-        let home = std::env::var("HOME").expect("HOME");
+        let home = rig_core::core::env::var("HOME").expect("HOME");
         let cwd =
             std::path::Path::new(&home).join(format!("rig-acp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&cwd).expect("project dir");
@@ -2046,7 +2081,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_replays_the_same_sequence_from_the_store() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::tempdir().expect("tempdir");
         let store = SessionStore::open(dir.path()).expect("store");
         let bridge = AcpBridge::new(SessionLogStore::new(1024));
         bridge.set_store(store.clone());
@@ -2347,7 +2382,7 @@ mod tests {
     /// prompt exactly like the id, because the client keeps speaking the name.
     #[test]
     fn a_session_name_resolves_like_an_id() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::tempdir().expect("tempdir");
         let registry = SessionRegistry::new(
             dir.path(),
             dir.path(),
@@ -2609,7 +2644,7 @@ mod tests {
     #[tokio::test]
     async fn an_editor_opens_an_unbound_session_and_cannot_prompt_it() {
         // The only test in this crate that sets `RIG_USER_CONFIG`.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::tempdir().expect("tempdir");
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[acp]\nagents = [\"echo\", \"deepwriter\"]\n").unwrap();
         std::env::set_var("RIG_USER_CONFIG", &config);
@@ -2801,7 +2836,7 @@ mod tests {
                     "mcpServers": [],
                     "_meta": {"rig": {
                         "agent": "deepwriter",
-                        "workdir": {"kind": "persistent", "name": "project"},
+                        "workdir": {"kind": "persistent", "name": "jwt-project"},
                     }},
                 }),
             )
@@ -2817,7 +2852,7 @@ mod tests {
                 json!({
                     "cwd": "/home/dev/project",
                     "mcpServers": [],
-                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}},
+                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "jwt-project"}}},
                 }),
             )
             .await;
@@ -2896,7 +2931,7 @@ mod tests {
             "_meta": {"rig": {
                 "agent": "echo",
                 "name": "memory-ask-shared",
-                "workdir": {"kind": "persistent", "name": "project"},
+                "workdir": {"kind": "persistent", "name": "jwt-project"},
             }},
         });
         let named = wire.call("session/new", named_new.clone()).await;
@@ -3006,5 +3041,116 @@ mod tests {
             "a prompt still queued behind it stops too, instead of running after the editor moved on"
         );
         assert!(!*other.borrow(), "another session is untouched");
+    }
+
+    /// The HTTP transport of `/v1/acp` takes the tokens the WebSocket takes,
+    /// under the same rules, and keeps a token's connections to that token.
+    #[tokio::test]
+    async fn a_jwt_drives_acp_over_http_under_the_websocket_rules() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) = mint_jwt(
+            &state,
+            json!({"label": "editor", "scopes": ["acp", "session:create"], "agents": ["echo"]}),
+        )
+        .await;
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}});
+
+        // No credential, or one without `acp`: refused.
+        let anonymous = Request::builder()
+            .method("POST")
+            .uri("/v1/acp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(initialize.to_string()))
+            .unwrap();
+        let (status, _) = call(state.clone(), anonymous).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (no_acp, _) = mint_jwt(&state, json!({"scopes": ["session:create"]})).await;
+        let (status, _) = call(state.clone(), acp_post(&no_acp, None, initialize.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let response = router(state.clone())
+            .oneshot(acp_post(&token, None, initialize.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let connection = response.headers()["acp-connection-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.acp_http.len(), 1, "one router for the token");
+
+        // The token's `agents` claim holds at `session/new`, as on a WebSocket.
+        let new = |id: u64, agent: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/new", "params": {
+                "cwd": "/home/dev/project", "mcpServers": [],
+                "_meta": {"rig": {"agent": agent,
+                    "workdir": {"kind": "persistent", "name": "project"}}}}})
+        };
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&token, Some(&connection), new(2, "deepwriter")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let refused = acp_answer(&state, &token, &connection, 2).await;
+        assert_eq!(
+            refused["error"]["message"],
+            json!("this token cannot create deepwriter sessions"),
+            "{refused}"
+        );
+
+        // A session it creates is its own and carries its bag; one created
+        // without an agent waits unbound with the bag on the row.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                "global-token",
+                r#"{"value":"glpat-http"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let unbound = json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {
+            "cwd": "/home/dev/project", "mcpServers": [],
+            "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}}}});
+        call(state.clone(), acp_post(&token, Some(&connection), unbound)).await;
+        let created = acp_answer(&state, &token, &connection, 3).await;
+        let id = created["result"]["sessionId"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let record = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-http");
+
+        // Another token cannot use this token's connection.
+        let (other, _) = mint_jwt(&state, json!({"scopes": ["acp"]})).await;
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&other, Some(&connection), new(4, "echo")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Revoked, it reaches nothing, and its sessions are retired.
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&token, Some(&connection), new(5, "echo")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            state.registry.get(&id).unwrap().is_none(),
+            "unbound: deleted"
+        );
     }
 }

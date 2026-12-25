@@ -6,13 +6,18 @@
 //! creating token's bag, then the create-time `env`. Context env and fixed
 //! values sit above, where each surface builds its env.
 //!
+//! Runner-level secrets come from the manifest at the session's materialized
+//! root ([`layer_root`]), an immutable store path, never the home the agent
+//! writes. A host variable fills one only when the operator lists its name for
+//! the agent in `RIG_AGENT_RUNTIME_SECRETS` ([`runtime_env_allowed`]).
+//!
 //! A layer may declare a secret as a file
 //! (`secrets.CODEX_AUTH = { file = ".codex/auth.json"; mode = "0600"; }`).
 //! Materialize writes those to `secretFiles.json` next to `secretspec.toml`.
 //! The winning value is written to `$HOME/<file>` at start and resume and is
 //! not exported as an env var.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use rig_core::core::error::RigError;
@@ -38,11 +43,157 @@ fn default_mode() -> String {
     "0600".into()
 }
 
-/// File secrets the agent declares, by name. A missing file declares none; an
-/// unreadable one is logged and declares none.
-pub fn secret_files(home: &Path) -> BTreeMap<String, SecretFile> {
-    let path = home.join(SECRET_FILES_JSON);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+/// The operator's list of host variables a session may get:
+/// `RIG_AGENT_RUNTIME_SECRETS="KEY=NAME,NAME;KEY=NAME"`. Deploy
+/// configuration: the runtime reads it from its own environment, which no
+/// session writes.
+///
+/// A `KEY` is `[TENANT|]REPO[@sha256:<hex>]` ([`crate::session_origin`]):
+/// who created the session and where its layer was pulled from, never what
+/// the client called the agent. `label:agency|repo.slopkit.dev/agency-*`
+/// gives the names to sessions of an `agency-…` image that a token under the
+/// `agency` root created; another tenant running the same image gets none.
+/// A root runtime needs the tenant on every key and refuses bare agent
+/// names. `*` alone gives the names to every session of every tenant: a root
+/// runtime takes it only with [`RUNTIME_SECRETS_ALL_ENV`] `=1`.
+pub const RUNTIME_SECRETS_ENV: &str = "RIG_AGENT_RUNTIME_SECRETS";
+
+/// `1` lets a root runtime honour `*=` in [`RUNTIME_SECRETS_ENV`]: the names
+/// then reach every tenant's sessions.
+pub const RUNTIME_SECRETS_ALL_ENV: &str = "RIG_AGENT_RUNTIME_SECRETS_ALL_TENANTS";
+
+pub use crate::session_origin::{session_tenants, LayerOrigin};
+
+/// The tenants of `session` ([`session_tenants`]).
+pub fn tenants_of_session(session: &SessionRecord) -> Vec<String> {
+    session_tenants(
+        session.token_jti.as_deref(),
+        session.creator_token.as_deref(),
+        session.trigger_key.as_deref(),
+    )
+}
+
+/// Whether a layer-declared name may be filled from the runtime's
+/// environment for a layer of `origin`. Unset, a root runtime (shared by
+/// tenants) admits none and a runtime that is not root (one user's machine)
+/// admits every one.
+pub fn runtime_env_allowed(origin: &LayerOrigin) -> impl Fn(&str) -> bool {
+    let list = rig_core::core::env::var(RUNTIME_SECRETS_ENV).ok();
+    let all = rig_core::core::env::var(RUNTIME_SECRETS_ALL_ENV)
+        .ok()
+        .as_deref()
+        == Some("1");
+    let admitted = allowed_names(
+        list.as_deref(),
+        origin,
+        crate::session_ns::runtime_is_root(),
+        all,
+    );
+    move |name: &str| admitted.as_ref().is_none_or(|names| names.contains(name))
+}
+
+/// Refuse a [`RUNTIME_SECRETS_ENV`] a root runtime would misread: `*` without
+/// the opt-in, a key without a tenant, bare agent names, malformed keys.
+/// `main` calls it at start.
+pub fn check_runtime_secrets_config() -> Result<(), RigError> {
+    if !crate::session_ns::runtime_is_root() {
+        return Ok(());
+    }
+    let Ok(list) = rig_core::core::env::var(RUNTIME_SECRETS_ENV) else {
+        return Ok(());
+    };
+    let all = rig_core::core::env::var(RUNTIME_SECRETS_ALL_ENV)
+        .ok()
+        .as_deref()
+        == Some("1");
+    check_entries(&list, all)
+}
+
+fn check_entries(list: &str, all: bool) -> Result<(), RigError> {
+    for entry in list.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let Some((key, names)) = entry.split_once('=') else {
+            return Err(RigError::new(format!(
+                "{RUNTIME_SECRETS_ENV}: '{entry}' is not KEY=NAME,NAME"
+            )));
+        };
+        let key = key.trim();
+        if key == "*" {
+            if !all {
+                return Err(RigError::new(format!(
+                    "{RUNTIME_SECRETS_ENV}: '*' gives the names to every tenant's sessions; a root runtime takes it only with {RUNTIME_SECRETS_ALL_ENV}=1"
+                )));
+            }
+        } else {
+            crate::session_origin::OriginKey::parse(key, true)
+                .map_err(|why| RigError::new(format!("{RUNTIME_SECRETS_ENV}: {why}")))?;
+        }
+        if let Some(bad) = names
+            .split(',')
+            .map(str::trim)
+            .find(|n| !n.is_empty() && !crate::token_bags::valid_secret_name(n))
+        {
+            return Err(RigError::new(format!(
+                "{RUNTIME_SECRETS_ENV}: '{bad}' is not a variable name"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The names `list` admits for `origin`; `None` admits every name.
+fn allowed_names(
+    list: Option<&str>,
+    origin: &LayerOrigin,
+    root: bool,
+    all: bool,
+) -> Option<BTreeSet<String>> {
+    let Some(list) = list else {
+        return if root { Some(BTreeSet::new()) } else { None };
+    };
+    let mut names = BTreeSet::new();
+    for entry in list.split(';') {
+        let Some((key, listed)) = entry.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let matched = if key == "*" {
+            !root || all
+        } else {
+            crate::session_origin::OriginKey::parse(key, root)
+                .is_ok_and(|key| key.matches(origin, root))
+        };
+        if matched {
+            names.extend(
+                listed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    Some(names)
+}
+
+/// Where the session's layer manifest (`secretspec.toml`, `secretFiles.json`)
+/// lives: its materialized root. A session recorded without one falls back to
+/// its home only on a runtime that is not root; a root runtime then reads none.
+pub fn layer_root(session: &SessionRecord, home: &Path) -> Option<PathBuf> {
+    if let Some(path) = session
+        .fs
+        .as_ref()
+        .and_then(|fs| fs.materialize_path.as_ref())
+    {
+        return Some(PathBuf::from(path));
+    }
+    (!crate::session_ns::runtime_is_root()).then(|| home.to_path_buf())
+}
+
+/// File secrets the agent declares, by name, from its materialized root. A
+/// missing file declares none; an unreadable one is logged and declares none.
+pub fn secret_files(root: &Path) -> BTreeMap<String, SecretFile> {
+    let path = root.join(SECRET_FILES_JSON);
+    let Ok(text) = crate::beneath::read_home_text(root, SECRET_FILES_JSON) else {
         return BTreeMap::new();
     };
     match serde_json::from_str(&text) {
@@ -60,8 +211,12 @@ pub fn secret_files(home: &Path) -> BTreeMap<String, SecretFile> {
 /// Runner-level secrets, then the bag, then create-time env, as pairs in that
 /// order of precedence (later wins). File secrets are left out.
 pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, String)> {
-    let files = secret_files(home);
-    let mut env: Vec<(String, String)> = session_secrets_for_root(home);
+    let root = layer_root(session, home);
+    let files = root.as_deref().map(secret_files).unwrap_or_default();
+    let mut env: Vec<(String, String)> = root
+        .as_deref()
+        .map(|root| session_secrets_for_root(root, &session.agent, tenants_of_session(session)))
+        .unwrap_or_default();
     for (key, value) in session.secret_env() {
         match env.iter_mut().find(|(k, _)| *k == key) {
             Some(entry) => entry.1 = value,
@@ -69,19 +224,28 @@ pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, 
         }
     }
     env.retain(|(key, _)| !files.contains_key(key));
-    env
+    crate::harness_runner::withhold_runtime_secrets(&session.id, env)
 }
 
 /// Write every declared file secret that has a value into `home`. A secret
 /// with no value in any source is skipped; one whose path escapes the home or
 /// crosses a symlink is refused and logged by name.
 pub fn write_secret_files(session: &SessionRecord, home: &Path) {
-    let files = secret_files(home);
+    let Some(root) = layer_root(session, home) else {
+        return;
+    };
+    let files = secret_files(&root);
     if files.is_empty() {
         return;
     }
-    let mut values: BTreeMap<String, String> = session_secrets_for_root(home).into_iter().collect();
-    values.extend(session.secret_env());
+    let mut values: BTreeMap<String, String> =
+        session_secrets_for_root(&root, &session.agent, tenants_of_session(session))
+            .into_iter()
+            .collect();
+    values.extend(crate::harness_runner::withhold_runtime_secrets(
+        &session.id,
+        session.secret_env(),
+    ));
     for (name, spec) in files {
         let Some(value) = values.get(&name) else {
             continue;
@@ -241,6 +405,11 @@ impl crate::sessions::SessionRegistry {
             self.store().upsert(&record)?;
             moved.push(record.id);
         }
+        crate::workdir_claims::transfer(
+            self.data_dir(),
+            &format!("jwt:{from}"),
+            &format!("jwt:{to}"),
+        )?;
         if !moved.is_empty() {
             runtime_log(format!(
                 "token {to} replaces {from}: {} session(s) moved",
@@ -270,79 +439,33 @@ fn parse_mode(mode: &str) -> Result<u32, RigError> {
         .ok_or_else(|| RigError::new(format!("mode {mode:?} is not octal permission bits")))
 }
 
-/// `home/<file>`, refusing absolute paths, `..`, and symlinks on the way: the
-/// home is the agent's to change, and a planted link must not turn the
-/// runtime's write into one outside it.
-fn target(home: &Path, file: &str) -> Result<PathBuf, RigError> {
-    let relative = Path::new(file);
+/// Write `value` to `home/<file>` by descriptor: absolute paths and `..` are
+/// refused, parents are created, and no link on the way is followed, even one
+/// the session swaps in while the write runs. The home is the agent's to
+/// change; a planted link must not turn the runtime's write into one outside
+/// it. A link at the file itself is replaced.
+fn write_one(home: &Path, spec: &SecretFile, value: &str) -> Result<(), RigError> {
+    let mode = parse_mode(&spec.mode)?;
+    let relative = Path::new(&spec.file);
     let escapes = relative.as_os_str().is_empty()
         || relative
             .components()
             .any(|c| !matches!(c, Component::Normal(_)));
     if escapes {
         return Err(RigError::new(format!(
-            "{file:?} is not a relative path inside the home"
+            "{:?} is not a relative path inside the home",
+            spec.file
         )));
     }
-    let mut path = home.to_path_buf();
-    let components: Vec<_> = relative.components().collect();
-    for (index, component) in components.iter().enumerate() {
-        path.push(component);
-        let last = index + 1 == components.len();
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(RigError::new(format!("{file:?} crosses a symlink")));
+    let root = crate::beneath::Root::open(home)
+        .map_err(|e| RigError::new(format!("cannot open the home: {e}")))?;
+    root.write_file(relative, value.as_bytes(), mode)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                RigError::new(format!("{:?} crosses a symlink", spec.file))
             }
-            Ok(meta) if !last && !meta.is_dir() => {
-                return Err(RigError::new(format!(
-                    "{file:?}: a parent is not a directory"
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !last => {
-                std::fs::create_dir(&path)
-                    .map_err(|e| RigError::new(format!("cannot create a parent: {e}")))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(RigError::new(format!("cannot inspect a parent: {e}"))),
-        }
-    }
-    Ok(path)
-}
-
-fn write_one(home: &Path, spec: &SecretFile, value: &str) -> Result<(), RigError> {
-    use std::io::Write as _;
-    let mode = parse_mode(&spec.mode)?;
-    let path = target(home, &spec.file)?;
-    let partial = path.with_file_name(format!(
-        ".{}.rig-partial",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
-    let _ = std::fs::remove_file(&partial);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    let write = || -> std::io::Result<()> {
-        let mut file = options.open(&partial)?;
-        file.write_all(value.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // `mode` on open is filtered by the umask; set it exactly.
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        file.sync_all()?;
-        // A rename replaces whatever sits at `path`, a link included, without
-        // following it.
-        std::fs::rename(&partial, &path)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
-        RigError::new(format!("cannot write: {e}"))
-    })
+            _ => RigError::new(format!("cannot write: {e}")),
+        })
 }
 
 #[cfg(test)]
@@ -368,6 +491,216 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         record
+    }
+
+    const PIN: &str = "sha256:aaaa000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn only_listed_host_variables_reach_an_agent() {
+        use rig_core::registry::local_images::PulledFrom;
+        let pulled = |repository: &str, digest: &str, tenants: &[&str]| LayerOrigin {
+            pulls: vec![PulledFrom {
+                repository: repository.into(),
+                digests: vec![digest.into()],
+            }],
+            agent: None,
+            tenants: tenants.iter().map(|t| t.to_string()).collect(),
+        };
+        let list = format!(
+            "label:agency|repo.slopkit.dev/agency-developer=GITLAB_TOKEN, GITLAB_HOST;label:agency|repo.slopkit.dev/agency-*=SHARED;operator|repo.slopkit.dev/pinned@{PIN}=PINNED;*=ALL;echo=BARE;repo.slopkit.dev/agency-*=NO_TENANT"
+        );
+        let list = Some(list.as_str());
+        let agency = ["jwt:child", "jwt:root", "label:agency"];
+        let dev = allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/agency-developer", "sha256:x", &agency),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            dev.contains("GITLAB_TOKEN") && dev.contains("GITLAB_HOST") && dev.contains("SHARED")
+        );
+        for name in ["ALL", "BARE", "PINNED", "NO_TENANT"] {
+            assert!(!dev.contains(name), "{name}");
+        }
+        // Another tenant running the same image gets nothing: images are
+        // public, the operator's keys are not.
+        let other = allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/agency-developer", "sha256:x", &["jwt:b"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(other.is_empty(), "{other:?}");
+        // Another registry, a nested path or a near name gets nothing.
+        for repo in [
+            "evil.example/agency-developer",
+            "repo.slopkit.dev/agency-x/gitlab-only",
+        ] {
+            let names =
+                allowed_names(list, &pulled(repo, "sha256:x", &agency), true, false).unwrap();
+            assert!(names.is_empty(), "{repo}: {names:?}");
+        }
+        let near = allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/agency-developer2", "sha256:x", &agency),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!near.contains("GITLAB_TOKEN") && near.contains("SHARED"));
+        // A pin matches only its digest.
+        let op = ["operator"];
+        assert!(allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/pinned", PIN, &op),
+            true,
+            false
+        )
+        .unwrap()
+        .contains("PINNED"));
+        assert!(!allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/pinned", "sha256:bb", &op),
+            true,
+            false
+        )
+        .unwrap()
+        .contains("PINNED"));
+        // An upload or a workspace build has no pull: no name, whatever the
+        // client called the agent.
+        let spoofed = LayerOrigin {
+            tenants: agency.iter().map(|t| t.to_string()).collect(),
+            ..LayerOrigin::default()
+        };
+        assert!(allowed_names(list, &spoofed, true, false)
+            .unwrap()
+            .is_empty());
+        // `*` needs the opt-in on root; bare names and tenant-less keys only
+        // off root.
+        assert!(allowed_names(list, &spoofed, true, true)
+            .unwrap()
+            .contains("ALL"));
+        let local = LayerOrigin {
+            agent: Some("echo".into()),
+            ..LayerOrigin::default()
+        };
+        let names = allowed_names(list, &local, false, false).unwrap();
+        assert!(names.contains("BARE") && names.contains("ALL"));
+        let local_dev = allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/agency-developer", "sha256:x", &[]),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(local_dev.contains("NO_TENANT") && !local_dev.contains("SHARED"));
+        assert!(allowed_names(None, &spoofed, true, false)
+            .unwrap()
+            .is_empty());
+        assert!(allowed_names(None, &local, false, false).is_none());
+    }
+
+    #[test]
+    fn a_root_runtime_refuses_an_allowlist_any_client_could_match() {
+        assert!(check_entries(
+            &format!("operator|repo.slopkit.dev/agency-*=A;jwt:3f2a|repo.slopkit.dev/x@{PIN}=B"),
+            false
+        )
+        .is_ok());
+        // What deploy.nix sets for production.
+        let production =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../deploy.nix"))
+                .unwrap();
+        let entries: Vec<&str> = production
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("\"operator|") || l.starts_with("\"label:"))
+            .map(|l| l.trim_matches(|c| c == '"' || c == ';'))
+            .filter(|l| l.contains('=') && !l.contains(":tcp:"))
+            .collect();
+        assert!(entries.len() >= 7, "{entries:?}");
+        assert!(check_entries(&entries.join(";"), false).is_ok());
+        for bad in [
+            "*=A",
+            "echo=A",
+            "garbage",
+            "repo.slopkit.dev/agency-*=A",
+            "operator|repo.slopkit.dev/agency-x/../gitlab-only=A",
+            "operator|repo.slopkit.dev/x=NOT A NAME",
+        ] {
+            assert!(check_entries(bad, false).is_err(), "{bad}");
+        }
+        assert!(check_entries("*=A", true).is_ok());
+    }
+
+    #[test]
+    fn a_root_is_traced_back_to_the_pull_that_installed_it() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data
+            .path()
+            .join("store/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kit-agent-x");
+        let mut db = rig_core::registry::local_images::open_rig_db(data.path()).unwrap();
+        let card: rig_core::core::card::ArtifactCard = serde_json::from_value(
+            serde_json::json!({"name": "x", "tag": "latest", "kind": "agent"}),
+        )
+        .unwrap();
+        let pulled = rig_core::registry::local_images::PulledImage {
+            image: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
+            card,
+            store_path: None,
+            materialize_store_path: Some(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kit-agent-x".into(),
+            ),
+        };
+        rig_core::registry::local_images::record_pulled_image(&mut db, &pulled).unwrap();
+        // An upload of the same root under any name adds no repository.
+        let mut uploaded = pulled.clone();
+        uploaded.card.name = "y".into();
+        let _ = rig_core::registry::local_images::record_uploaded_image(
+            &mut db,
+            &uploaded,
+            "jwt:a",
+            "sha256:none",
+        );
+        let origin = LayerOrigin::of_root(&root, "spoofed", vec!["operator".into()]);
+        assert_eq!(
+            origin
+                .pulls
+                .iter()
+                .map(|p| p.repository.as_str())
+                .collect::<Vec<_>>(),
+            ["repo.slopkit.dev/x"]
+        );
+    }
+
+    #[test]
+    fn a_manifest_the_agent_writes_never_names_a_host_variable() {
+        // The home's manifest is not the layer's: a recorded materialized
+        // root wins, and it declares nothing here.
+        let home = tempfile::tempdir().unwrap();
+        let layer = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("secretspec.toml"),
+            "[project]\nname = \"x\"\nrevision = \"1.0\"\n[profiles.development]\nPATH = { description = \"x\" }\n",
+        )
+        .unwrap();
+        let mut record = session(&[], &[]);
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.path().to_string_lossy().into_owned(),
+            workdir_host_path: String::new(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.into(),
+            root_store_path: String::new(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: Some(layer.path().to_string_lossy().into_owned()),
+        });
+        let env = session_secret_env(&record, home.path());
+        assert!(env.iter().all(|(k, _)| k != "PATH"), "{env:?}");
     }
 
     #[test]
@@ -491,6 +824,7 @@ mod tests {
                     .collect(),
             }),
             creator_token: None,
+            trigger_key: None,
         }
     }
 

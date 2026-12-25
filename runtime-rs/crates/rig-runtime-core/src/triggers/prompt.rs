@@ -56,7 +56,8 @@ pub struct PromptSessionTarget {
     pub workdir: Option<WorkdirSpec>,
     pub pinned: bool,
     /// Per-session env supplied by the trigger request (e.g. the role PAT).
-    /// Applied only at create; the persisted record carries it afterwards.
+    /// Applied at create, and to an existing session whose env it changes
+    /// (`SessionRegistry::refresh_env`).
     pub env: std::collections::BTreeMap<String, String>,
     /// The secret bag of the token the trigger request carried
     /// (`Authorization: Bearer`), if any. Applied only at create: the session
@@ -65,6 +66,109 @@ pub struct PromptSessionTarget {
     /// The non-JWT, non-administrative token the request carried, recorded as
     /// the session's creator (`Token::creator_token`).
     pub creator_token: Option<String>,
+    /// The runtime token the request carried (`Authorization: Bearer`), if
+    /// any. It decides which existing sessions the trigger may reach
+    /// ([`trigger_may_reuse`]) and whether its `env` applies.
+    pub caller: Option<crate::tokens::Token>,
+    /// The trigger's key ([`trigger_key`]): what a tokenless trigger's
+    /// sessions are keyed and tenanted by.
+    pub trigger: Option<String>,
+}
+
+/// Whether a trigger's `x-kit-session-env` may set `key`. Names that make a
+/// program load code or config (`LD_*`, `NODE_OPTIONS`, `BASH_ENV`, `PATH`,
+/// `PYTHON*`, `GIT_*`), point a client somewhere else (`*_HOST`, proxies) or
+/// belong to the runtime (`RIG_*`, `KIT_RUNTIME_*`) are refused, so a trigger
+/// can hand a session credentials and settings, never code.
+pub fn trigger_env_key_allowed(key: &str) -> bool {
+    let valid = !key.is_empty()
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !key.starts_with(|c: char| c.is_ascii_digit());
+    if !valid {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    const EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "ENV",
+        "BASH_ENV",
+        "IFS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "TMPDIR",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+    ];
+    const PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "NODE_",
+        "PYTHON",
+        "PERL",
+        "RUBY",
+        "GIT_",
+        "RIG_",
+        "KIT_RUNTIME",
+        "NIX_",
+        "SSL_",
+        "CURL_",
+        "XDG_",
+        "BASH_FUNC_",
+    ];
+    const SUFFIXES: &[&str] = &["_HOST", "_PROXY"];
+    !(EXACT.contains(&upper.as_str())
+        || PREFIXES.iter().any(|p| upper.starts_with(p))
+        || SUFFIXES.iter().any(|s| upper.ends_with(s)))
+}
+
+/// The image an agent ref names, as session names and triggers compare it:
+/// `repo.slopkit.dev/agency-developer:latest` and `agency-developer` are one.
+fn agent_base(agent: &str) -> String {
+    image_name_base(agent).unwrap_or_else(|_| agent.to_string())
+}
+
+/// A trigger's identity: `<agent>:<provider>:<route>` (the agent's image
+/// name, the provider id, the route path without slashes at either end).
+pub fn trigger_key(agent: &str, provider: &str, route: &str) -> String {
+    format!(
+        "{}:{provider}:{}",
+        agent_base(agent),
+        route.trim_matches('/')
+    )
+}
+
+/// Whether a trigger for `agent` may deliver to (and refresh the env of) an
+/// existing `session`. The session must run the same agent: the provider
+/// secret is that agent's, never another's. A trigger with a runtime token
+/// reaches what that token reaches ([`crate::tokens::Token::reaches_session`]:
+/// the administrative token every session, any other the sessions it
+/// created). A trigger with only the provider secret reaches only sessions a
+/// tokenless trigger with the same key (`key`, [`trigger_key`]: agent,
+/// provider and route) created ([`SessionRecord::trigger_key`]), never one a
+/// token created.
+pub fn trigger_may_reuse(
+    session: &SessionRecord,
+    agent: &str,
+    caller: Option<&crate::tokens::Token>,
+    key: Option<&str>,
+) -> bool {
+    if agent_base(&session.agent) != agent_base(agent) {
+        return false;
+    }
+    match caller {
+        Some(token) => token.reaches_session(session),
+        None => {
+            key.is_some()
+                && session.trigger_key.as_deref() == key
+                && session.token_jti.is_none()
+                && session.creator_token.is_none()
+        }
+    }
 }
 
 pub fn default_session_name(agent: &str) -> String {
@@ -113,6 +217,8 @@ pub fn prompt_session_target(
         env: std::collections::BTreeMap::new(),
         bag: None,
         creator_token: None,
+        caller: None,
+        trigger: None,
     }
 }
 
@@ -205,21 +311,36 @@ pub async fn resolve_trigger_session(
     target: &PromptSessionTarget,
 ) -> ResolvedTriggerSession {
     let canonical = &target.session_name;
+    let caller = target.caller.as_ref();
+    let key = target.trigger.clone().unwrap_or_else(|| agent_base(agent));
+    let may_reuse =
+        |session: &SessionRecord| trigger_may_reuse(session, agent, caller, Some(key.as_str()));
 
     if target.pinned {
         if let Ok(Some(existing)) = registry.get_by_name(canonical) {
-            return settle_trigger_session(registry, existing).await;
+            if !may_reuse(&existing) {
+                // Another agent's or another caller's session: nothing of it
+                // is touched, and its name stays taken.
+                runtime_log(format!(
+                    "trigger for {agent}: session '{canonical}' is not this trigger's to reach"
+                ));
+                return ResolvedTriggerSession {
+                    status: 403,
+                    session: None,
+                };
+            }
+            return settle_trigger_session(registry, existing, target).await;
         }
         return create_trigger_session(registry, agent, target, Some(canonical.clone())).await;
     }
 
     if let Ok(Some(exact)) = registry.get_by_name(canonical) {
-        if !is_terminal(&exact) {
-            return settle_trigger_session(registry, exact).await;
+        if !is_terminal(&exact) && may_reuse(&exact) {
+            return settle_trigger_session(registry, exact, target).await;
         }
     }
-    if let Some(sibling) = pick_nato_live(registry, canonical) {
-        return settle_trigger_session(registry, sibling).await;
+    if let Some(sibling) = pick_nato_live(registry, canonical, &may_reuse) {
+        return settle_trigger_session(registry, sibling, target).await;
     }
     let taken: std::collections::HashSet<String> = registry
         .list()
@@ -231,12 +352,17 @@ pub async fn resolve_trigger_session(
     create_trigger_session(registry, agent, target, name).await
 }
 
-fn pick_nato_live(registry: &SessionRegistry, canonical: &str) -> Option<SessionRecord> {
+fn pick_nato_live(
+    registry: &SessionRegistry,
+    canonical: &str,
+    may_reuse: &dyn Fn(&SessionRecord) -> bool,
+) -> Option<SessionRecord> {
     let mut live: Vec<SessionRecord> = registry
         .list()
         .unwrap_or_default()
         .into_iter()
         .filter(|s| live_status(s.status) && s.name.is_some())
+        .filter(|s| may_reuse(s))
         .filter(|s| is_nato_sibling(canonical, s.name.as_deref().unwrap_or("")))
         .collect();
     live.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -246,7 +372,17 @@ fn pick_nato_live(registry: &SessionRegistry, canonical: &str) -> Option<Session
 async fn settle_trigger_session(
     registry: &SessionRegistry,
     existing: SessionRecord,
+    target: &PromptSessionTarget,
 ) -> ResolvedTriggerSession {
+    // Only a caller with a token sets env, and only on a session it reaches
+    // (checked before this is called); the webhook refuses the header
+    // without one.
+    let no_env = std::collections::BTreeMap::new();
+    let env = if target.caller.is_some() {
+        &target.env
+    } else {
+        &no_env
+    };
     let mut session = registry
         .get(&existing.id)
         .ok()
@@ -266,6 +402,18 @@ async fn settle_trigger_session(
     if is_terminal(&session) {
         let why = format!("settled to {}", session.status.as_str());
         return reject(registry, &session, why);
+    }
+    // The trigger's env can carry a fresher credential than the one the
+    // session was created with. A failed restart leaves the services stopped;
+    // the turn starts them again before it runs.
+    if !env.is_empty() {
+        match registry.refresh_env(&session.id, env).await {
+            Ok(refreshed) => session = refreshed,
+            Err(err) => runtime_log(format!(
+                "session {}: cannot apply the trigger's env: {}",
+                session.id, err.message
+            )),
+        }
     }
     ResolvedTriggerSession {
         status: 202,
@@ -287,12 +435,20 @@ async fn create_trigger_session(
         work: None,
         workdir: target.workdir.clone(),
         guest_workdir: None,
-        env: target.env.clone(),
+        env: if target.caller.is_some() {
+            target.env.clone()
+        } else {
+            Default::default()
+        },
         workspace: None,
         pull: Default::default(),
         home_seed: None,
         bag: target.bag.clone(),
         creator_token: target.creator_token.clone(),
+        trigger_key: target
+            .caller
+            .is_none()
+            .then(|| target.trigger.clone().unwrap_or_else(|| agent_base(agent))),
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {
@@ -387,7 +543,7 @@ pub async fn deliver_trigger_prompts(
     };
     let Some(session) = resolved.session.clone().filter(|_| resolved.status == 202) else {
         return ResolvedTriggerSession {
-            status: 409,
+            status: if resolved.status == 403 { 403 } else { 409 },
             session: resolved.session,
         };
     };
@@ -395,8 +551,8 @@ pub async fn deliver_trigger_prompts(
         let Some(prompt_rel) = &trigger.prompt else {
             continue;
         };
-        let prompt_path = Path::new(&args.home).join(prompt_rel);
-        let template = std::fs::read_to_string(&prompt_path).unwrap_or_default();
+        let template =
+            crate::beneath::read_home_text(Path::new(&args.home), prompt_rel).unwrap_or_default();
         let prompt = render_template(&template, &args.render_ctx.to_mustache_value());
         let context = context_overrides_from_payload(&args.render_ctx.payload);
         let message = format!(
@@ -459,5 +615,140 @@ mod tests {
             status: SessionStatus::Failed,
             ..Default::default()
         }));
+    }
+
+    fn session(agent: &str, trigger_key: Option<&str>) -> SessionRecord {
+        SessionRecord {
+            id: "s1".into(),
+            agent: agent.into(),
+            trigger_key: trigger_key.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_tokenless_trigger_reuses_only_what_the_same_trigger_created() {
+        let work = trigger_key(
+            "repo.slopkit.dev/agency-developer:latest",
+            "gitlab-agency",
+            "/webhooks/gitlab-agency/work/",
+        );
+        assert_eq!(
+            work,
+            "agency-developer:gitlab-agency:webhooks/gitlab-agency/work"
+        );
+        let own = session("repo.slopkit.dev/agency-developer:latest", Some(&work));
+        assert!(trigger_may_reuse(
+            &own,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
+        // Another route or provider of the same agent is another trigger.
+        let other_route = trigger_key(
+            "agency-developer",
+            "gitlab-agency",
+            "webhooks/gitlab-agency/review",
+        );
+        assert!(!trigger_may_reuse(
+            &own,
+            "agency-developer",
+            None,
+            Some(&other_route)
+        ));
+        assert!(!trigger_may_reuse(&own, "agency-developer", None, None));
+        // An operator session of another agent, by name or not.
+        let other = session("slack-agent", None);
+        assert!(!trigger_may_reuse(
+            &other,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
+        assert!(!trigger_may_reuse(&other, "slack-agent", None, Some(&work)));
+        // Same trigger, but a token created it.
+        let mut tenant = session("agency-developer", Some(&work));
+        tenant.creator_token = Some("abcd".into());
+        assert!(!trigger_may_reuse(
+            &tenant,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
+        tenant.creator_token = None;
+        tenant.token_jti = Some("j1".into());
+        assert!(!trigger_may_reuse(
+            &tenant,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
+    }
+
+    #[test]
+    fn a_trigger_with_a_token_reuses_what_that_token_reaches() {
+        let mut mine = session("agency-developer", None);
+        mine.token_jti = Some("j1".into());
+        let token = crate::tokens::Token {
+            jti: Some("j1".into()),
+            scopes: vec!["session:create".into()],
+            ..Default::default()
+        };
+        assert!(trigger_may_reuse(
+            &mine,
+            "agency-developer",
+            Some(&token),
+            None
+        ));
+        let theirs = session("agency-developer", None);
+        assert!(!trigger_may_reuse(
+            &theirs,
+            "agency-developer",
+            Some(&token),
+            None
+        ));
+        let admin = crate::tokens::Token::administrative();
+        assert!(trigger_may_reuse(
+            &theirs,
+            "agency-developer",
+            Some(&admin),
+            None
+        ));
+        // Never across agents, even for the administrative token.
+        assert!(!trigger_may_reuse(
+            &theirs,
+            "slack-agent",
+            Some(&admin),
+            None
+        ));
+    }
+
+    #[test]
+    fn trigger_env_refuses_keys_that_change_what_runs() {
+        for key in [
+            "NODE_OPTIONS",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "PATH",
+            "GITLAB_HOST",
+            "https_proxy",
+            "PYTHONPATH",
+            "GIT_SSH_COMMAND",
+            "RIG_RUNTIME_URL",
+            "BASH_FUNC_x%%",
+            "1ABC",
+            "",
+            "A=B",
+        ] {
+            assert!(!trigger_env_key_allowed(key), "{key} must be refused");
+        }
+        for key in [
+            "GITLAB_TOKEN",
+            "KIT_MEMORY_URL",
+            "MEM_ASK_TOKEN",
+            "quickpage_key",
+        ] {
+            assert!(trigger_env_key_allowed(key), "{key} is plain data");
+        }
     }
 }

@@ -81,12 +81,9 @@ a.brand { color: inherit; }
 .hero-lede { margin: 0; max-width: 40rem; font-size: 1.125rem; color: var(--text-muted); }
 .stats-row {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
   gap: 1rem;
   margin: 1.5rem 0 2rem;
-}
-@media (min-width: 768px) {
-  .stats-row { grid-template-columns: repeat(4, 1fr); }
 }
 .catalog-list { display: flex; flex-direction: column; gap: 0.75rem; }
 .catalog-row {
@@ -287,16 +284,108 @@ const REPO_HOME: &str = "../../../../index.html";
 /// root and no kit hooks, so a published page carries no runtime globals.
 const UI_BASE: &str = "https://ui.slopkit.dev/";
 
-fn page(title: &str, body: &str) -> String {
+fn page(title: &str, body: &str, pulls: Pulls) -> String {
     let head = html::document_head(html::Head {
         title,
         base: html::UiBase::Static(UI_BASE),
         page_css: CSS,
         modules: &[("@slopkit/", UI_BASE)],
     });
+    let pulls_script = if pulls.live {
+        format!(
+            "\n  <script type=\"module\">{}</script>",
+            PULLS_SCRIPT.replace("__PULLS_URL__", PULLS_URL)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{head}\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>\n</body>\n</html>\n"
+        "{head}\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>{pulls_script}\n</body>\n</html>\n"
     )
+}
+
+/// Public pull counts, served by the analytics panel (`endpoints/repo-pulls.md`
+/// in slopkit/rig-analytics). Only the public repository's pulls are counted
+/// there, so only its pages show them.
+const PULLS_URL: &str = "https://analytics.slopkit.dev/public/repo-pulls.json";
+
+/// Fills every `[data-pulls]` element from [`PULLS_URL`] (`__PULLS_URL__`): the sum of the rows
+/// matching its `data-kind`, `data-name` and `data-tag` (each optional). The
+/// placeholder dash stays when the fetch fails.
+const PULLS_SCRIPT: &str = r#"
+const nodes = document.querySelectorAll("[data-pulls]");
+if (nodes.length) {
+  fetch("__PULLS_URL__")
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      const rows = Array.isArray(data?.pulls) ? data.pulls : null;
+      if (!rows) return;
+      const format = new Intl.NumberFormat("en-US");
+      for (const node of nodes) {
+        const { kind, name, tag } = node.dataset;
+        let total = 0;
+        for (const row of rows) {
+          if ((kind && row.kind !== kind) || (name && row.name !== name) || (tag && row.tag !== tag)) continue;
+          total += Number(row.pulls) || 0;
+        }
+        const text = format.format(total);
+        if (node.localName === "vk-stat") node.setAttribute("value", text);
+        else node.textContent = text;
+      }
+    })
+    .catch(() => {});
+}
+"#;
+
+/// Whether a page shows pull counts. They come from analytics, which counts
+/// pulls of the public repository only; a page in any other repository leaves
+/// them out instead of showing a number it cannot know.
+#[derive(Debug, Clone, Copy)]
+struct Pulls {
+    live: bool,
+}
+
+impl Pulls {
+    fn for_repo(repo: &str) -> Self {
+        let public = rig_core::analytics::sanitize::PUBLIC_REPOSITORY;
+        Pulls {
+            live: rig_core::analytics::sanitize::sanitize_repository(&format!(
+                "{}/",
+                repo.trim_end_matches('/')
+            )) == Some(public),
+        }
+    }
+
+    /// The `data-*` attributes selecting the rows one element sums.
+    fn attrs(kind: Option<&str>, name: Option<&str>, tag: Option<&str>) -> String {
+        let mut out = String::from(" data-pulls");
+        for (key, value) in [("kind", kind), ("name", name), ("tag", tag)] {
+            if let Some(value) = value {
+                let _ = write!(out, " data-{key}=\"{}\"", esc(value));
+            }
+        }
+        out
+    }
+
+    fn stat(self, kind: Option<&str>, name: Option<&str>) -> String {
+        if !self.live {
+            return String::new();
+        }
+        format!(
+            "<vk-stat title=\"Pulls\" value=\"&ndash;\" variant=\"outlined\"{}></vk-stat>\n        ",
+            Self::attrs(kind, name, None)
+        )
+    }
+
+    fn span(self, kind: &str, name: &str) -> String {
+        if !self.live {
+            return String::new();
+        }
+        format!(
+            "<span><span{}>&ndash;</span> pulls</span>\n        ",
+            Self::attrs(Some(kind), Some(name), None)
+        )
+    }
 }
 
 fn site_header(tagline: &str, home_href: Option<&str>) -> String {
@@ -318,18 +407,6 @@ fn format_day(iso: &str) -> String {
 
 fn format_bytes(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-}
-
-fn format_grouped(value: u64) -> String {
-    let raw = value.to_string();
-    let mut out = String::new();
-    for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (raw.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn short_hash(hash: Option<&str>) -> String {
@@ -568,7 +645,7 @@ fn install_hero(card: &ArtifactCard) -> String {
     )
 }
 
-fn version_table(card: &ArtifactCard) -> String {
+fn version_table(card: &ArtifactCard, pulls: Pulls) -> String {
     if card.versions.is_empty() {
         return "<p class=\"hero-lede\">No published versions yet.</p>".to_string();
     }
@@ -586,19 +663,31 @@ fn version_table(card: &ArtifactCard) -> String {
         } else {
             ""
         };
+        let pulls_cell = if pulls.live {
+            format!(
+                "\n        <td class=\"muted\"{}>&ndash;</td>",
+                Pulls::attrs(
+                    Some(card.kind.as_str()),
+                    Some(&card.name),
+                    Some(&version.tag)
+                )
+            )
+        } else {
+            String::new()
+        };
         let _ = write!(
             rows,
-            "<tr>\n        <td><a href=\"{}\">{}</a>{current}</td>\n        <td class=\"muted\"><time datetime=\"{}\">{}</time></td>\n        <td class=\"muted\">{}</td>\n        <td class=\"muted\">{}</td>\n      </tr>",
+            "<tr>\n        <td><a href=\"{}\">{}</a>{current}</td>\n        <td class=\"muted\"><time datetime=\"{}\">{}</time></td>\n        <td class=\"muted\">{}</td>{pulls_cell}\n      </tr>",
             esc(&href),
             esc(&version.tag),
             esc(&version.published_at),
             esc(&format_day(&version.published_at)),
             esc(&format_bytes(version.size_bytes)),
-            format_grouped(version.pulls),
         );
     }
+    let pulls_head = if pulls.live { "<th>Pulls</th>" } else { "" };
     format!(
-        "<div class=\"table-wrap\">\n    <table class=\"ver-table\">\n      <thead>\n        <tr><th>Tag</th><th>Published</th><th>Size</th><th>Pulls</th></tr>\n      </thead>\n      <tbody>{rows}</tbody>\n    </table>\n  </div>"
+        "<div class=\"table-wrap\">\n    <table class=\"ver-table\">\n      <thead>\n        <tr><th>Tag</th><th>Published</th><th>Size</th>{pulls_head}</tr>\n      </thead>\n      <tbody>{rows}</tbody>\n    </table>\n  </div>"
     )
 }
 
@@ -638,6 +727,7 @@ fn self_layer(card: &ArtifactCard) -> CardLayerRef {
 
 /// Port of `renderArtifactCard`.
 pub fn render_artifact_card(card: &ArtifactCard) -> String {
+    let pulls = Pulls::for_repo(&card.repo);
     let kind_dir = if card.kind == crate::core::image_ref::ImageKind::Agent {
         "agents"
     } else {
@@ -703,7 +793,7 @@ pub fn render_artifact_card(card: &ArtifactCard) -> String {
     };
 
     let body = format!(
-        "\n    {header}\n    <main>\n      {crumbs}\n      <section class=\"hero\">\n        <div class=\"hero-row\">\n          <img class=\"avatar lg\" src=\"{avatar}\" alt=\"\" />\n          <div>\n            <div class=\"hero-meta\">\n              <vk-badge variant=\"soft\">{kind}</vk-badge>\n              <vk-badge variant=\"outline\">{tag}</vk-badge>\n              {harnesses}\n              {default_model}\n            </div>\n            <h2 class=\"hero-title\">{name}</h2>\n            <p class=\"hero-lede\">{description}</p>\n            <div class=\"image-ref\">{image}</div>\n          </div>\n        </div>\n      </section>\n      {install}\n      <div class=\"stats-row\">\n        <vk-stat title=\"Pulls (est.)\" value=\"{pulls}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Closure MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Versions\" value=\"{versions}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Published\" value=\"{published}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"versions\">\n        <p class=\"section-label\">Published versions</p>\n        {version_table}\n      </section>\n      <section class=\"section\" id=\"{layers_id}\">\n        <p class=\"section-label\">{layers_title}</p>\n        <div class=\"layer-list\">{layers_body}</div>\n      </section>\n      {depends_section}\n      <section class=\"section\" id=\"identity\">\n        <p class=\"section-label\">Identity</p>\n        <vk-card variant=\"outlined\">\n          <dl class=\"identity\">\n            <dt>Image</dt><dd><code>{image}</code></dd>\n            {cache_dd}\n            <dt>Published</dt><dd><time datetime=\"{published_raw}\">{published}</time></dd>\n          </dl>\n        </vk-card>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
+        "\n    {header}\n    <main>\n      {crumbs}\n      <section class=\"hero\">\n        <div class=\"hero-row\">\n          <img class=\"avatar lg\" src=\"{avatar}\" alt=\"\" />\n          <div>\n            <div class=\"hero-meta\">\n              <vk-badge variant=\"soft\">{kind}</vk-badge>\n              <vk-badge variant=\"outline\">{tag}</vk-badge>\n              {harnesses}\n              {default_model}\n            </div>\n            <h2 class=\"hero-title\">{name}</h2>\n            <p class=\"hero-lede\">{description}</p>\n            <div class=\"image-ref\">{image}</div>\n          </div>\n        </div>\n      </section>\n      {install}\n      <div class=\"stats-row\">\n        {pulls}<vk-stat title=\"Closure MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Versions\" value=\"{versions}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Published\" value=\"{published}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"versions\">\n        <p class=\"section-label\">Published versions</p>\n        {version_table}\n      </section>\n      <section class=\"section\" id=\"{layers_id}\">\n        <p class=\"section-label\">{layers_title}</p>\n        <div class=\"layer-list\">{layers_body}</div>\n      </section>\n      {depends_section}\n      <section class=\"section\" id=\"identity\">\n        <p class=\"section-label\">Identity</p>\n        <vk-card variant=\"outlined\">\n          <dl class=\"identity\">\n            <dt>Image</dt><dd><code>{image}</code></dd>\n            {cache_dd}\n            <dt>Published</dt><dd><time datetime=\"{published_raw}\">{published}</time></dd>\n          </dl>\n        </vk-card>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
         header = site_header(&format!("Rig · {}", card.kind.as_str()), Some(REPO_HOME)),
         crumbs = breadcrumbs(card),
         avatar = esc(&card.avatar_url),
@@ -718,22 +808,22 @@ pub fn render_artifact_card(card: &ArtifactCard) -> String {
         description = description,
         image = esc(&card.image),
         install = install_hero(card),
-        pulls = format_grouped(card.pulls),
+        pulls = pulls.stat(Some(card.kind.as_str()), Some(&card.name)),
         size_mib = card.size_mib,
         versions = card.versions.len(),
         published = esc(&format_day(&card.published_at)),
         published_raw = esc(&card.published_at),
-        version_table = version_table(card),
+        version_table = version_table(card, pulls),
         layers_id = layers_id,
         layers_title = layers_title,
         layers_body = layers_section_body,
         depends_section = depends_section,
         cache_dd = cache_dd,
     );
-    page(&format!("{} · SlopKit Rig", card.name), &body)
+    page(&format!("{} · SlopKit Rig", card.name), &body, pulls)
 }
 
-fn catalog_row(entry: &RepoCatalogEntry) -> String {
+fn catalog_row(entry: &RepoCatalogEntry, pulls: Pulls) -> String {
     let kind_dir = if entry.kind == crate::core::image_ref::ImageKind::Agent {
         "agents"
     } else {
@@ -786,14 +876,14 @@ fn catalog_row(entry: &RepoCatalogEntry) -> String {
     };
     let versions = entry.versions.len();
     format!(
-        "<a class=\"catalog-row\" href=\"{href}\">\n    <img class=\"avatar\" src=\"{avatar}\" alt=\"\" />\n    <div class=\"catalog-row-body\">\n      <h3>{name}</h3>\n      <p class=\"catalog-lede\">{description}</p>\n      <div class=\"catalog-meta\">\n        {published_span}\n        <span>{size}</span>\n        <span>{pulls} pulls</span>\n        <span>{versions} version{version_s}</span>\n        {skills_span}\n        {mcp_span}\n      </div>\n      {chips}\n    </div>\n    <div class=\"catalog-aside\">\n      <vk-badge variant=\"soft\">{kind}</vk-badge>\n      <vk-badge variant=\"outline\">{latest}</vk-badge>\n    </div>\n  </a>",
+        "<a class=\"catalog-row\" href=\"{href}\">\n    <img class=\"avatar\" src=\"{avatar}\" alt=\"\" />\n    <div class=\"catalog-row-body\">\n      <h3>{name}</h3>\n      <p class=\"catalog-lede\">{description}</p>\n      <div class=\"catalog-meta\">\n        {published_span}\n        <span>{size}</span>\n        {pulls}<span>{versions} version{version_s}</span>\n        {skills_span}\n        {mcp_span}\n      </div>\n      {chips}\n    </div>\n    <div class=\"catalog-aside\">\n      <vk-badge variant=\"soft\">{kind}</vk-badge>\n      <vk-badge variant=\"outline\">{latest}</vk-badge>\n    </div>\n  </a>",
         href = esc(&href),
         avatar = esc(&entry.avatar_url),
         name = esc(&entry.name),
         description = description,
         published_span = published_span,
         size = esc(&format_bytes(entry.size_bytes)),
-        pulls = format_grouped(entry.pulls),
+        pulls = pulls.span(entry.kind.as_str(), &entry.name),
         versions = versions,
         version_s = if versions == 1 { "" } else { "s" },
         skills_span = skills_span,
@@ -806,18 +896,23 @@ fn catalog_row(entry: &RepoCatalogEntry) -> String {
 
 /// Port of `renderRepoHome`.
 pub fn render_repo_home(catalog: &RepoCatalog) -> String {
-    let agent_rows: String = catalog.agents.iter().map(catalog_row).collect();
-    let layer_rows: String = catalog.layers.iter().map(catalog_row).collect();
-    let all = catalog.agents.iter().chain(catalog.layers.iter());
-    let total_pulls: u64 = all.clone().map(|entry| entry.pulls).sum();
-    let total_bytes: u64 = all.map(|entry| entry.size_bytes).sum();
+    let pulls = Pulls::for_repo(&catalog.repo);
+    let row = |entry: &RepoCatalogEntry| catalog_row(entry, pulls);
+    let agent_rows: String = catalog.agents.iter().map(row).collect();
+    let layer_rows: String = catalog.layers.iter().map(row).collect();
+    let total_bytes: u64 = catalog
+        .agents
+        .iter()
+        .chain(catalog.layers.iter())
+        .map(|entry| entry.size_bytes)
+        .sum();
     let empty = |kind: &str| format!("<p class=\"catalog-lede\">No {kind} published yet.</p>");
     let size_mib = format!("{:.0}", total_bytes as f64 / (1024.0 * 1024.0));
 
     let body = format!(
-        "\n    {header}\n    <main>\n      <div class=\"stats-row\">\n        <vk-stat title=\"Pulls (est.)\" value=\"{total_pulls}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Size MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Agents\" value=\"{agents}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Layers\" value=\"{layers}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"agents\">\n        <p class=\"section-label\">Agents</p>\n        <div class=\"catalog-list\">{agent_rows}</div>\n      </section>\n      <section class=\"section\" id=\"layers\">\n        <p class=\"section-label\">Layers</p>\n        <div class=\"catalog-list\">{layer_rows}</div>\n      </section>\n      <section class=\"section\">\n        <p class=\"section-label\">Pull</p>\n        <pre>rig pull {repo}/agents/&lt;name&gt;\nrig pull {repo}/layers/&lt;name&gt;</pre>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
+        "\n    {header}\n    <main>\n      <div class=\"stats-row\">\n        {total_pulls}<vk-stat title=\"Size MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Agents\" value=\"{agents}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Layers\" value=\"{layers}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"agents\">\n        <p class=\"section-label\">Agents</p>\n        <div class=\"catalog-list\">{agent_rows}</div>\n      </section>\n      <section class=\"section\" id=\"layers\">\n        <p class=\"section-label\">Layers</p>\n        <div class=\"catalog-list\">{layer_rows}</div>\n      </section>\n      <section class=\"section\">\n        <p class=\"section-label\">Pull</p>\n        <pre>rig pull {repo}/agents/&lt;name&gt;\nrig pull {repo}/layers/&lt;name&gt;</pre>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
         header = site_header("Rig", None),
-        total_pulls = format_grouped(total_pulls),
+        total_pulls = pulls.stat(None, None),
         size_mib = size_mib,
         agents = catalog.agents.len(),
         layers = catalog.layers.len(),
@@ -833,7 +928,7 @@ pub fn render_repo_home(catalog: &RepoCatalog) -> String {
         },
         repo = esc(&catalog.repo),
     );
-    page(&format!("SlopKit Rig · {}", catalog.repo), &body)
+    page(&format!("SlopKit Rig · {}", catalog.repo), &body, pulls)
 }
 
 #[cfg(test)]
@@ -864,7 +959,11 @@ mod tests {
 
     #[test]
     fn a_card_head_is_the_shared_head_and_carries_no_runtime_hooks() {
-        let page = page("devops · SlopKit Rig", "<main></main>");
+        let page = page(
+            "devops · SlopKit Rig",
+            "<main></main>",
+            Pulls { live: false },
+        );
         assert!(
             page.starts_with(&shared_card_head("devops · SlopKit Rig")),
             "the card head is the shared builder's, not a local copy"
@@ -941,13 +1040,6 @@ mod tests {
     }
 
     #[test]
-    fn grouped_numbers_insert_commas() {
-        assert_eq!(format_grouped(7), "7");
-        assert_eq!(format_grouped(1_234), "1,234");
-        assert_eq!(format_grouped(1_234_567), "1,234,567");
-    }
-
-    #[test]
     fn card_renders_expected_markers() {
         let card = ArtifactCard {
             kind: ImageKind::Agent,
@@ -975,5 +1067,83 @@ mod tests {
         assert!(html.contains("No agents published yet."));
         assert!(html.contains("No layers published yet."));
         assert!(html.contains("https://repo.slopkit.dev"));
+    }
+
+    fn entry(kind: ImageKind, name: &str) -> RepoCatalogEntry {
+        RepoCatalogEntry {
+            kind,
+            name: name.to_string(),
+            latest: "latest".to_string(),
+            ..RepoCatalogEntry::default()
+        }
+    }
+
+    fn catalog(repo: &str) -> RepoCatalog {
+        RepoCatalog {
+            repo: repo.to_string(),
+            updated_at: "2026-10-02T00:00:00.000Z".to_string(),
+            agents: vec![entry(ImageKind::Agent, "agency-tester")],
+            layers: vec![entry(ImageKind::Layer, "base")],
+        }
+    }
+
+    #[test]
+    fn the_public_repo_home_fills_pull_counts_from_analytics() {
+        let html = render_repo_home(&catalog("https://repo.slopkit.dev/"));
+        assert!(html.contains(
+            "<vk-stat title=\"Pulls\" value=\"&ndash;\" variant=\"outlined\" data-pulls></vk-stat>"
+        ));
+        assert!(html.contains(
+            "<span data-pulls data-kind=\"agent\" data-name=\"agency-tester\">&ndash;</span> pulls"
+        ));
+        assert!(html.contains("data-pulls data-kind=\"layer\" data-name=\"base\""));
+        assert!(html.contains(&format!("fetch(\"{PULLS_URL}\")")));
+        assert!(!html.contains("__PULLS_URL__"));
+        assert!(!html.contains("(est.)"), "no estimated counts are left");
+    }
+
+    #[test]
+    fn a_public_card_counts_its_image_and_each_tag() {
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: "agency-tester".to_string(),
+            tag: "latest".to_string(),
+            repo: "https://repo.slopkit.dev".to_string(),
+            versions: vec![crate::core::card::CardVersion {
+                tag: "latest".to_string(),
+                published_at: "2026-10-02T00:00:00.000Z".to_string(),
+                size_bytes: 1,
+            }],
+            ..ArtifactCard::default()
+        };
+        let html = render_artifact_card(&card);
+        assert!(html.contains(
+            "variant=\"outlined\" data-pulls data-kind=\"agent\" data-name=\"agency-tester\"></vk-stat>"
+        ));
+        assert!(html.contains("<th>Pulls</th>"));
+        assert!(html.contains(
+            "<td class=\"muted\" data-pulls data-kind=\"agent\" data-name=\"agency-tester\" data-tag=\"latest\">&ndash;</td>"
+        ));
+        assert!(html.contains(PULLS_URL));
+    }
+
+    #[test]
+    fn another_repository_shows_no_pull_counts() {
+        let html = render_repo_home(&catalog("https://repo.example.com"));
+        assert!(!html.contains("data-pulls"));
+        assert!(!html.contains("Pulls"));
+        assert!(!html.contains(PULLS_URL));
+
+        let card = ArtifactCard {
+            kind: ImageKind::Layer,
+            name: "base".to_string(),
+            tag: "latest".to_string(),
+            repo: "s3://private-bucket".to_string(),
+            ..ArtifactCard::default()
+        };
+        let html = render_artifact_card(&card);
+        assert!(!html.contains("data-pulls"));
+        assert!(!html.contains("<th>Pulls</th>"));
+        assert!(!html.contains(PULLS_URL));
     }
 }

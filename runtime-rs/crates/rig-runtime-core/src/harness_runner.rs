@@ -2,7 +2,8 @@
 //! Ported from `runtime/src/harness-runner.ts`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -56,11 +57,28 @@ pub struct HarnessRunResult {
     /// Opaque receipt the work service streamed before settling (e.g. a
     /// submission id), when the protocol carries one.
     pub receipt: Option<Value>,
+    /// The `cursor` of the last streamed update, already handed to
+    /// `on_update`. A re-delivery sends it back as `after`, so the service
+    /// skips what the transcript already holds.
+    pub cursor: Option<Value>,
+}
+
+/// Called with each streamed update's `cursor`, after the update itself went
+/// to `on_update`, so a persisted cursor never runs ahead of the transcript.
+pub type CursorCallback = Arc<dyn Fn(&Value) + Send + Sync>;
+
+/// How a resumable work turn is delivered: the idempotency key that makes a
+/// re-delivery attach to the original submission, the cursor to resume after,
+/// and where to report new cursors.
+#[derive(Clone, Default)]
+pub struct TurnDelivery {
+    pub key: String,
+    pub after: Option<Value>,
+    pub on_cursor: Option<CursorCallback>,
 }
 
 pub fn read_harness_json(home_dir: &str) -> Result<HarnessJson, RigError> {
-    let path = Path::new(home_dir).join("harness.json");
-    let text = std::fs::read_to_string(&path)
+    let text = crate::beneath::read_home_text(Path::new(home_dir), "harness.json")
         .map_err(|_| RigError::new(format!("harness.json not found in {home_dir}")))?;
     let value: Value =
         serde_json::from_str(&text).map_err(|e| RigError::new(format!("harness.json: {e}")))?;
@@ -138,22 +156,421 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
 /// Secrets the agent's own layers declare, resolved from the manifest at the
 /// root they were materialized into (`<root>/secretspec.toml`). The layer names
 /// every secret; the runtime names none, so this is agent/harness-agnostic.
-pub fn session_secrets_for_root(root: &Path) -> Vec<(String, String)> {
-    let manifest = root.join("secretspec.toml");
-    rig_core::session::secrets::load_declared_secret_values(&manifest, root)
-        .map(|values| {
-            values
-                .into_iter()
-                .filter(|(_, value)| !value.is_empty())
-                .collect()
+///
+/// `root` must be the immutable materialized root, never the session's home:
+/// the manifest decides which host variables the session gets. A host
+/// variable reaches it only when the operator lists the name for where the
+/// root came from ([`crate::session_secrets::LayerOrigin`]); `agent` counts
+/// only on a runtime that is not root.
+pub fn session_secrets_for_root(
+    root: &Path,
+    agent: &str,
+    tenants: Vec<String>,
+) -> Vec<(String, String)> {
+    // A trigger provider's secret authenticates webhooks to the runtime. A
+    // session holding it could forge them (and reach whatever sessions they
+    // reach), so it never becomes session env, whatever the allowlist says.
+    let provider_secrets = provider_auth_names(root);
+    layer_secrets(root, agent, tenants)
+        .into_iter()
+        .filter(|(name, value)| {
+            let refused = provider_secrets.contains(name) || never_session_secret(name, value);
+            if refused {
+                runtime_log(format!(
+                    "{agent}: layer secret {name} withheld from the session"
+                ));
+            }
+            !refused
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// A secret no session holds, whichever layer declares it and whatever the
+/// allowlist grants: any trigger provider's secret by name (an agent whose
+/// own layer has no provider may still declare one, as Agency's operator
+/// declares `GITLAB_WEBHOOK_TOKEN`), a runtime token by name, or a value that
+/// carries the administrative token or a provider secret ([`carries_secret`]).
+pub fn never_session_secret(name: &str, value: &str) -> bool {
+    if known_provider_names()
+        .lock()
+        .expect("provider names")
+        .contains(name)
+    {
+        return true;
+    }
+    let pair = [(name.to_string(), value.to_string())];
+    refused_session_env(pair.iter().map(|(k, v)| (k, v)), |_| false).is_some()
+}
+
+/// `env` without what [`never_session_secret`] refuses, each withheld key
+/// logged for session `id` (the key only, never the value). Applied at every
+/// start and resume to what the session has stored (create env, bag): a
+/// session created before a value became a runtime secret, or before the
+/// administrative token was rotated to a value its env already held, starts
+/// without it instead of with it.
+pub fn withhold_runtime_secrets(
+    id: &str,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    env.into_iter()
+        .filter(|(name, value)| {
+            let refused = never_session_secret(name, value);
+            if refused {
+                runtime_log(format!(
+                    "session {id}: stored env {name} withheld (a runtime token or provider secret)"
+                ));
+            }
+            !refused
+        })
+        .collect()
+}
+
+/// The administrative token the runtime serves with, installed when its
+/// token store opens ([`install_admin_secret`]), else `RIG_RUNTIME_TOKEN`.
+fn admin_secret() -> Option<String> {
+    let installed = installed_admin_secret()
+        .lock()
+        .expect("admin secret")
+        .clone();
+    installed
+        .or_else(|| rig_core::core::env::var("RIG_RUNTIME_TOKEN").ok())
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn installed_admin_secret() -> &'static std::sync::Mutex<Option<String>> {
+    static SECRET: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    SECRET.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Tell the secret checks which administrative token this runtime serves
+/// with: it may come from a file or a flag rather than `RIG_RUNTIME_TOKEN`.
+pub fn install_admin_secret(secret: &str) {
+    let secret = secret.trim();
+    *installed_admin_secret().lock().expect("admin secret") =
+        (!secret.is_empty()).then(|| secret.to_string());
+}
+
+/// The runtime's own secrets: the administrative token and the value of every
+/// trigger provider secret name it knows.
+fn runtime_secrets() -> Vec<String> {
+    let names: Vec<String> = known_provider_names()
+        .lock()
+        .expect("provider names")
+        .iter()
+        .cloned()
+        .collect();
+    admin_secret()
+        .into_iter()
+        .chain(names.iter().filter_map(|name| {
+            rig_core::core::env::var(name)
+                .ok()
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty())
+        }))
+        .collect()
+}
+
+/// A secret shorter than this is matched only as the whole value, never inside
+/// one or encoded: a short one would match ordinary text.
+const MIN_EMBEDDED_SECRET: usize = 8;
+
+/// Whether `value` carries `secret`: is it, or holds it, its base64 (standard
+/// or URL-safe, padded or not) or its percent-encoding (upper- or lower-case
+/// hex) anywhere. A few substring searches per value, so it stays cheap.
+///
+/// It catches a secret copied whole, by mistake or by a careless caller. A
+/// value split across two keys, or encoded any other way (hex, reversed,
+/// base64 at an offset inside a longer encoded string), still gets past it.
+pub fn carries_secret(value: &str, secret: &str) -> bool {
+    let (value, secret) = (value.trim(), secret.trim());
+    if value.is_empty() || secret.is_empty() {
+        return false;
+    }
+    if crate::constant_time::eq(value, secret) {
+        return true;
+    }
+    if secret.len() < MIN_EMBEDDED_SECRET {
+        return false;
+    }
+    use base64::Engine as _;
+    let engines = [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ];
+    value.contains(secret)
+        || engines
+            .iter()
+            .any(|engine| value.contains(&engine.encode(secret.as_bytes())))
+        || [false, true]
+            .into_iter()
+            .any(|lower| value.contains(&percent_encoded(secret, lower)))
+}
+
+/// `secret` with every byte outside RFC 3986's unreserved set as `%XX`.
+fn percent_encoded(secret: &str, lower: bool) -> String {
+    let mut out = String::with_capacity(secret.len() * 3);
+    for byte in secret.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else if lower {
+            out.push_str(&format!("%{byte:02x}"));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The host variable a trigger provider of the layer at `root` authenticates
+/// with (`trigger-providers.json` `auth.env`), resolved for the runtime's own
+/// webhook check only, as the operator lists it for the layer.
+pub fn provider_auth_secret(root: &Path, agent: &str, name: &str) -> Option<String> {
+    if !provider_auth_names(root).iter().any(|n| n == name) {
+        return None;
+    }
+    layer_secrets(
+        root,
+        agent,
+        vec![crate::session_origin::OPERATOR_TENANT.to_string()],
+    )
+    .into_iter()
+    .find(|(n, _)| n == name)
+    .map(|(_, value)| value)
+}
+
+fn provider_auth_names(root: &Path) -> Vec<String> {
+    let names: Vec<String> =
+        crate::triggers::catalog::read_trigger_providers(&root.to_string_lossy())
+            .map(|file| file.providers.into_iter().map(|p| p.auth.env).collect())
+            .unwrap_or_default();
+    known_provider_names()
+        .lock()
+        .expect("provider names")
+        .extend(names.iter().filter(|n| !n.is_empty()).cloned());
+    names
+}
+
+/// Every trigger provider secret name this runtime has seen in a layer, and
+/// the ones rig's own provider layers use.
+fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::sync::Mutex::new(
+            [
+                "GITLAB_WEBHOOK_TOKEN",
+                "KIT_WEBHOOK_TOKEN",
+                "SLACK_SIGNING_SECRET",
+                "GITHUB_WEBHOOK_SECRET",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        )
+    })
+}
+
+/// Whether `value` carries a runtime secret ([`carries_secret`]): the
+/// administrative token or a trigger provider secret of this runtime.
+pub fn is_provider_secret(value: &str) -> bool {
+    runtime_secrets()
+        .iter()
+        .any(|secret| carries_secret(value, secret))
+}
+
+/// The first key of a session `env` (create API or `x-kit-session-env`)
+/// the runtime refuses to hand a session: a runtime-token name
+/// (`RIG_RUNTIME_TOKEN`, `RIG_TOKEN_*`, `*RUNTIME_TOKEN*`), or any value that
+/// is the administrative token (`is_admin`) or carries a runtime secret
+/// ([`carries_secret`]: the administrative token or a trigger provider
+/// secret, whole, embedded or encoded). A session holding one would hold the
+/// runtime, or forge its webhooks. Only the key is ever reported.
+pub fn refused_session_env<'a>(
+    env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    is_admin: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let secrets = runtime_secrets();
+    env.into_iter()
+        .find(|(key, value)| {
+            let upper = key.to_ascii_uppercase();
+            upper.contains("RUNTIME_TOKEN")
+                || upper.starts_with("RIG_TOKEN")
+                || (!value.trim().is_empty()
+                    && (is_admin(value.trim())
+                        || secrets.iter().any(|secret| carries_secret(value, secret))))
+        })
+        .map(|(key, _)| key.clone())
+}
+
+fn layer_secrets(root: &Path, agent: &str, tenants: Vec<String>) -> Vec<(String, String)> {
+    let origin = crate::session_secrets::LayerOrigin::of_root(root, agent, tenants);
+    let allowed = crate::session_secrets::runtime_env_allowed(&origin);
+    // The resolver reads by path; the layer is an image anyone may publish, so
+    // it reads a private copy taken beneath the layer, no link followed.
+    let copy = match LayerManifests::copy(root) {
+        Ok(Some(copy)) => copy,
+        Ok(None) => return Vec::new(),
+        Err(err) => {
+            runtime_log(format!(
+                "{}: no layer secrets: {}",
+                root.display(),
+                err.message
+            ));
+            return Vec::new();
+        }
+    };
+    rig_core::session::secrets::load_declared_secret_values_with(
+        &copy.dir.join("secretspec.toml"),
+        &copy.dir,
+        &allowed,
+    )
+    .map(|values| {
+        values
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// A layer's `secretspec.toml`, every manifest its `project.extends` names
+/// and its `.env`, copied into a private directory (removed on drop). Each is
+/// read beneath the layer root with no symlink followed and must be a regular
+/// file; an `extends` that leaves the layer is refused.
+struct LayerManifests {
+    dir: PathBuf,
+}
+
+impl Drop for LayerManifests {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const LAYER_FILE_LIMIT: u64 = 1 << 20;
+const LAYER_MANIFEST_LIMIT: usize = 64;
+
+impl LayerManifests {
+    /// `Ok(None)` when the layer declares no manifest.
+    fn copy(root: &Path) -> Result<Option<Self>, RigError> {
+        let layer = crate::beneath::Root::open(root)
+            .map_err(|e| RigError::new(format!("cannot open the layer: {e}")))?;
+        let read = |rel: &Path| -> std::io::Result<Vec<u8>> {
+            layer
+                .read_file(rel, LAYER_FILE_LIMIT, false)
+                .map(|(bytes, _)| bytes)
+        };
+        let first = PathBuf::from("secretspec.toml");
+        let manifest = match read(&first) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(RigError::new(format!("secretspec.toml: {e}"))),
+        };
+        let dir = std::env::temp_dir().join(format!("rig-layer-secrets-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+        let copy = Self { dir };
+        let mut queue = vec![(first, manifest)];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some((rel, bytes)) = queue.pop() {
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            if seen.len() > LAYER_MANIFEST_LIMIT {
+                return Err(RigError::new("too many manifests in the extends chain"));
+            }
+            copy.write(&rel, &bytes)?;
+            for next in extends_of(&rel, &bytes)? {
+                if seen.contains(&next) {
+                    continue;
+                }
+                let bytes =
+                    read(&next).map_err(|e| RigError::new(format!("{}: {e}", next.display())))?;
+                queue.push((next, bytes));
+            }
+        }
+        match read(Path::new(".env")) {
+            Ok(bytes) => copy.write(Path::new(".env"), &bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RigError::new(format!(".env: {e}"))),
+        }
+        Ok(Some(copy))
+    }
+
+    fn write(&self, rel: &Path, bytes: &[u8]) -> Result<(), RigError> {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, bytes)
+            .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
+    }
+}
+
+/// The manifests `rel` extends, as paths relative to the layer root.
+fn extends_of(rel: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>, RigError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| RigError::new(format!("{} is not UTF-8", rel.display())))?;
+    let value: toml::Value =
+        toml::from_str(text).map_err(|e| RigError::new(format!("{}: {e}", rel.display())))?;
+    let Some(list) = value
+        .get("project")
+        .and_then(|project| project.get("extends"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let base = rel.parent().unwrap_or(Path::new(""));
+    list.iter()
+        .filter_map(toml::Value::as_str)
+        .map(|entry| {
+            let joined = base.join(entry);
+            let joined = if entry.ends_with(".toml") {
+                joined
+            } else {
+                joined.join("secretspec.toml")
+            };
+            within_layer(&joined).ok_or_else(|| {
+                RigError::new(format!(
+                    "{}: extends '{entry}' leaves the layer",
+                    rel.display()
+                ))
+            })
+        })
+        .collect()
+}
+
+/// `path` with `.` and `..` folded, or `None` when it is absolute or climbs
+/// out of the layer root.
+fn within_layer(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 /// The agent's declared context→env map from its materialized `runtime.json`
 /// (`contextEnv`: env name → dotted `context.json` path).
 fn context_env_map(home_dir: &Path) -> std::collections::BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(home_dir.join("runtime.json")) else {
+    let Ok(text) = crate::beneath::read_home_text(home_dir, "runtime.json") else {
         return std::collections::BTreeMap::new();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -275,6 +692,10 @@ pub async fn default_spawn_harness(
 ) -> Result<HarnessRunResult, RigError> {
     let mut command = tokio::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
+    // `argv` is a sandbox entry: nothing of the runtime's env goes with it.
+    if crate::bwrap::spawn_clears_env() {
+        command.env_clear();
+    }
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -364,7 +785,7 @@ pub fn summarize_harness_command(command: &[String]) -> String {
 
 /// A positive millisecond setting from the environment, else `default`.
 fn env_ms(name: &str, default: u64) -> u64 {
-    match std::env::var(name) {
+    match rig_core::core::env::var(name) {
         Ok(raw) => match raw.parse::<u64>() {
             Ok(value) if value > 0 => value,
             _ => default,
@@ -416,13 +837,75 @@ impl WorkTimeouts {
     }
 }
 
+/// Where to send work for `url`: unchanged when the session shares the
+/// runtime's network, else to a relay into the session's, with the original
+/// `Host`.
+async fn relayed(
+    session_id: Option<&str>,
+    url: &str,
+) -> std::io::Result<(
+    reqwest::Url,
+    Option<String>,
+    Option<crate::session_net::Relay>,
+)> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    if session_id.is_none() || !crate::session_net::enabled() {
+        return Ok((parsed, None, None));
+    }
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addr = crate::session_net::socket_addr(&host, port).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a session's work service is reached by address or localhost",
+        )
+    })?;
+    let Some(relay) = crate::session_net::Relay::open(session_id, addr).await? else {
+        return Ok((parsed, None, None));
+    };
+    let host_header = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    let mut target = parsed;
+    let _ = target.set_ip_host(relay.addr.ip());
+    let _ = target.set_port(Some(relay.addr.port()));
+    Ok((target, Some(host_header), Some(relay)))
+}
+
 pub async fn deliver_http_work(
     url: &str,
     body: Value,
     on_update: Option<UpdateCallback>,
+    on_cursor: Option<CursorCallback>,
+    timeouts: Option<WorkTimeouts>,
+) -> HarnessRunResult {
+    deliver_http_work_in(None, url, body, on_update, on_cursor, timeouts).await
+}
+
+/// [`deliver_http_work`] to a service inside `session_id`'s network: through
+/// a [`crate::session_net::Relay`] when it has one of its own.
+pub async fn deliver_http_work_in(
+    session_id: Option<&str>,
+    url: &str,
+    body: Value,
+    on_update: Option<UpdateCallback>,
+    on_cursor: Option<CursorCallback>,
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
+    let failed = |output: String| HarnessRunResult {
+        code: 1,
+        stop_reason: "error".into(),
+        output,
+        transient: true,
+        ..Default::default()
+    };
+    let (target, host_header, _relay) = match relayed(session_id, url).await {
+        Ok(routed) => routed,
+        Err(err) => return failed(format!("work POST to {url} failed: {err}")),
+    };
     rig_core::core::tls::ensure_crypto_provider();
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(timeouts.start_ms))
@@ -439,8 +922,11 @@ pub async fn deliver_http_work(
             }
         }
     };
-    let send = client
-        .post(url)
+    let mut request = client.post(target.as_str());
+    if let Some(host) = host_header {
+        request = request.header("host", host);
+    }
+    let send = request
         .header("content-type", "application/json")
         .header("accept", "application/x-ndjson, application/json")
         .body(body.to_string())
@@ -486,6 +972,7 @@ pub async fn deliver_http_work(
             status.as_u16(),
             ok,
             on_update,
+            on_cursor,
             timeouts.idle_ms,
         )
         .await;
@@ -521,8 +1008,8 @@ pub async fn deliver_http_work(
 
 /// One NDJSON frame from a work service.
 enum NdjsonRecord {
-    /// A streamed ACP update.
-    Update(Value),
+    /// A streamed ACP update, with the service's resume cursor when it sent one.
+    Update(Value, Option<Value>),
     /// The early receipt the service emits before the turn settles.
     Receipt(Value),
     /// The final settlement record.
@@ -540,7 +1027,13 @@ fn classify_ndjson_record(record: &Value) -> NdjsonRecord {
         return if update.is_null() {
             NdjsonRecord::Ignore
         } else {
-            NdjsonRecord::Update(update.clone())
+            NdjsonRecord::Update(
+                update.clone(),
+                record
+                    .get("cursor")
+                    .filter(|cursor| !cursor.is_null())
+                    .cloned(),
+            )
         };
     }
     let is_result = ["ok", "stopReason", "output", "code"]
@@ -564,11 +1057,13 @@ async fn read_ndjson_work(
     status: u16,
     ok: bool,
     on_update: Option<UpdateCallback>,
+    on_cursor: Option<CursorCallback>,
     idle_ms: u64,
 ) -> HarnessRunResult {
     use futures_util::StreamExt;
     let mut collected: Vec<Value> = Vec::new();
     let mut receipt: Option<Value> = None;
+    let mut cursor: Option<Value> = None;
     let mut final_record = Value::Null;
     let mut buffer = String::new();
     let mut chunks: u64 = 0;
@@ -587,6 +1082,7 @@ async fn read_ndjson_work(
                     ),
                     transient: true,
                     receipt,
+                    cursor,
                     ..Default::default()
                 }
             }
@@ -600,6 +1096,7 @@ async fn read_ndjson_work(
                     ),
                     transient: true,
                     receipt,
+                    cursor,
                     ..Default::default()
                 }
             }
@@ -618,11 +1115,17 @@ async fn read_ndjson_work(
                 continue;
             };
             match classify_ndjson_record(&record) {
-                NdjsonRecord::Update(update) => {
+                NdjsonRecord::Update(update, update_cursor) => {
                     if let Some(callback) = &on_update {
                         callback(&update);
                     }
                     collected.push(update);
+                    if let Some(update_cursor) = update_cursor {
+                        if let Some(callback) = &on_cursor {
+                            callback(&update_cursor);
+                        }
+                        cursor = Some(update_cursor);
+                    }
                 }
                 NdjsonRecord::Receipt(value) => receipt = Some(value),
                 NdjsonRecord::Result(record) => {
@@ -662,6 +1165,7 @@ async fn read_ndjson_work(
     if result.receipt.is_none() {
         result.receipt = receipt;
     }
+    result.cursor = cursor;
     result
 }
 
@@ -743,7 +1247,7 @@ pub async fn run_session_harness(
     session: &SessionRecord,
     work: Option<&crate::session::SessionWork>,
     on_update: Option<UpdateCallback>,
-    turn_key: Option<&str>,
+    turn: Option<TurnDelivery>,
 ) -> Result<HarnessRunResult, RigError> {
     let fs = session
         .fs
@@ -805,15 +1309,29 @@ pub async fn run_session_harness(
                     body["context"] = context.clone();
                 }
                 // A stable key makes a re-delivery after a restart an exact
-                // idempotent replay rather than a duplicate submission.
-                if let Some(key) = turn_key {
-                    body["idempotencyKey"] = Value::String(key.to_string());
+                // idempotent replay rather than a duplicate submission, and
+                // `after` skips what the transcript recorded before the break.
+                let turn = turn.filter(|turn| !turn.key.is_empty());
+                if let Some(turn) = &turn {
+                    body["idempotencyKey"] = Value::String(turn.key.clone());
+                    if let Some(after) = &turn.after {
+                        body["after"] = after.clone();
+                    }
                 }
                 runtime_log(format!(
                     "session {label} service work start url={url} promptBytes={}",
                     prompt.len()
                 ));
-                return Ok(deliver_http_work(url, body, on_update, None).await);
+                let on_cursor = turn.and_then(|turn| turn.on_cursor);
+                return Ok(deliver_http_work_in(
+                    Some(&session.id),
+                    url,
+                    body,
+                    on_update,
+                    on_cursor,
+                    None,
+                )
+                .await);
             }
             None => {
                 return Err(RigError::new(
@@ -860,22 +1378,25 @@ pub async fn run_session_harness(
     let guard = apply_secret_guard(&ApplySecretGuardOpts {
         session_id: session.id.clone(),
         home_dir: fs.home_dir.clone(),
+        layer_root: fs.materialize_path.clone(),
         root_store_path: fs.root_store_path.clone(),
         process_id,
         env,
         raw: false,
     })?;
+    let session_ns = guard.session_ns(&session.id);
+    let net_session = guard.net_session(&session.id);
+    let no_workspace_env = guard.privileged;
     let argv = bwrap_enter_args(&BwrapOpts {
-        root_store_path: fs.root_store_path.clone(),
-        home_dir: fs.home_dir.clone(),
-        workdir_host_path: fs.workdir_host_path.clone(),
-        guest_workdir: Some(fs.guest_workdir().to_string()),
-        command,
         clear_env: Some(true),
         env: guard.env,
         extra_args: guard.extra_args,
         nix_store: fs.nix_store_mount(),
-        ..Default::default()
+        session_id: session_ns,
+        no_workspace_env,
+        net_session,
+        new_session: true,
+        ..BwrapOpts::for_session(fs, command)
     })?;
     let spawned =
         default_spawn_harness(&argv, Some(&fs.workdir_host_path), Some(&session.id), None).await?;
@@ -894,6 +1415,116 @@ pub async fn run_session_harness(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_env_never_carries_a_runtime_token() {
+        let env = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let admin = |value: &str| value == "the-admin-token";
+        for refused in [
+            env(&[("RIG_RUNTIME_TOKEN", "x")]),
+            env(&[("rig_token_operator", "x")]),
+            env(&[("KIT_RUNTIME_TOKEN", "x")]),
+            env(&[("ANY_NAME", "the-admin-token")]),
+        ] {
+            assert!(
+                refused_session_env(&refused, admin).is_some(),
+                "{:?}",
+                refused.keys()
+            );
+        }
+        assert_eq!(
+            refused_session_env(
+                &env(&[("GITLAB_TOKEN", "pat"), ("RIG_RUNTIME_URL", "https://r")]),
+                admin
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_layer_never_hands_a_session_a_provider_or_runtime_secret() {
+        // By name, whether or not the agent's own layer has a provider.
+        for name in [
+            "GITLAB_WEBHOOK_TOKEN",
+            "SLACK_SIGNING_SECRET",
+            "RIG_TOKEN_X",
+            "MY_RUNTIME_TOKEN",
+        ] {
+            assert!(never_session_secret(name, "v"), "{name}");
+        }
+        assert!(!never_session_secret("GITLAB_TOKEN", "pat"));
+        assert!(!never_session_secret("DEEPSEEK_API_KEY", "sk"));
+    }
+
+    #[test]
+    fn a_secret_is_found_whole_embedded_or_encoded() {
+        use base64::Engine as _;
+        let secret = "s3cret/value+with=signs";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
+        for value in [
+            secret.to_string(),
+            format!("  {secret}\n"),
+            format!("Bearer {secret}"),
+            format!("https://x.test/?token={secret}&a=1"),
+            format!("Basic {b64}"),
+            format!("x{url}x"),
+            "q=s3cret%2Fvalue%2Bwith%3Dsigns".to_string(),
+            "q=s3cret%2fvalue%2bwith%3dsigns".to_string(),
+        ] {
+            assert!(carries_secret(&value, secret), "{value}");
+        }
+        assert!(!carries_secret("an ordinary value", secret));
+        assert!(!carries_secret("", secret));
+        // A short secret is matched only whole: inside text it is noise.
+        assert!(carries_secret("abc", "abc"));
+        assert!(!carries_secret("xabcx", "abc"));
+    }
+
+    #[test]
+    fn a_stored_env_holding_the_admin_token_is_withheld_at_start() {
+        // Unique to this test: the installed secret is process-wide.
+        let admin = "adm-withheld-4f1c9e2b7d";
+        install_admin_secret(admin);
+        let stored: Vec<(String, String)> = [
+            ("OLD_TOKEN", admin.to_string()),
+            ("AUTH", format!("Bearer {admin}")),
+            ("RIG_TOKEN_X", "child".to_string()),
+            ("GITLAB_TOKEN", "pat".to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert_eq!(
+            withhold_runtime_secrets("s1", stored.clone()),
+            [("GITLAB_TOKEN".to_string(), "pat".to_string())]
+        );
+        // What a start or resume composes: the bag and the create env.
+        let mut record = crate::session::SessionRecord::new(
+            "s1".into(),
+            None,
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        record.env = stored.into_iter().collect();
+        record.set_bag(Some(&crate::session::SessionBag {
+            jti: "j".into(),
+            values: [("BAGGED".to_string(), admin.to_string())].into(),
+        }));
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::session_secrets::session_secret_env(&record, home.path());
+        assert_eq!(env, [("GITLAB_TOKEN".to_string(), "pat".to_string())]);
+        // The create checks refuse it embedded too.
+        let pair: std::collections::BTreeMap<String, String> =
+            [("X".to_string(), format!("k={admin}"))].into();
+        assert_eq!(refused_session_env(&pair, |_| false).as_deref(), Some("X"));
+    }
+
     use super::*;
     use crate::session::SessionWork;
 
@@ -983,8 +1614,19 @@ mod tests {
         match classify_ndjson_record(
             &serde_json::json!({"update": {"sessionUpdate": "agent_message_chunk"}}),
         ) {
-            NdjsonRecord::Update(update) => {
-                assert_eq!(update["sessionUpdate"], "agent_message_chunk")
+            NdjsonRecord::Update(update, cursor) => {
+                assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+                assert_eq!(cursor, None);
+            }
+            _ => panic!("an update frame must classify as an update"),
+        }
+        // An update frame may carry the service's resume cursor.
+        match classify_ndjson_record(&serde_json::json!({
+            "update": {"sessionUpdate": "agent_message_chunk"},
+            "cursor": {"batch": 7, "index": 2}
+        })) {
+            NdjsonRecord::Update(_, cursor) => {
+                assert_eq!(cursor, Some(serde_json::json!({"batch": 7, "index": 2})))
             }
             _ => panic!("an update frame must classify as an update"),
         }
@@ -994,8 +1636,61 @@ mod tests {
     fn session_secrets_are_empty_without_a_manifest() {
         let dir = std::env::temp_dir().join(format!("rig-secrets-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(session_secrets_for_root(&dir).is_empty());
+        assert!(session_secrets_for_root(&dir, "a", vec![]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_layer_cannot_point_its_secrets_outside_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = dir.path().join("layer");
+        std::fs::create_dir_all(layer.join("secrets")).unwrap();
+        std::fs::write(
+            layer.join("secretspec.toml"),
+            "[project]\nname = \"x\"\nrevision = \"1.0\"\nextends = [\"./secrets/a.toml\"]\n[profiles.default]\nA = { description = \"a\", required = false }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            layer.join("secrets/a.toml"),
+            "[project]\nname = \"a\"\nrevision = \"1.0\"\n[profiles.default]\nB = { description = \"b\", required = false }\n",
+        )
+        .unwrap();
+        std::fs::write(layer.join(".env"), "A=from-layer\nB=from-extends\n").unwrap();
+        let copy = LayerManifests::copy(&layer).unwrap().unwrap();
+        assert!(copy.dir.join("secrets/a.toml").is_file());
+        assert_eq!(
+            std::fs::read_to_string(copy.dir.join(".env")).unwrap(),
+            "A=from-layer\nB=from-extends\n"
+        );
+        let copied = copy.dir.clone();
+        drop(copy);
+        assert!(!copied.exists());
+
+        // A `.env` that links to a root-readable file is refused, not read.
+        let secret = dir.path().join("service-account-token");
+        std::fs::write(&secret, "A=stolen\n").unwrap();
+        std::fs::remove_file(layer.join(".env")).unwrap();
+        std::os::unix::fs::symlink(&secret, layer.join(".env")).unwrap();
+        assert!(LayerManifests::copy(&layer).is_err());
+        assert!(session_secrets_for_root(&layer, "a", vec![]).is_empty());
+
+        // So is a linked manifest and an extends that climbs out.
+        std::fs::remove_file(layer.join(".env")).unwrap();
+        std::fs::write(
+            layer.join("secrets/a.toml"),
+            "[project]\nname = \"a\"\nextends = [\"../../outside.toml\"]\n",
+        )
+        .unwrap();
+        let err = LayerManifests::copy(&layer).err().unwrap();
+        assert!(err.message.contains("leaves the layer"), "{}", err.message);
+        std::fs::remove_file(layer.join("secretspec.toml")).unwrap();
+        std::os::unix::fs::symlink(&secret, layer.join("secretspec.toml")).unwrap();
+        assert!(LayerManifests::copy(&layer).is_err());
+        assert_eq!(
+            within_layer(Path::new("a/../b/./c")),
+            Some(PathBuf::from("b/c"))
+        );
+        assert_eq!(within_layer(Path::new("/etc/x")), None);
     }
 
     #[test]
@@ -1058,6 +1753,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_broken_stream_keeps_the_cursor_of_the_last_update_it_recorded() {
+        let port = ndjson_stub(|socket| {
+            write_frame(socket, json!({"receipt": {"submissionId": "sub_ik_1"}}));
+            for batch in 1..=2 {
+                write_frame(
+                    socket,
+                    json!({
+                        "update": {"sessionUpdate": "agent_message_chunk", "n": batch},
+                        "cursor": {"batch": batch, "index": 0}
+                    }),
+                );
+            }
+            // A usage frame carries no cursor and must not reset it.
+            write_frame(socket, json!({"update": {"sessionUpdate": "usage_update"}}));
+        });
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let on_update: UpdateCallback = {
+            let seen = seen.clone();
+            Arc::new(move |update: &Value| {
+                seen.lock().unwrap().push(format!("update {}", update["n"]));
+            })
+        };
+        let on_cursor: CursorCallback = {
+            let seen = seen.clone();
+            Arc::new(move |cursor: &Value| {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("cursor {}", cursor["batch"]));
+            })
+        };
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            Some(on_update),
+            Some(on_cursor),
+            Some(WorkTimeouts {
+                start_ms: 5_000,
+                idle_ms: 5_000,
+            }),
+        )
+        .await;
+        assert!(result.transient, "{}", result.output);
+        assert_eq!(result.cursor, Some(json!({"batch": 2, "index": 0})));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "update 1",
+                "cursor 1",
+                "update 2",
+                "cursor 2",
+                "update null"
+            ],
+            "a cursor is reported only after its update was recorded"
+        );
+    }
+
+    #[tokio::test]
     async fn a_streaming_turn_outlives_the_start_budget() {
         // 20 frames, 40ms apart: ~800ms of streaming against a 300ms start
         // budget. While `ClientBuilder::timeout` was one deadline over the
@@ -1077,6 +1829,7 @@ mod tests {
         let result = deliver_http_work(
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
+            None,
             None,
             Some(WorkTimeouts {
                 start_ms: 300,
@@ -1103,6 +1856,7 @@ mod tests {
         let result = deliver_http_work(
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
+            None,
             None,
             Some(WorkTimeouts {
                 start_ms: 5_000,
@@ -1137,6 +1891,7 @@ mod tests {
         let result = deliver_http_work(
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
+            None,
             None,
             Some(WorkTimeouts {
                 start_ms: 5_000,

@@ -72,6 +72,96 @@ pub fn copy_from_cache_argv(
     argv
 }
 
+/// `nix copy --from <substituter> --to <dest_url>` for exactly `store_paths`
+/// (and the references `dest_url` lacks). The caller decides what is missing:
+/// a session overlay's store is not a chroot to look into.
+pub fn copy_from_cache_to(
+    substituter: &str,
+    dest_url: &str,
+    store_paths: &[String],
+) -> Result<(), Error> {
+    if store_paths.is_empty() {
+        return Ok(());
+    }
+    let nix = resolve_nix()?;
+    let mut argv = copy_from_cache_argv(&nix, substituter, Path::new("/"), store_paths);
+    let to = argv
+        .iter()
+        .position(|arg| arg == "--to")
+        .expect("copy argv names --to");
+    argv[to + 1] = dest_url.to_string();
+    run_nix(&argv, "nix copy")
+}
+
+/// `nix path-info --json --recursive --store <substituter>`: every path in the
+/// closure of `store_paths` with the NAR hash the cache records for it.
+pub fn closure_nar_hashes(
+    substituter: &str,
+    store_paths: &[String],
+) -> Result<Vec<(String, String)>, Error> {
+    if store_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nix = resolve_nix()?;
+    let mut argv = command::prefix(&nix);
+    argv.extend(
+        [
+            "path-info",
+            "--json",
+            "--recursive",
+            "--option",
+            "require-sigs",
+            "false",
+            "--store",
+            substituter,
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    argv.extend(store_paths.iter().cloned());
+    let output = command::run(&argv, &command::cache_dir(), None)?;
+    if !output.status.success() {
+        return Err(Error::new(format!(
+            "nix path-info on {substituter} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    parse_path_info_hashes(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// `nix path-info --json` prints an array of `{path, narHash}` (nix < 2.19)
+/// or an object keyed by path (newer nix, Lix).
+pub fn parse_path_info_hashes(json: &str) -> Result<Vec<(String, String)>, Error> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| Error::new(format!("nix path-info printed invalid JSON: {e}")))?;
+    let mut out = Vec::new();
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if let (Some(path), Some(hash)) = (
+                    item.get("path").and_then(|v| v.as_str()),
+                    item.get("narHash").and_then(|v| v.as_str()),
+                ) {
+                    out.push((path.to_string(), hash.to_string()));
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (path, info) in map {
+                if let Some(hash) = info.get("narHash").and_then(|v| v.as_str()) {
+                    out.push((path, hash.to_string()));
+                }
+            }
+        }
+        _ => {
+            return Err(Error::new(
+                "nix path-info printed neither an array nor an object",
+            ))
+        }
+    }
+    Ok(out)
+}
+
 /// Content type for a file in the binary cache.
 pub fn content_type_for_cache_file(path: &Path) -> &'static str {
     let name = path
@@ -162,6 +252,51 @@ fn prune_dangling_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>
     if dangling {
         let _ = std::fs::remove_file(&narinfo);
     }
+}
+
+/// Delete `store_paths` and every path that refers to them from the store at
+/// `store_url` (a chroot `local?root=…`), live or not. Returns what was
+/// deleted. The paths that refer to a path were built against its content,
+/// so they go with it.
+pub fn delete_with_referrers(
+    store_url: &str,
+    store_paths: &[String],
+) -> Result<Vec<String>, Error> {
+    if store_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nix_store = resolve_nix()?.with_file_name("nix-store");
+    let base = |args: &[&str]| {
+        let mut argv = vec![nix_store.to_string_lossy().into_owned()];
+        argv.extend(["--store", store_url].iter().map(|s| s.to_string()));
+        argv.extend(args.iter().map(|s| s.to_string()));
+        argv
+    };
+    let mut query = base(&["--query", "--referrers-closure"]);
+    query.extend(store_paths.iter().cloned());
+    let output = command::run(&query, &command::cache_dir(), None)?;
+    if !output.status.success() {
+        return Err(Error::new(format!(
+            "nix-store --query --referrers-closure failed: {}",
+            failure_detail(&output)
+        )));
+    }
+    let closure: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("/nix/store/"))
+        .map(String::from)
+        .collect();
+    let mut delete = base(&["--delete", "--ignore-liveness"]);
+    delete.extend(closure.iter().cloned());
+    let output = command::run(&delete, &command::cache_dir(), None)?;
+    if !output.status.success() {
+        return Err(Error::new(format!(
+            "nix-store --delete failed: {}",
+            failure_detail(&output)
+        )));
+    }
+    Ok(closure)
 }
 
 /// Realize `store_paths` into `<dest_store_root>/nix/store`, skipping present
@@ -270,6 +405,21 @@ mod tests {
                 expected
             }
         );
+    }
+
+    #[test]
+    fn path_info_hashes_read_both_json_shapes() {
+        let old = r#"[{"path":"/nix/store/a-x","narHash":"sha256:abc"}]"#;
+        let new = r#"{"/nix/store/a-x":{"narHash":"sha256-xyz"},"/nix/store/b-y":null}"#;
+        assert_eq!(
+            parse_path_info_hashes(old).unwrap(),
+            [("/nix/store/a-x".to_string(), "sha256:abc".to_string())]
+        );
+        assert_eq!(
+            parse_path_info_hashes(new).unwrap(),
+            [("/nix/store/a-x".to_string(), "sha256-xyz".to_string())]
+        );
+        assert!(parse_path_info_hashes("3").is_err());
     }
 
     #[test]

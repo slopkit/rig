@@ -426,8 +426,25 @@ impl Handler for Connection {
             );
             return Ok(false);
         }
-        let Ok(mut stream) = tokio::net::TcpStream::connect((ip, port)).await else {
+        // The forward lands in the addressed session's network: its loopback
+        // is the session's, not the runtime's. Only an operator token that
+        // names no session reaches the runtime's own.
+        let session = addressed(&self.state, &self.user).ok().flatten();
+        if session.is_none() && !token.is_administrative() {
             return Ok(false);
+        }
+        let stream = rig_runtime_core::session_net::connect(
+            session.as_ref().map(|session| session.id.as_str()),
+            std::net::SocketAddr::new(ip, port),
+            Duration::from_secs(10),
+        )
+        .await;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::info!("ssh: forward to {host_to_connect}:{port_to_connect} failed: {err}");
+                return Ok(false);
+            }
         };
         tokio::spawn(async move {
             let mut channel = channel.into_stream();
@@ -666,6 +683,7 @@ impl Job {
             home_seed: None,
             bag,
             creator_token: self.token.creator_token(),
+            trigger_key: None,
         };
         match self.state.registry.begin_create(&mut spec) {
             Ok(record) => {
@@ -778,14 +796,15 @@ impl Job {
                 vec![shell, "--noprofile".into(), "--norc".into(), "-s".into()]
             }
         };
-        let (argv, guest_workdir) = match ws::enter_session(session, command, env) {
-            Ok(entered) => entered,
-            Err(err) => {
-                self.stderr(write, &Refusal::failed(err.message).message)
-                    .await;
-                return 1;
-            }
-        };
+        let (argv, guest_workdir) =
+            match ws::enter_session(session, command, env, self.terminal.is_some()) {
+                Ok(entered) => entered,
+                Err(err) => {
+                    self.stderr(write, &Refusal::failed(err.message).message)
+                        .await;
+                    return 1;
+                }
+            };
         let ran = match &self.terminal {
             Some(terminal) => run_pty(&argv, &guest_workdir, terminal, write, input).await,
             None => run_piped(&argv, write, input).await,
@@ -969,16 +988,16 @@ fn with_bearer(app: Router, secret: &str) -> Router {
 /// What `/.well-known/rig` advertises: `RIG_SSH_PUBLIC`, else the listen port
 /// on the public host (or on no host, for the client to fill in).
 pub(crate) fn advertised() -> Option<String> {
-    if let Ok(public) = std::env::var("RIG_SSH_PUBLIC") {
+    if let Ok(public) = rig_core::core::env::var("RIG_SSH_PUBLIC") {
         if !public.is_empty() {
             return Some(public);
         }
     }
-    let listen = std::env::var("RIG_SSH_LISTEN")
+    let listen = rig_core::core::env::var("RIG_SSH_LISTEN")
         .ok()
         .filter(|v| !v.is_empty())?;
     let port = listen.rsplit(':').next()?.to_string();
-    let host = std::env::var("RIG_PUBLIC_URL")
+    let host = rig_core::core::env::var("RIG_PUBLIC_URL")
         .ok()
         .and_then(|url| url::Url::parse(&url).ok())
         .and_then(|url| url.host_str().map(str::to_string))
@@ -1096,6 +1115,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
+            trigger_key: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let home = dir.join(format!("{name}-home"));
@@ -1122,15 +1142,15 @@ mod tests {
     }
 
     struct Runner {
-        dir: tempfile::TempDir,
+        dir: crate::test_support::TestDir,
         state: AppState,
         addr: std::net::SocketAddr,
     }
 
     /// A server whose only catalog agent is `echo`.
     async fn runner() -> Runner {
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::tests::test_state(dir.path());
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = crate::test_support::test_state(dir.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let options = Options {
@@ -1328,6 +1348,10 @@ mod tests {
     #[tokio::test]
     async fn exec_runs_in_the_session_with_stdin_and_its_exit_status() {
         let Some(tools) = tools() else { return };
+        assert!(
+            crate::use_built_sandbox_helper(),
+            "no rig-runtime binary beside the tests: run `cargo test -p rig-runtime`"
+        );
         let runner = runner().await;
         let root = fake_root(runner.dir.path(), &tools);
         let id = seed(
@@ -1366,6 +1390,37 @@ mod tests {
         .await;
         assert_eq!(outcome.code, Some(0), "{:?}", outcome.stderr);
         let pid = outcome.stdout.trim().to_string();
+        // Every exec of the session shares one PID namespace, which holds
+        // nothing but the session: no runtime, no other session.
+        let outcome = exec(
+            &handle,
+            "n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo $n; tr '\\0' ' ' < /proc/1/cmdline",
+            b"",
+        )
+        .await;
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        let mut lines = outcome.stdout.lines();
+        let count: usize = lines.next().unwrap_or("0").parse().unwrap_or(0);
+        assert!(count <= 8, "{}", outcome.stdout);
+        assert!(
+            lines.next().unwrap_or("").contains("bwrap"),
+            "{}",
+            outcome.stdout
+        );
+        let other = seed(
+            &runner.state,
+            runner.dir.path(),
+            "other",
+            &root,
+            SessionStatus::Idle,
+        );
+        let elsewhere = runner.connect(&other, &key).await;
+        let outcome = exec(&elsewhere, &format!("kill -0 {pid}"), b"").await;
+        assert_ne!(
+            outcome.code,
+            Some(0),
+            "another session sees {pid}: {outcome:?}"
+        );
         let outcome = exec(&handle, &format!("kill -0 {pid} && kill {pid}"), b"").await;
         assert_eq!(outcome.code, Some(0), "{outcome:?}");
 
@@ -2144,8 +2199,8 @@ mod tests {
 
     #[test]
     fn an_unbound_session_is_not_an_address() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = crate::tests::test_state(dir.path());
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = crate::test_support::test_state(dir.path());
         let record = state
             .registry
             .begin_unbound("u1", "nix", None, None)

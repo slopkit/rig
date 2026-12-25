@@ -138,25 +138,21 @@ pub fn apply_home_copies(home_dir: &Path, root_store_path: &str) -> Result<(), R
         if !Path::new(&src).exists() {
             return Err(RigError::new(format!("copies.json: missing {src}")));
         }
-        let dest_path = home_dir.join(dest);
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| RigError::new(format!("copies.json: {e}")))?;
-        }
-        let _ = std::fs::remove_dir_all(&dest_path);
-        let _ = std::fs::remove_file(&dest_path);
-        let output = Command::new("cp")
-            .args(["--reflink=auto", "-a", "--", &src])
-            .arg(&dest_path)
-            .output()
-            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        // By descriptor and without the store's hard links (an optimised
+        // store shares inodes), so each copy is a file the session can own.
+        let home = crate::beneath::Root::open(home_dir)
+            .map_err(|e| RigError::new(format!("copies.json: {e}")))?;
+        let _ = home.remove(Path::new(dest));
+        let src = Path::new(&src);
+        let (Some(src_dir), Some(src_name)) = (src.parent(), src.file_name()) else {
             return Err(RigError::new(format!(
-                "cp copies {dest}: {}",
-                stderr.trim()
+                "copies.json: invalid source for {dest}"
             )));
-        }
+        };
+        let src_root = crate::beneath::Root::open(src_dir)
+            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
+        crate::beneath::copy_tree(&src_root, Path::new(src_name), &home, Path::new(dest))
+            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
     }
     Ok(())
 }
@@ -166,19 +162,16 @@ pub fn apply_home_copies(home_dir: &Path, root_store_path: &str) -> Result<(), R
 /// out is refused.
 fn apply_home_seed(home: &Path, seed: &crate::session::HomeSeed) -> Result<(), RigError> {
     let seed_dir = Path::new(&seed.dir);
+    let home_root = crate::beneath::Root::open(home)
+        .map_err(|e| RigError::new(format!("cannot open the home: {e}")))?;
     if seed_dir.is_dir() {
-        let output = Command::new("cp")
-            .args(["-a", "--reflink=auto", "--"])
-            .arg(seed_dir.join("."))
-            .arg(home)
-            .output()
-            .map_err(|e| RigError::new(format!("cannot run cp: {e}")))?;
-        if !output.status.success() {
-            return Err(RigError::new(format!(
-                "cannot restore the home: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
+        // By descriptor, links copied as links, and neither the source's
+        // owner nor its hard links: every file is the new session's own once
+        // its files are handed over.
+        let seed_root = crate::beneath::Root::open(seed_dir)
+            .map_err(|e| RigError::new(format!("cannot restore the home: {e}")))?;
+        crate::beneath::copy_tree(&seed_root, Path::new(""), &home_root, Path::new(""))
+            .map_err(|e| RigError::new(format!("cannot restore the home: {e}")))?;
     }
     for rel in &seed.deleted {
         let safe = !rel.is_empty()
@@ -190,16 +183,7 @@ fn apply_home_seed(home: &Path, seed: &crate::session::HomeSeed) -> Result<(), R
                 "overlay: invalid deleted path {rel}"
             )));
         }
-        let path = home.join(rel);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-            Ok(_) => {
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(_) => {}
-        }
+        let _ = home_root.remove(Path::new(rel));
     }
     make_writable(home).map_err(|e| RigError::new(format!("cannot make home writable: {e}")))
 }
@@ -277,6 +261,142 @@ pub fn assert_safe_clone_url(url: &str) -> Result<(), RigError> {
     Ok(())
 }
 
+/// A root runtime clones for tenants, so it fetches over `https` only: no
+/// local path (`file://` would copy runtime data into the workdir), no `ext::`
+/// or `fd::` transport, no ssh with the runtime's keys.
+pub fn assert_https_clone_url(url: &str) -> Result<(), RigError> {
+    let https = url
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+    if !https || url.contains("::") {
+        return Err(RigError::new(format!(
+            "a hosted runtime clones only https:// urls, got {url:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The transports git may use for a clone (`GIT_ALLOW_PROTOCOL`): only
+/// `https` on a root runtime; the user's own transports on a runtime that is
+/// not root. `ext` and `fd` run a program or read a descriptor: never.
+fn clone_protocols(root: bool) -> &'static str {
+    if root {
+        "https"
+    } else {
+        "https:http:ssh:git:file"
+    }
+}
+
+/// `-c` settings that deny every transport but [`clone_protocols`].
+fn clone_protocol_args(root: bool) -> Vec<String> {
+    let mut args = vec!["-c".to_string(), "protocol.allow=never".to_string()];
+    for protocol in clone_protocols(root).split(':') {
+        args.extend([
+            "-c".to_string(),
+            format!("protocol.{protocol}.allow=always"),
+        ]);
+    }
+    if root {
+        args.extend(["-c".to_string(), "protocol.file.allow=never".to_string()]);
+    }
+    args
+}
+
+/// The bwrap argv a root runtime clones with: as the session's user, inside
+/// the session's network namespace (its firewall, and its `/etc/hosts` with
+/// the public names), with an empty environment, no system or global git
+/// config, no hooks, no LFS smudge and `https` alone. The workdir is the only
+/// writable path; the store, the system dirs and the CA bundle are read-only.
+/// The holder is started here when the session has none yet, and the session
+/// start reuses it.
+fn sandboxed_clone_argv(
+    session_id: &str,
+    workdir: &Path,
+    identity: crate::session_ns::Identity,
+    git_args: &[String],
+    auth: &[(String, String)],
+) -> Result<Vec<String>, RigError> {
+    let bwrap = crate::bwrap::resolve_bwrap()?;
+    if !crate::session_net::enabled() {
+        return Err(RigError::new(
+            "a root runtime clones only inside the session's own network",
+        ));
+    }
+    crate::session_ns::session_namespace(session_id, &bwrap, Some(identity))?;
+    let net = crate::session_ns::session_net(session_id)
+        .ok_or_else(|| RigError::new(format!("session {session_id} has no network of its own")))?;
+    let git = crate::session_git::git_binary()?;
+    let workdir = workdir.to_string_lossy().into_owned();
+    let mut argv = vec![
+        bwrap,
+        "--unshare-all".to_string(),
+        "--share-net".to_string(),
+        // No `--die-with-parent`: the clone is spawned from a blocking-pool
+        // thread, and PDEATHSIG fires when that thread exits, killing a
+        // clone that outlives it. A failed create aborts it instead.
+        "--new-session".to_string(),
+        "--cap-drop".to_string(),
+        "ALL".to_string(),
+        "--clearenv".to_string(),
+    ];
+    for dir in ["/nix/store", "/usr", "/bin", "/lib", "/lib64"] {
+        argv.extend([
+            "--ro-bind-try".to_string(),
+            dir.to_string(),
+            dir.to_string(),
+        ]);
+    }
+    argv.extend(crate::bwrap::host_resolver_binds());
+    let mut env: Vec<(String, String)> = vec![
+        ("HOME".into(), "/tmp".into()),
+        ("LC_ALL".into(), "C".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("GIT_ALLOW_PROTOCOL".into(), clone_protocols(true).into()),
+        ("GIT_LFS_SKIP_SMUDGE".into(), "1".into()),
+    ];
+    if let Some(ca) = rig_core::core::env::var("SSL_CERT_FILE")
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+    {
+        let ca = ca.to_string_lossy().into_owned();
+        if !ca.starts_with("/nix/store/") {
+            argv.extend(["--ro-bind".to_string(), ca.clone(), ca.clone()]);
+        }
+        env.push(("GIT_SSL_CAINFO".into(), ca.clone()));
+        env.push(("SSL_CERT_FILE".into(), ca));
+    }
+    env.extend(auth.iter().cloned());
+    argv.extend([
+        "--proc".to_string(),
+        "/proc".to_string(),
+        "--dev".to_string(),
+        "/dev".to_string(),
+        "--tmpfs".to_string(),
+        "/tmp".to_string(),
+        "--bind".to_string(),
+        workdir.clone(),
+        workdir.clone(),
+    ]);
+    for (key, value) in env {
+        argv.extend(["--setenv".to_string(), key, value]);
+    }
+    argv.extend(["--chdir".to_string(), workdir, git]);
+    argv.extend(clone_protocol_args(true));
+    argv.extend(
+        [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "submodule.recurse=false",
+        ]
+        .into_iter()
+        .flat_map(|setting| ["-c".to_string(), setting.to_string()]),
+    );
+    argv.extend(git_args.iter().cloned());
+    crate::session_ns::wrap_net(argv, Some(identity), None, Some(net))
+}
+
 /// Refs also become argv, and `--branch` is not the only way git reads them.
 pub fn assert_safe_clone_ref(git_ref: &str) -> Result<(), RigError> {
     if git_ref.starts_with('-') {
@@ -290,27 +410,102 @@ pub fn assert_safe_clone_ref(git_ref: &str) -> Result<(), RigError> {
     Ok(())
 }
 
-/// Git env for private clones: Basic auth header, never a token on argv.
+/// Git env for private clones: Basic auth header, never a token on argv,
+/// sent only to `host` (`https://<host>/`, [`clone_credential`]). No host, no
+/// credential.
 pub fn clone_git_env(token: Option<&str>, host: Option<&str>) -> Vec<(String, String)> {
-    let Some(token) = token else {
+    let (Some(token), Some(host)) = (token, host) else {
         return Vec::new();
     };
-    let gitlab_host = host
-        .map(str::to_string)
-        .or_else(|| std::env::var("GITLAB_HOST").ok())
-        .unwrap_or_else(|| "gitlab.techtailors.net".to_string());
-    let basic = base64_encode(format!("oauth2:{token}").as_bytes());
+    // GitHub takes an installation or personal token as the password of any
+    // user; GitLab's documented user for a token is `oauth2`.
+    let user = if host_without_port(host) == "github.com" {
+        "x-access-token"
+    } else {
+        "oauth2"
+    };
+    let basic = base64_encode(format!("{user}:{token}").as_bytes());
     vec![
         ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
         (
             "GIT_CONFIG_KEY_0".to_string(),
-            format!("http.https://{gitlab_host}/.extraHeader"),
+            format!("http.https://{host}/.extraHeader"),
         ),
         (
             "GIT_CONFIG_VALUE_0".to_string(),
             format!("Authorization: Basic {basic}"),
         ),
     ]
+}
+
+/// The `host[:port]` of an `https://` clone URL, lowercase; `None` for any
+/// other URL or one with user info.
+pub fn clone_url_host(url: &str) -> Option<String> {
+    let head = url.get(..8)?;
+    if !head.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &url[8..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    if host.is_empty() || host.contains('@') || host.contains('\\') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn host_without_port(host: &str) -> &str {
+    host.rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(name, _)| name)
+}
+
+/// Which credential a clone of `url` sends, and to which host: always the
+/// URL's own host, and only a credential meant for it.
+///
+/// - `github.com`: `GITHUB_TOKEN` from the caller (`caller`: the create or
+///   trigger env, then the creating token's bag), else the layer's.
+/// - Any other host: the caller's `GITLAB_TOKEN`, whose sender chose the URL
+///   too; else the layer's `GITLAB_TOKEN` (`layer`: the operator's grant) only
+///   when the host is the layer's `GITLAB_HOST` (else the runtime's, else
+///   `gitlab.techtailors.net`), so a URL a client names never receives the
+///   operator's token.
+pub fn clone_credential(
+    url: &str,
+    caller: &std::collections::BTreeMap<String, String>,
+    layer: &[(String, String)],
+) -> (Option<String>, Option<String>) {
+    let Some(host) = clone_url_host(url) else {
+        return (None, None);
+    };
+    let from_caller = |name: &str| {
+        caller
+            .get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let from_layer = |name: &str| {
+        layer
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let token = if host_without_port(&host) == "github.com" {
+        from_caller("GITHUB_TOKEN").or_else(|| from_layer("GITHUB_TOKEN"))
+    } else if let Some(token) = from_caller("GITLAB_TOKEN") {
+        Some(token)
+    } else {
+        let operator_host = from_layer("GITLAB_HOST")
+            .or_else(|| rig_core::core::env::var("GITLAB_HOST").ok())
+            .unwrap_or_else(|| "gitlab.techtailors.net".to_string())
+            .to_ascii_lowercase();
+        from_layer("GITLAB_TOKEN").filter(|_| operator_host == host)
+    };
+    match token {
+        Some(token) => (Some(token), Some(host)),
+        None => (None, None),
+    }
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -365,6 +560,7 @@ pub fn validate_workdir_name(name: &str) -> Result<(), RigError> {
 }
 
 fn prepare_workdir(
+    session_id: &str,
     workdir: &WorkdirSpec,
     layout: &SessionFsLayout,
     data_dir: &Path,
@@ -393,6 +589,9 @@ fn prepare_workdir(
             git_ref,
             depth,
         } => {
+            if crate::session_ns::runtime_is_root() {
+                assert_https_clone_url(url)?;
+            }
             assert_safe_clone_url(url)?;
             if let Some(git_ref) = git_ref {
                 assert_safe_clone_ref(git_ref)?;
@@ -403,21 +602,48 @@ fn prepare_workdir(
                     layout.workdir_dir.display()
                 ))
             })?;
-            let depth = clone_depth(*depth, std::env::var("RIG_CLONE_DEPTH").ok().as_deref());
-            let mut cmd = Command::new("git");
-            cmd.arg("clone");
+            let depth = clone_depth(
+                *depth,
+                rig_core::core::env::var("RIG_CLONE_DEPTH").ok().as_deref(),
+            );
+            let mut git_args = vec!["clone".to_string()];
             // Depth 0 is the full history, which a reviewer needs for a merge
             // base. The flag is omitted rather than passed as `--depth 0`,
             // which git rejects.
             if depth > 0 {
-                cmd.args(["--depth", &depth.to_string()]);
+                git_args.extend(["--depth".to_string(), depth.to_string()]);
             }
             if let Some(git_ref) = git_ref {
-                cmd.arg("--branch").arg(git_ref);
+                git_args.extend(["--branch".to_string(), git_ref.clone()]);
             }
-            cmd.arg("--").arg(url).arg(".");
-            cmd.current_dir(&layout.workdir_dir);
-            cmd.envs(clone_git_env(clone_token, gitlab_host));
+            git_args.extend(["--".to_string(), url.clone(), ".".to_string()]);
+            let auth = clone_git_env(clone_token, gitlab_host);
+            let mut cmd = if crate::session_ns::runtime_is_root() {
+                let identity = crate::session_ns::identity_at(
+                    &layout.home_dir.to_string_lossy(),
+                    &layout.workdir_dir.to_string_lossy(),
+                )?
+                .ok_or_else(|| RigError::new("a root runtime clones only as the session's user"))?;
+                crate::session_ns::own_new_dir(data_dir, &layout.workdir_dir, identity)?;
+                let argv = sandboxed_clone_argv(
+                    session_id,
+                    &layout.workdir_dir,
+                    identity,
+                    &git_args,
+                    &auth,
+                )?;
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]).env_clear();
+                cmd
+            } else {
+                let mut cmd = Command::new("git");
+                cmd.args(clone_protocol_args(false))
+                    .args(&git_args)
+                    .current_dir(&layout.workdir_dir)
+                    .env("GIT_ALLOW_PROTOCOL", clone_protocols(false))
+                    .envs(auth);
+                cmd
+            };
             runtime_log(format!(
                 "git clone start url={url} ref={} token={} host={}",
                 git_ref.as_deref().unwrap_or("(default)"),
@@ -462,14 +688,58 @@ pub struct PendingClone {
 }
 
 impl PendingClone {
-    /// Block until the clone exits; an error carries git's stderr.
-    pub fn wait(self) -> Result<(), RigError> {
-        let output = self
-            .child
-            .wait_with_output()
-            .map_err(|e| RigError::new(format!("git clone failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+    /// Block until the clone exits; an error carries git's stderr. A clone
+    /// that runs past `RIG_CLONE_TIMEOUT_MS` (default 10 minutes) or grows
+    /// the workdir past `RIG_CLONE_MAX_BYTES` (default 10 GiB) is killed, so
+    /// a slow or endless server cannot hold a create (and its session slot)
+    /// forever.
+    pub fn wait(mut self) -> Result<(), RigError> {
+        let timeout = std::time::Duration::from_millis(env_limit("RIG_CLONE_TIMEOUT_MS", 600_000));
+        let max_bytes = env_limit("RIG_CLONE_MAX_BYTES", 10 << 30);
+        let mut next_size_check = std::time::Instant::now();
+        // Drain both pipes while waiting, so a chatty git never blocks on a
+        // full pipe.
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+                }
+                buf
+            })
+        };
+        let stdout = drain(self.child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = drain(self.child.stderr.take().map(|p| Box::new(p) as _));
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(RigError::new(format!("git clone failed: {e}"))),
+            }
+            let why = if self.started.elapsed() >= timeout {
+                Some(format!("it ran past {} s", timeout.as_secs()))
+            } else if std::time::Instant::now() >= next_size_check {
+                next_size_check = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                (tree_bytes(&self.workdir, max_bytes) > max_bytes)
+                    .then(|| format!("it grew past {max_bytes} bytes"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                runtime_log(format!(
+                    "git clone killed ms={}: {why}",
+                    self.started.elapsed().as_millis()
+                ));
+                return Err(RigError::new(format!("git clone stopped: {why}")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let _ = stdout.join();
+        let stderr = stderr.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
             runtime_log(format!(
                 "git clone failed ms={} stderr={}",
                 self.started.elapsed().as_millis(),
@@ -495,7 +765,69 @@ impl PendingClone {
     }
 }
 
+/// A positive integer setting, else `default`.
+fn env_limit(name: &str, default: u64) -> u64 {
+    rig_core::core::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+/// Bytes under `dir` (no link followed), counting stops once past `cap`.
+fn tree_bytes(dir: &Path, cap: u64) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+            if total > cap {
+                return total;
+            }
+        }
+    }
+    total
+}
+
 /// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
+/// Create session `session_id`'s nix overlay (`sessions/<id>/nix/{upper,work,state}`)
+/// before the session exists, its database seeded from the shared store's, so
+/// a fork can install its store paths there rather than into the shared
+/// store. Returns (lower, upper, state). Session setup keeps what it finds.
+pub fn seed_session_store(
+    data_dir: &Path,
+    session_id: &str,
+) -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let nix_dir = SessionFsLayout::new(data_dir, session_id)
+        .session_dir
+        .join("nix");
+    let (upper, work, state) = (
+        nix_dir.join("upper"),
+        nix_dir.join("work"),
+        nix_dir.join("state"),
+    );
+    for dir in [&upper, &work, &state] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let shared = data_dir.join("store");
+    let shared_db = shared.join("nix/var/nix/db");
+    let dest_db = state.join("db");
+    if shared_db.exists() && !dest_db.exists() {
+        copy_dir_contents(&shared_db, &dest_db)?;
+    }
+    Ok((shared.join("nix/store"), upper, state))
+}
+
 fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
@@ -618,6 +950,7 @@ pub fn prepare_session_fs_deferred(
     };
 
     let (workdir_host_path, clone) = prepare_workdir(
+        &input.session_id,
         &input.workdir,
         &layout,
         data_dir,
@@ -711,6 +1044,56 @@ impl Drop for CloneGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_clone_credential_goes_only_to_the_clone_urls_host() {
+        let layer = vec![
+            ("GITLAB_TOKEN".to_string(), "operator-pat".to_string()),
+            ("GITLAB_HOST".to_string(), "gitlab.example.net".to_string()),
+        ];
+        let none = BTreeMap::new();
+        // The operator's token reaches only the operator's GitLab.
+        assert_eq!(
+            clone_credential("https://gitlab.example.net/g/p.git", &none, &layer),
+            (
+                Some("operator-pat".into()),
+                Some("gitlab.example.net".into())
+            )
+        );
+        assert_eq!(
+            clone_credential("https://evil.example/g/p.git", &none, &layer),
+            (None, None)
+        );
+        assert_eq!(
+            clone_credential(
+                "https://gitlab.example.net@evil.example/p.git",
+                &none,
+                &layer
+            ),
+            (None, None)
+        );
+        // A caller's GitHub token goes to github.com, whatever GITLAB_HOST says.
+        let caller: BTreeMap<String, String> = [
+            ("GITHUB_TOKEN".to_string(), "gh-pat".to_string()),
+            ("GITLAB_TOKEN".to_string(), "caller-pat".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            clone_credential("https://github.com/acme/private.git", &caller, &layer),
+            (Some("gh-pat".into()), Some("github.com".into()))
+        );
+        // The caller's own GitLab token goes where the caller points it.
+        assert_eq!(
+            clone_credential("https://gitlab.com/acme/p.git", &caller, &layer),
+            (Some("caller-pat".into()), Some("gitlab.com".into()))
+        );
+        let env = clone_git_env(Some("gh-pat"), Some("github.com"));
+        assert_eq!(env[1].1, "http.https://github.com/.extraHeader");
+        assert!(clone_git_env(Some("pat"), None).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -832,6 +1215,48 @@ mod tests {
                 depth: None,
             },
             ..prepare(dir, dir)
+        }
+    }
+
+    #[test]
+    fn a_root_runtime_clones_https_only() {
+        assert!(assert_https_clone_url("https://gitlab.techtailors.net/a/b.git").is_ok());
+        for bad in [
+            "file:///data/rigdb.sqlite",
+            "/data/workdirs/other",
+            "http://169.254.169.254/latest",
+            "ssh://git@gitlab.techtailors.net/a/b.git",
+            "git@gitlab.techtailors.net:a/b.git",
+            "ext::sh -c id",
+            "fd::3",
+            "https::x",
+        ] {
+            assert!(
+                assert_https_clone_url(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clone_allows_no_transport_but_the_listed_ones() {
+        let root = clone_protocol_args(true);
+        for setting in [
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            "protocol.file.allow=never",
+        ] {
+            assert!(
+                root.iter().any(|arg| arg == setting),
+                "{setting} in {root:?}"
+            );
+        }
+        assert_eq!(clone_protocols(true), "https");
+        for protocols in [clone_protocols(true), clone_protocols(false)] {
+            assert!(
+                !protocols.split(':').any(|p| p == "ext" || p == "fd"),
+                "{protocols}"
+            );
         }
     }
 

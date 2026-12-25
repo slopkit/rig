@@ -11,6 +11,7 @@ use std::sync::mpsc;
 
 use rig_core::oci::overlay::{keys, seal, unseal, OverlayRecord, Sealed};
 
+use crate::cli::commands::transfer::{body_from_chunks, human_bytes, ChannelWriter, CHUNK};
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
 use crate::core::output::Output;
@@ -104,7 +105,7 @@ pub fn push(out: &Output, destination: &str, args: ExportArgs<'_>) -> i32 {
         },
     )
     .and_then(|sealed| {
-        progress(out, &format!("pushing to {target}"));
+        out.progress(&format!("pushing to {target}"));
         let pushed =
             rig_core::oci::registry::push_layout_file(&file, &target, &cache, &work.join("blobs"))?;
         Ok((sealed, pushed))
@@ -203,7 +204,7 @@ pub fn move_session(out: &Output, runner: &str, keep: bool, args: ExportArgs<'_>
         },
     )
     .and_then(|sealed| {
-        progress(out, &format!("continuing it on {}", target.base_url()));
+        out.progress(&format!("continuing it on {}", target.base_url()));
         // Keep the name where the target has it free.
         let name = sealed.record.name.clone();
         let wanted = match &name {
@@ -240,10 +241,9 @@ pub fn move_session(out: &Output, runner: &str, keep: bool, args: ExportArgs<'_>
     };
     if !keep {
         if let Err(err) = block_on(source.stop(args.target)) {
-            progress(
-                out,
-                &format!("warning: the copy is up, but stopping the source failed: {err}"),
-            );
+            out.progress(&format!(
+                "warning: the copy is up, but stopping the source failed: {err}"
+            ));
         }
     }
     if out.json {
@@ -278,10 +278,7 @@ fn export_with(
     }
     let session = block_on(client.get(args.target))?;
     if !args.now && session.status == "running" {
-        progress(
-            out,
-            &format!("waiting for {} to finish its turn", args.target),
-        );
+        out.progress(&format!("waiting for {} to finish its turn", args.target));
     }
     let staging = staging_dir(args.output);
     let output: PathBuf = args.output.to_path_buf();
@@ -357,9 +354,7 @@ pub fn import(
         }
         result
     });
-    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|chunk| (chunk, rx))
-    }));
+    let body = body_from_chunks(rx);
     let imported = block_on(client.import_overlay(name, body));
     let record = unsealer
         .join()
@@ -367,34 +362,6 @@ pub fn import(
     // A decryption failure explains a broken upload better than the upload.
     let record = record?;
     Ok((Some(record), imported?))
-}
-
-pub(crate) const CHUNK: usize = 256 * 1024;
-
-/// A blocking writer feeding the async upload in chunks.
-pub(crate) struct ChannelWriter {
-    pub(crate) tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
-    pub(crate) buf: Vec<u8>,
-}
-
-impl io::Write for ChannelWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        if self.buf.len() >= CHUNK {
-            self.flush()?;
-        }
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK));
-        self.tx
-            .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the runtime closed the import"))
-    }
 }
 
 /// `--to @prod` names a runner: encrypt to its pinned DID's key (it opens
@@ -423,14 +390,11 @@ fn runner_recipients(to: &[String]) -> Result<Vec<String>, RigError> {
 /// base is not one this machine could hand to someone else.
 fn warn_about_base(out: &Output, sealed: &Sealed) {
     let Some(digest) = &sealed.record.image_digest else {
-        progress(
-            out,
-            &format!(
-                "note: {} has no image digest (a workspace agent); the importer must be able to build {} itself",
-                sealed.record.name.as_deref().unwrap_or(&sealed.record.session_id),
-                sealed.record.agent
-            ),
-        );
+        out.progress(&format!(
+            "note: {} has no image digest (a workspace agent); the importer must be able to build {} itself",
+            sealed.record.name.as_deref().unwrap_or(&sealed.record.session_id),
+            sealed.record.agent
+        ));
         return;
     };
     let known = open_rig_db(Paths::from_env().data_dir())
@@ -440,13 +404,10 @@ fn warn_about_base(out: &Output, sealed: &Sealed) {
         })
         .flatten();
     if known.is_none() {
-        progress(
-            out,
-            &format!(
-                "note: the base {} ({digest}) is not in this machine's inventory; whoever runs the overlay needs it from {}",
-                sealed.record.agent, sealed.record.agent
-            ),
-        );
+        out.progress(&format!(
+            "note: the base {} ({digest}) is not in this machine's inventory; whoever runs the overlay needs it from {}",
+            sealed.record.agent, sealed.record.agent
+        ));
     }
 }
 
@@ -478,27 +439,6 @@ impl Read for ChannelReader {
         buf[..n].copy_from_slice(&self.chunk[self.at..self.at + n]);
         self.at += n;
         Ok(n)
-    }
-}
-
-fn progress(out: &Output, line: &str) {
-    if !out.quiet {
-        eprintln!("{line}");
-    }
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit + 1 < UNITS.len() {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

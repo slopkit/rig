@@ -41,6 +41,68 @@ pub fn stale_entries(
         .collect()
 }
 
+/// The shared store's lock. A pull, an import, a create and an agent
+/// resolve hold it for reading while they install into or root paths of
+/// `store/nix/store`; a GC pass holds it for writing while it computes what
+/// is unreferenced and deletes it, so it never deletes a path an install
+/// has written but not yet recorded.
+pub fn store_lock() -> &'static tokio::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    static ROOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
+/// Keep `roots` (store paths) live for session `id` until
+/// [`release_roots`]: a create resolves them under [`store_lock`] but names
+/// them in its record only when it writes it, after the clone and the start.
+/// Until then no record references them, and a root older than GC's grace (a
+/// reused image) would be deleted under the starting session. Call it with
+/// the store lock still held.
+pub fn hold_roots(id: &str, roots: &[&str]) {
+    let roots = roots
+        .iter()
+        .filter(|root| !root.is_empty())
+        .map(|root| root.to_string())
+        .collect();
+    in_flight()
+        .lock()
+        .expect("in-flight roots")
+        .insert(id.to_string(), roots);
+}
+
+/// Drop what [`hold_roots`] held for `id`: its record is written (or the
+/// create failed).
+pub fn release_roots(id: &str) {
+    in_flight().lock().expect("in-flight roots").remove(id);
+}
+
+/// Every root a create in flight holds ([`hold_roots`]).
+pub fn in_flight_roots() -> Vec<String> {
+    in_flight()
+        .lock()
+        .expect("in-flight roots")
+        .values()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// Releases a session's held roots when dropped: the create path holds one
+/// from start to the record write, whichever way it returns.
+pub struct HeldRoots(pub String);
+
+impl Drop for HeldRoots {
+    fn drop(&mut self) {
+        release_roots(&self.0);
+    }
+}
+
 pub fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -203,6 +265,39 @@ mod tests {
         assert_eq!(report.store_paths, 1);
     }
 
+    /// A create holds its roots from resolve to the record write; GC keeps
+    /// them however old they are, and drops them once released.
+    #[test]
+    fn gc_pass_skips_the_roots_of_a_create_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        // Unique to this test: the in-flight set is process-wide.
+        let root = store_dir.join("inflight-root-7c1d");
+        let home = store_dir.join("inflight-home-7c1d");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        super::hold_roots(
+            "creating-7c1d",
+            &[
+                "/nix/store/inflight-home-7c1d",
+                "/nix/store/inflight-root-7c1d",
+            ],
+        );
+        reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
+        assert!(
+            root.exists() && home.exists(),
+            "an in-flight create's roots are kept"
+        );
+
+        drop(super::HeldRoots("creating-7c1d".into()));
+        reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
+        assert!(
+            !root.exists() && !home.exists(),
+            "released, nothing names them"
+        );
+    }
+
     #[test]
     fn gc_pass_retains_a_store_path_referenced_only_by_a_pulled_image() {
         let dir = tempfile::tempdir().unwrap();
@@ -277,6 +372,265 @@ mod tests {
             "store GC must fail closed and delete nothing when closure is unknown"
         );
         assert_eq!(report.store_paths, 0);
+    }
+
+    /// A Nix database at `db` registering `paths`, each with its references.
+    fn nix_db(db: &std::path::Path, paths: &[(&str, &[&str])]) {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
+                registrationTime INTEGER NOT NULL DEFAULT 1);
+             CREATE TABLE Refs (referrer INTEGER NOT NULL, reference INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (path, _) in paths {
+            conn.execute(
+                "INSERT INTO ValidPaths (path) VALUES (?1)",
+                [format!("/nix/store/{path}")],
+            )
+            .unwrap();
+        }
+        for (path, refs) in paths {
+            for reference in *refs {
+                conn.execute(
+                    "INSERT INTO Refs SELECT a.id, b.id FROM ValidPaths a, ValidPaths b \
+                     WHERE a.path = ?1 AND b.path = ?2",
+                    [
+                        format!("/nix/store/{path}"),
+                        format!("/nix/store/{reference}"),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn pull_image_row(data_dir: &std::path::Path, name: &str, store_path: &str) {
+        let mut db = open_rig_db(data_dir).unwrap();
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: name.into(),
+            tag: "latest".into(),
+            repo: "https://repo.slopkit.dev".into(),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/latest"),
+            ..Default::default()
+        };
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: card.image.clone(),
+                card,
+                store_path: Some(store_path.into()),
+                materialize_store_path: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_index_entry_no_store_holds_does_not_stop_the_store_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        for path in ["root", "dep", "forkdep", "orphan"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &dir.path().join("store/nix/var/nix/db/db.sqlite"),
+            &[
+                ("root", &["dep"]),
+                ("dep", &[]),
+                ("forkdep", &[]),
+                ("orphan", &[]),
+            ],
+        );
+        // A fork's root lives in its overlay, registered in its own database,
+        // and needs a path of the shared lower store.
+        nix_db(
+            &dir.path().join("sessions/fork/nix/state/db/db.sqlite"),
+            &[("forkroot", &["forkdep"]), ("forkdep", &[])],
+        );
+        store
+            .upsert(&record(
+                "live",
+                SessionStatus::Idle,
+                None,
+                Some(fs_for("", "/nix/store/root")),
+            ))
+            .unwrap();
+        store
+            .upsert(&record(
+                "fork",
+                SessionStatus::Idle,
+                None,
+                Some(fs_for("", "/nix/store/forkroot")),
+            ))
+            .unwrap();
+        // The index names a path that was never realized here.
+        pull_image_row(dir.path(), "echo", "/nix/store/kit-layer-echo-root");
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        for kept in ["root", "dep", "forkdep"] {
+            assert!(store_dir.join(kept).exists(), "{kept} is still needed");
+        }
+        assert!(
+            !store_dir.join("orphan").exists(),
+            "nothing needs the orphan"
+        );
+        assert_eq!(report.store_paths, 1);
+    }
+
+    #[test]
+    fn a_root_in_the_store_that_no_database_registers_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        for path in ["unregistered", "orphan"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &dir.path().join("store/nix/var/nix/db/db.sqlite"),
+            &[("orphan", &[])],
+        );
+        pull_image_row(dir.path(), "echo", "/nix/store/unregistered");
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert!(
+            store_dir.join("orphan").exists(),
+            "its references are unknown, so the pass deletes nothing"
+        );
+        assert_eq!(report.store_paths, 0);
+    }
+
+    fn set_registered(db: &std::path::Path, path: &str, secs: i64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "UPDATE ValidPaths SET registrationTime = ?1 WHERE path = ?2",
+            rusqlite::params![secs, format!("/nix/store/{path}")],
+        )
+        .unwrap();
+    }
+
+    fn registered(db: &std::path::Path, path: &str) -> bool {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM ValidPaths WHERE path = ?1",
+            [format!("/nix/store/{path}")],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    fn now_secs() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    #[test]
+    fn a_path_installed_within_grace_keeps_its_closure_and_the_rest_is_unregistered() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        let db = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        for path in ["fresh", "olddep", "orphan", ".links", "orphan.lock"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &db,
+            &[("fresh", &["olddep"]), ("olddep", &[]), ("orphan", &[])],
+        );
+        // Nix leaves every mtime at 1; only the registration time tells a
+        // path a pull just installed, and that pull has not recorded it yet.
+        set_registered(&db, "fresh", now_secs());
+        set_registered(&db, "olddep", now_secs() - 7200);
+        set_registered(&db, "orphan", now_secs() - 7200);
+
+        let report = reg.gc_pass(Duration::from_secs(3600), Duration::ZERO);
+
+        assert!(store_dir.join("fresh").exists());
+        assert!(store_dir.join("olddep").exists(), "the fresh path needs it");
+        assert!(!store_dir.join("orphan").exists());
+        assert!(
+            store_dir.join(".links").exists() && store_dir.join("orphan.lock").exists(),
+            "Nix's own entries are not store paths"
+        );
+        assert!(registered(&db, "fresh") && registered(&db, "olddep"));
+        assert!(
+            !registered(&db, "orphan"),
+            "a deleted path leaves the database in the same step"
+        );
+        assert_eq!(report.store_paths, 1);
+    }
+
+    /// A stopped session `id` created at `created` (seconds) whose overlay
+    /// database is whatever `plant` puts at `db`.
+    fn broken_session_gc(plant: impl Fn(&std::path::Path, &std::path::Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        let db = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        for path in ["early", "late"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(&db, &[("early", &[]), ("late", &[])]);
+        set_registered(&db, "early", now_secs() - 3 * 3600);
+        set_registered(&db, "late", now_secs() - 2 * 3600);
+        let mut broken = record("broken", SessionStatus::Stopped, None, None);
+        broken.created_at = chrono::DateTime::from_timestamp(now_secs() - 9000, 0)
+            .unwrap()
+            .to_rfc3339();
+        store.upsert(&broken).unwrap();
+        let session_db = dir.path().join("sessions/broken/nix/state/db/db.sqlite");
+        std::fs::create_dir_all(session_db.parent().unwrap()).unwrap();
+        plant(&session_db, dir.path());
+
+        let report = reg.gc_pass(Duration::from_secs(3600), Duration::ZERO);
+
+        assert!(
+            store_dir.join("early").exists(),
+            "the session may reference what was there when it ran"
+        );
+        assert!(
+            !store_dir.join("late").exists(),
+            "one broken session database does not stop the pass"
+        );
+        assert_eq!(report.store_paths, 1);
+        assert!(!dir.path().join(".gc-scratch").exists());
+    }
+
+    #[test]
+    fn a_fifo_session_database_does_not_stall_or_stop_the_store_gc() {
+        broken_session_gc(|db, _| {
+            let path = std::ffi::CString::new(db.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        });
+    }
+
+    #[test]
+    fn a_symlinked_session_database_is_not_followed() {
+        broken_session_gc(|db, data| {
+            std::os::unix::fs::symlink(data.join("store/nix/var/nix/db/db.sqlite"), db).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_hard_linked_session_database_is_refused() {
+        broken_session_gc(|db, data| {
+            let other = data.join("sessions/broken/other.sqlite");
+            nix_db(&other, &[]);
+            std::fs::hard_link(&other, db).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_garbage_session_database_is_refused() {
+        broken_session_gc(|db, _| std::fs::write(db, b"not a database").unwrap());
     }
 
     #[test]

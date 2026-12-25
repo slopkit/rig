@@ -35,6 +35,22 @@ use crate::tokens::{durable_id, scope, write_private, BagKey, Token};
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Longest parent chain validation walks; deeper is refused.
 const MAX_DEPTH: usize = 32;
+/// Most token records one bucket keeps: a mint into a full bucket is refused
+/// until [`TokenBags::prune_expired`] (each lifecycle tick) or a revocation
+/// makes room there. A bucket is one root's descendants, or the top-level
+/// records (minted by an administrative token) of one label family, so a
+/// burst under one root or one label (an operator's control tokens) never
+/// blocks another root's children (Agency's role tokens) or another
+/// family's top-level mints. Only an administrative token starts a bucket.
+pub const MAX_RECORDS_PER_BUCKET: usize = 5_000;
+/// How long an expired record stays listed before it is pruned.
+pub const EXPIRED_RECORD_GRACE_MS: i64 = 60 * 60 * 1000;
+
+/// A label's family: the label up to its last `/` (`agency/operator-control/x`
+/// → `agency/operator-control`), or the whole label without one.
+fn label_family(label: &str) -> &str {
+    label.rsplit_once('/').map_or(label, |(family, _)| family)
+}
 
 /// A fresh token id: 128 random bits, hex.
 pub fn new_jti() -> String {
@@ -75,6 +91,9 @@ pub struct TokenRecord {
     /// revocation. See the ADR's threat model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_bag_key: Option<String>,
+    /// Tenants whose sessions the token manages ([`Token::manages_session`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
 }
 
 impl std::fmt::Debug for TokenRecord {
@@ -102,6 +121,7 @@ impl TokenRecord {
             agents: self.agents.clone(),
             bag: None,
             opaque_id: None,
+            manages: self.manages.clone(),
         }
     }
 
@@ -126,6 +146,8 @@ pub struct TokenView {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
     pub secrets: Vec<String>,
     pub revoked: bool,
 }
@@ -188,6 +210,12 @@ pub struct MintRequest {
     /// not issue (another key, a wiped record) replaces nothing.
     #[serde(default)]
     pub replaces: Option<ReplacedToken>,
+    /// Tenants whose sessions the token may list, read, stop and delete
+    /// (administrative minter only; `label:<root label>` keys only): what a
+    /// session that stops other sessions holds instead of the
+    /// administrative token.
+    #[serde(default)]
+    pub manages: Option<Vec<String>>,
 }
 
 /// The token string a mint replaces. Never printed.
@@ -237,6 +265,29 @@ impl State {
         Some(chain)
     }
 
+    /// The cap bucket a record with this `parent` and `label` counts in: its
+    /// root's descendants, or its label family when it is top-level.
+    fn bucket(&self, parent: Option<&str>, label: &str) -> String {
+        let Some(mut top) = parent.map(str::to_string) else {
+            return format!("family:{}", label_family(label));
+        };
+        for _ in 0..MAX_DEPTH {
+            match self.records.get(&top).and_then(|r| r.parent.clone()) {
+                Some(next) => top = next,
+                None => break,
+            }
+        }
+        format!("root:{top}")
+    }
+
+    /// How many records count in `bucket`.
+    fn bucket_len(&self, bucket: &str) -> usize {
+        self.records
+            .values()
+            .filter(|r| self.bucket(r.parent.as_deref(), &r.label) == bucket)
+            .count()
+    }
+
     fn is_revoked(&self, jti: &str) -> bool {
         match self.chain(jti) {
             Some(chain) => chain.iter().any(|id| self.revoked.contains(id)),
@@ -256,10 +307,47 @@ pub struct TokenBags {
     keys: RunnerKeys,
     dir: PathBuf,
     revoked_path: PathBuf,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+}
+
+/// A read-only view of the runner's JWT tree: who a session's token acts for
+/// ([`crate::session_origin::session_tenants`]). Shares the store's state, so
+/// mints and revocations show at once.
+#[derive(Clone)]
+pub struct TokenTree(Arc<Mutex<State>>);
+
+impl TokenTree {
+    /// `jwt:<id>` for `jti` and every token above it, `label:<label>` of the
+    /// top one (a root, which only the administrative token mints), and
+    /// `operator` when `jti` itself is administrative. Empty when the token is
+    /// unknown, revoked (itself or a parent) or its chain is broken.
+    pub fn tenants_of(&self, jti: &str) -> Vec<String> {
+        let state = self.0.lock().expect("token bags");
+        let Some(chain) = state.chain(jti) else {
+            return Vec::new();
+        };
+        if chain.iter().any(|id| state.revoked.contains(id)) {
+            return Vec::new();
+        }
+        let mut tenants: Vec<String> = chain.iter().map(|id| format!("jwt:{id}")).collect();
+        if let Some(top) = chain.last().and_then(|id| state.records.get(id)) {
+            tenants.push(format!("label:{}", top.label));
+        }
+        if state.records.get(jti).is_some_and(|record| {
+            record.session_id.is_none() && record.scopes.iter().any(|s| s == scope::ALL)
+        }) {
+            tenants.push(crate::session_origin::OPERATOR_TENANT.to_string());
+        }
+        tenants
+    }
 }
 
 impl TokenBags {
+    /// The tree view [`TokenTree`] of this store.
+    pub fn tree(&self) -> TokenTree {
+        TokenTree(self.state.clone())
+    }
+
     /// Load `<runner_dir>/tokens/*.json` and `<runner_dir>/revoked.json`. An
     /// unreadable record is an error: starting without it would revoke a token
     /// silently (and every token it minted).
@@ -312,12 +400,78 @@ impl TokenBags {
             keys: RunnerKeys::new(identity)?,
             dir,
             revoked_path,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("token bags")
+    }
+
+    /// Forget every record that expired more than `grace_ms` before `now`
+    /// and that nothing still needs: no session in `held` was created with it
+    /// or with a token below it (a session's tenants are its token's chain,
+    /// [`TokenTree::tenants_of`]), and no SSH key logs in as it. Removed from
+    /// memory, from disk and from the denylist; returns their ids. A child
+    /// never outlives its parent (`mint` caps its expiry), so no kept record
+    /// loses an ancestor. Each wake mints a day-long operator control token,
+    /// so without this the store would only grow.
+    pub fn prune_expired(
+        &self,
+        now: i64,
+        grace_ms: i64,
+        held: &BTreeSet<String>,
+    ) -> Result<Vec<String>, RigError> {
+        let mut state = self.lock();
+        let mut needed = BTreeSet::new();
+        for jti in held {
+            if let Some(chain) = state.chain(jti) {
+                needed.extend(chain);
+            } else {
+                needed.insert(jti.clone());
+            }
+        }
+        let gone: Vec<String> = state
+            .records
+            .iter()
+            .filter(|(jti, record)| {
+                record.expires_at != 0
+                    && record.expires_at.saturating_add(grace_ms) <= now
+                    && record.ssh_keys.is_empty()
+                    && !needed.contains(*jti)
+            })
+            .map(|(jti, _)| jti.clone())
+            .collect();
+        if gone.is_empty() {
+            return Ok(gone);
+        }
+        for jti in &gone {
+            let path = self.dir.join(format!("{jti}.json"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(RigError::new(format!(
+                        "cannot remove {}: {e}",
+                        path.display()
+                    )))
+                }
+            }
+            state.records.remove(jti);
+        }
+        let before = state.revoked.len();
+        let records = &state.records;
+        let revoked: BTreeSet<String> = state
+            .revoked
+            .iter()
+            .filter(|jti| records.contains_key(*jti))
+            .cloned()
+            .collect();
+        if revoked.len() != before {
+            self.persist_revoked(&revoked)?;
+            state.revoked = revoked;
+        }
+        Ok(gone)
     }
 
     fn persist_record(&self, jti: &str, record: &TokenRecord) -> Result<(), RigError> {
@@ -361,6 +515,7 @@ impl TokenBags {
             agents: claims.agents,
             bag: Some(BagKey(claims.bag_identity)),
             opaque_id: None,
+            manages: record.manages.clone(),
         })
     }
 
@@ -372,6 +527,22 @@ impl TokenBags {
             return Err(TokenError::Forbidden(
                 "minting a token takes the administrative token or tokens:mint".into(),
             ));
+        }
+        let manages = request.manages.clone().unwrap_or_default();
+        if !manages.is_empty() {
+            if !admin {
+                return Err(TokenError::Forbidden(
+                    "only the administrative token mints a token that manages sessions".into(),
+                ));
+            }
+            if let Some(bad) = manages.iter().find(|key| {
+                key.strip_prefix("label:")
+                    .is_none_or(|label| label.trim().is_empty() || label != label.trim())
+            }) {
+                return Err(TokenError::Invalid(format!(
+                    "manages takes label:<root label> keys only, not {bad:?}"
+                )));
+            }
         }
         if !admin && minter.jti.is_none() {
             return Err(TokenError::Forbidden(
@@ -389,6 +560,11 @@ impl TokenBags {
                 .cloned()
                 .collect(),
         };
+        if !manages.is_empty() && !scopes.is_empty() {
+            return Err(TokenError::Invalid(
+                "a token that manages sessions holds no scope: it only lists, reads, stops and deletes them".into(),
+            ));
+        }
         for wanted in &scopes {
             if wanted != scope::ALL && !scope::KNOWN.contains(&wanted.as_str()) {
                 return Err(TokenError::Invalid(format!("unknown scope {wanted}")));
@@ -502,6 +678,7 @@ impl TokenBags {
             secrets,
             ssh_keys: Vec::new(),
             ssh_bag_key: None,
+            manages,
         };
         let mut record = record;
         {
@@ -526,6 +703,19 @@ impl TokenBags {
                 if state.is_revoked(parent) {
                     return Err(TokenError::Forbidden("the minting token is revoked".into()));
                 }
+            }
+            let bucket = state.bucket(minter.jti.as_deref(), &record.label);
+            if state.bucket_len(&bucket) >= MAX_RECORDS_PER_BUCKET {
+                let what = match minter.jti {
+                    Some(_) => "this token's root holds".to_string(),
+                    None => format!(
+                        "top-level tokens in label family {:?} hold",
+                        label_family(&record.label)
+                    ),
+                };
+                return Err(TokenError::Forbidden(format!(
+                    "{what} {MAX_RECORDS_PER_BUCKET} token records, the limit; revoke unused tokens (expired ones are pruned an hour after they expire)"
+                )));
             }
             self.persist_record(&jti, &record)?;
             state.records.insert(jti.clone(), record.clone());
@@ -725,6 +915,7 @@ impl TokenBags {
             parent: record.parent.clone(),
             session_id: record.session_id.clone(),
             agents: record.agents.clone(),
+            manages: record.manages.clone(),
             secrets: record.secret_names(),
             revoked: state.is_revoked(jti),
         }
@@ -932,6 +1123,128 @@ mod tests {
     }
 
     #[test]
+    fn expired_records_are_pruned_unless_a_session_needs_their_chain() {
+        let r = runner();
+        // A claim's `exp` is rounded down to the second, so a TTL of a few
+        // seconds still validates right after the mint on a loaded machine.
+        let short = |label: &str| MintRequest {
+            label: Some(label.into()),
+            ttl_ms: Some(5_000),
+            ..request(&[scope::SESSION_CREATE])
+        };
+        let (_, gone) = r.mint(&r.admin(), short("gone"));
+        let (_, root) = r.mint(
+            &r.admin(),
+            MintRequest {
+                ttl_ms: Some(10_000),
+                ..request(&[scope::SESSION_CREATE, scope::TOKENS_MINT])
+            },
+        );
+        let (_, child) = r.mint(&root, short("child"));
+        let (_, forever) = r.mint(&r.admin(), request(&[scope::SESSION_CREATE]));
+        let (gone, root, child, forever) = (
+            gone.jti.unwrap(),
+            root.jti.unwrap(),
+            child.jti.unwrap(),
+            forever.jti.unwrap(),
+        );
+        r.bags().revoke(&r.admin(), &gone).unwrap();
+        let later = now_millis() + 10_000 + EXPIRED_RECORD_GRACE_MS + 1;
+        // Not yet past the grace: nothing goes.
+        assert!(r
+            .bags()
+            .prune_expired(now_millis(), EXPIRED_RECORD_GRACE_MS, &BTreeSet::new())
+            .unwrap()
+            .is_empty());
+        // A session made with the child holds the child and its root.
+        let held = BTreeSet::from([child.clone()]);
+        let pruned = r
+            .bags()
+            .prune_expired(later, EXPIRED_RECORD_GRACE_MS, &held)
+            .unwrap();
+        assert_eq!(pruned, vec![gone.clone()]);
+        for kept in [&root, &child, &forever] {
+            assert!(r.bags().contains(kept), "{kept} kept");
+        }
+        let tokens = r.dir.path().join("runner/tokens");
+        assert!(!tokens.join(format!("{gone}.json")).exists());
+        let revoked = std::fs::read_to_string(r.dir.path().join("runner/revoked.json")).unwrap();
+        assert!(!revoked.contains(&gone), "the denylist forgets a pruned id");
+        // Once no session needs them, the child and its root go too; a token
+        // that never expires stays.
+        let mut pruned = r
+            .bags()
+            .prune_expired(later, EXPIRED_RECORD_GRACE_MS, &BTreeSet::new())
+            .unwrap();
+        pruned.sort();
+        let mut want = vec![root, child];
+        want.sort();
+        assert_eq!(pruned, want);
+        assert!(r.bags().contains(&forever));
+        // And a restart reads what is left.
+        drop(r.store);
+        let reopened = open(r.dir.path());
+        assert!(reopened.jwt().unwrap().contains(&forever));
+    }
+
+    #[test]
+    fn a_full_bucket_refuses_to_mint_without_blocking_other_roots() {
+        let r = runner();
+        let labelled = |label: &str, scopes: &[&str]| MintRequest {
+            label: Some(label.into()),
+            ..request(scopes)
+        };
+        let (_, agency) = r.mint(
+            &r.admin(),
+            labelled("agency", &[scope::TOKENS_MINT, scope::ACP]),
+        );
+        let (_, other) = r.mint(
+            &r.admin(),
+            labelled("other", &[scope::TOKENS_MINT, scope::ACP]),
+        );
+        let (_, control) = r.mint(&r.admin(), labelled("agency/operator-control/s1", &[]));
+        // Fill the operator-control family and the other root to the limit.
+        {
+            let mut state = r.bags().lock();
+            let mut filler = state.records[control.jti.as_ref().unwrap()].clone();
+            for i in 1..MAX_RECORDS_PER_BUCKET {
+                filler.label = format!("agency/operator-control/s{i}x");
+                state.records.insert(format!("control-{i}"), filler.clone());
+            }
+            let mut child = state.records[other.jti.as_ref().unwrap()].clone();
+            child.parent = other.jti.clone();
+            for i in 0..MAX_RECORDS_PER_BUCKET {
+                child.label = format!("child-{i}");
+                // Grandchildren count toward the same root.
+                if i % 2 == 1 {
+                    child.parent = Some(format!("other-child-{}", i - 1));
+                } else {
+                    child.parent = other.jti.clone();
+                }
+                state
+                    .records
+                    .insert(format!("other-child-{i}"), child.clone());
+            }
+        }
+        let refused = |result: Result<MintedJwt, TokenError>| {
+            let Err(err) = result else {
+                panic!("the mint is refused")
+            };
+            assert!(err.message().contains("limit"), "{}", err.message());
+        };
+        refused(
+            r.bags()
+                .mint(&r.admin(), labelled("agency/operator-control/s2", &[])),
+        );
+        refused(r.bags().mint(&other, labelled("more", &[scope::ACP])));
+        // Agency's role tokens (children of its root) and the administrator's
+        // other top-level tokens still mint.
+        r.mint(&agency, labelled("agency/reviewer", &[scope::ACP]));
+        r.mint(&r.admin(), labelled("hosted/gh-1", &[scope::ACP]));
+        r.mint(&r.admin(), labelled("agency2", &[scope::TOKENS_MINT]));
+    }
+
+    #[test]
     fn a_minted_token_validates_with_its_claims() {
         let r = runner();
         let (raw, token) = r.mint(
@@ -960,6 +1273,100 @@ mod tests {
         .unwrap();
         assert!(!text.contains(&raw));
         assert!(!text.contains(&token.bag.clone().unwrap().0));
+    }
+
+    #[test]
+    fn only_the_administrator_mints_a_token_that_manages_sessions() {
+        let r = runner();
+        let manages = |scopes: &[&str], keys: &[&str]| MintRequest {
+            manages: Some(keys.iter().map(|k| k.to_string()).collect()),
+            ..request(scopes)
+        };
+        let (_, control) = r.mint(&r.admin(), manages(&[], &["label:agency"]));
+        assert_eq!(control.manages, vec!["label:agency".to_string()]);
+        assert!(control.scopes.is_empty() && !control.is_administrative());
+        // It holds no scope, names label: keys only, and no other token mints it.
+        assert!(matches!(
+            r.bags()
+                .mint(&r.admin(), manages(&[scope::ACP], &["label:agency"])),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            r.bags().mint(&r.admin(), manages(&[], &["operator"])),
+            Err(TokenError::Invalid(_))
+        ));
+        let (_, minter) = r.mint(&r.admin(), request(&[scope::TOKENS_MINT, scope::ACP]));
+        assert!(matches!(
+            r.bags().mint(&minter, manages(&[], &["label:agency"])),
+            Err(TokenError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn a_managing_token_reaches_only_its_tenants_sessions() {
+        let control = Token {
+            manages: vec!["token:abc".into()],
+            ..Token::default()
+        };
+        let theirs = crate::session::SessionRecord {
+            creator_token: Some("abc".into()),
+            ..Default::default()
+        };
+        let other = crate::session::SessionRecord {
+            creator_token: Some("def".into()),
+            ..Default::default()
+        };
+        let operator = crate::session::SessionRecord::default();
+        assert!(control.manages_session(&theirs));
+        assert!(!control.manages_session(&other));
+        assert!(!control.manages_session(&operator));
+        assert!(
+            !control.reaches_session(&theirs),
+            "it manages, it never enters"
+        );
+        let bound = Token {
+            session_id: Some("s".into()),
+            ..control.clone()
+        };
+        assert!(!bound.manages_session(&theirs));
+    }
+
+    #[test]
+    fn a_token_acts_for_its_chain_and_its_roots_label() {
+        let r = runner();
+        let (_, root) = r.mint(
+            &r.admin(),
+            MintRequest {
+                label: Some("agency".into()),
+                ..request(&[scope::SESSION_CREATE, scope::TOKENS_MINT])
+            },
+        );
+        let (_, child) = r.mint(
+            &root,
+            MintRequest {
+                label: Some("agency/developer".into()),
+                ..request(&[scope::SESSION_CREATE])
+            },
+        );
+        let (root_id, child_id) = (root.jti.clone().unwrap(), child.jti.clone().unwrap());
+        let tree = r.bags().tree();
+        // A child picks its own label, never its root's: only the root's
+        // label counts.
+        assert_eq!(
+            tree.tenants_of(&child_id),
+            [
+                format!("jwt:{child_id}"),
+                format!("jwt:{root_id}"),
+                "label:agency".to_string()
+            ]
+        );
+        assert!(tree.tenants_of("unknown").is_empty());
+        let (_, admin_jwt) = r.mint(&r.admin(), request(&[scope::ALL]));
+        assert!(tree
+            .tenants_of(admin_jwt.jti.as_deref().unwrap())
+            .contains(&"operator".to_string()));
+        r.bags().revoke(&r.admin(), &root_id).unwrap();
+        assert!(tree.tenants_of(&child_id).is_empty());
     }
 
     #[test]

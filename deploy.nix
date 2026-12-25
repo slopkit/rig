@@ -45,6 +45,90 @@ in
         # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
         GITLAB_WEBHOOK_TOKEN = variables.GITLAB_WEBHOOK_TOKEN or variables.KIT_WEBHOOK_TOKEN or "";
         SECRETSPEC_PROVIDER = "env";
+        # Which host variables above reach which sessions. A key is
+        # TENANT|REPO: who created the session and the registry repository its
+        # layer was actually pulled from (never the agent name a client sends,
+        # an upload or a workspace build). `operator` is the administrative
+        # token and the runtime's own triggers; `label:agency` every token
+        # under Agency's root token (`scripts/rig-child-tokens.ts` in agency
+        # mints it as `agency`, its per-role children below it). Any other
+        # token that may run these public images gets none of them. A name
+        # reaches a session only when its layers declare it. Agency roles
+        # compose `layers.agency` (+ openrouter for developer and tester, hunt
+        # for tester); slack-agent, gawk, memory-ask and deepwriter are rig's
+        # own and run as the operator (memory-ask sessions on MEM_ASK_TOKEN
+        # carry their model key in that token's bag). A role's per-role PAT,
+        # in its token's bag or the session env, still wins over GITLAB_TOKEN.
+        # GITLAB_WEBHOOK_TOKEN and SLACK_SIGNING_SECRET are trigger provider
+        # secrets: the runtime resolves them (as the operator) to check a
+        # webhook and never hands them to a session or a handler. A webhook
+        # with no runtime token acts as `trigger:<agent>:<provider>:<route>`,
+        # never as the operator, so it gets only what a `trigger:` line below
+        # grants: Slack mentions reach slack-agent without a token. Agency's
+        # relays send each role's child token (label:agency); a tokenless
+        # agency-* webhook gets nothing.
+        RIG_AGENT_RUNTIME_SECRETS = builtins.concatStringsSep ";" [
+          "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
+          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
+          "operator|repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY"
+          "label:agency|repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY"
+          "operator|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
+          "label:agency|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
+          "operator|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN"
+          "trigger:slack-agent:slack:webhooks/slack|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_BOT_TOKEN"
+          "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
+          "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
+          "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
+        ];
+        # Each session has its own firewalled network (the runtime runs as
+        # root): private, cluster and node addresses are blocked unless a rule
+        # below opens them. Push cannot pass the downward API's status.hostIP,
+        # so the node's addresses are listed. GitLab and the registry resolve
+        # to omega's ingress (192.168.8.100) inside the pod, which serves every
+        # LAN-only host too, so it stays blocked: sessions get their public
+        # (Cloudflare) addresses instead. Cloudflare caps a request body at
+        # 100 MB, so a session cannot push a larger registry layer.
+        RIG_SESSION_NET_DENY = "51.255.95.233/32;[2001:41d0:1004:25e9::/64]";
+        RIG_SESSION_PUBLIC_DNS = "gitlab.techtailors.net,registry.techtailors.net";
+        # Every rule is scoped to the sessions that need it (TENANT|REPO=…, as
+        # above); none is global. Agency roles substitute from
+        # cache.slopkit.dev (their nix.conf and the devenv layer), which with
+        # s3.slopkit.dev resolves to the node: its ingress (80/443) and nothing
+        # else on it (kubelet 10250, the API server, NodePorts). Flue's state
+        # (FLUE_DATABASE_URL, production only) is Postgres, for the roles that
+        # compose `layers.agency`: all but the operator.
+        RIG_SESSION_NET_ALLOW =
+          let
+            tenants = [
+              "operator"
+              "label:agency"
+            ];
+            flueRoles = [
+              "developer"
+              "documenter"
+              "guardian"
+              "indexer"
+              "janitor"
+              "planner"
+              "reviewer"
+              "scaffolder"
+              "steward"
+              "tester"
+            ];
+            scoped = repo: rule: map (tenant: "${tenant}|${repo}=${rule}") tenants;
+          in
+          builtins.concatStringsSep ";" (
+            scoped "repo.slopkit.dev/agency-*" "51.255.95.233/32:tcp:80,443"
+            ++ scoped "repo.slopkit.dev/agency-*" "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
+            ++ (
+              if preview then
+                [ ]
+              else
+                builtins.concatMap (
+                  role: scoped "repo.slopkit.dev/agency-${role}" "postgresql.postgresql.svc.cluster.local.:tcp:5432"
+                ) flueRoles
+            )
+          );
         # Sessions resolve this from the layer-declared SecretSpec scope (the
         # `gawk` layer needs it to push the dashboard repo). Set it on preview
         # too so the gawk agent-mode review app can push.

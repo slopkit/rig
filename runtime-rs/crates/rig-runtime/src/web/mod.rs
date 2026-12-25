@@ -64,7 +64,7 @@ pub const DEFAULT_KIT_BASE: &str = "https://ui.slopkit.dev/";
 /// restricted to an absolute `http(s)` URL or a root-relative path so an
 /// operator cannot inject markup through it.
 pub fn kit_base() -> String {
-    kit_base_from(std::env::var("SLOPKIT_UI_BASE").ok().as_deref())
+    kit_base_from(rig_core::core::env::var("SLOPKIT_UI_BASE").ok().as_deref())
 }
 
 pub fn kit_base_from(raw: Option<&str>) -> String {
@@ -196,6 +196,16 @@ fn form_creator(state: &AppState, headers: &HeaderMap) -> Option<Token> {
     (token.is_administrative() || may_create_from_form(&token)).then_some(token)
 }
 
+/// Whether the cookie's token reaches `session`
+/// ([`Token::reaches_session`]): the pages show a visitor only those, and
+/// nothing without a token.
+fn cookie_reaches(state: &AppState, headers: &HeaderMap, session: &SessionRecord) -> bool {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    read_cookie(cookie, TOKEN_COOKIE)
+        .and_then(|raw| state.tokens.validate(&raw))
+        .is_some_and(|token| token.reaches_session(session))
+}
+
 fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {
     token_state(state, headers) == "valid"
 }
@@ -265,6 +275,7 @@ async fn summary(
         .unwrap_or_default()
         .into_iter()
         .filter(|s| listed(s.status, true))
+        .filter(|s| cookie_reaches(&state, &headers, s))
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
     // Awaited, not `block_on`: this handler already runs on a tokio worker, and
@@ -297,10 +308,9 @@ async fn detail(
     headers: HeaderMap,
 ) -> Response {
     match state.registry.resolve(&name) {
-        Ok(Some(session)) => Html(render_detail_page(
-            &detail_view(&session),
-            token_state(&state, &headers),
-        ))
+        Ok(Some(session)) if cookie_reaches(&state, &headers, &session) => Html(
+            render_detail_page(&detail_view(&session), token_state(&state, &headers)),
+        )
         .into_response(),
         _ => error_page(
             &state,
@@ -461,6 +471,7 @@ async fn create_from_form(
         home_seed: None,
         bag,
         creator_token: creator.creator_token(),
+        trigger_key: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -854,8 +865,17 @@ mod tests {
     use super::page_summary::start_form;
     use super::shell::{document_head, document_head_from, CSS, DETAIL_CSS};
     use super::*;
+    use crate::router;
+    use crate::test_support::{
+        call, call_raw, form_request, get, get_with_cookie, mint_jwt, put, test_state,
+    };
+    use axum::body::Body;
+    use axum::http::Request;
     use rig_core::core::card::CardSecret;
     use rig_runtime_core::web::StartAgentOption;
+    use serde_json::json;
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
     #[test]
     fn kit_base_defaults_and_normalizes() {
@@ -1945,5 +1965,255 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert_eq!(referrer_path("https://example.com/"), "/");
         assert_eq!(referrer_path("https://example.com"), "/");
         assert_eq!(referrer_path(""), "/");
+    }
+
+    /// An unknown agent gets the runtime's own error page, not a bare body.
+    #[tokio::test]
+    async fn an_unknown_agent_renders_an_error_page() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(state, get("/agents/ghost", None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            body.contains("Agent not found"),
+            "{}",
+            &body[..body.len().min(200)]
+        );
+    }
+
+    /// The page lists what the configured repositories publish alongside the
+    /// local images, and the marker is on the catalog-only row.
+    #[tokio::test]
+    async fn the_homepage_lists_catalog_only_agents() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
+        let port = listener.local_addr().expect("stub address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { return };
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        let dir = crate::test_support::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.repositories = Arc::new(vec![format!("http://127.0.0.1:{port}")]);
+        let (status, html) = call_raw(state, get("/", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("operator"), "the catalog row is on the page");
+        assert!(html.contains("pulls on first start"));
+        // The catalog row's hint is what the combobox renders as list text.
+        assert!(html.contains("@latest · pulls on first start"));
+    }
+
+    /// A repository the runtime cannot reach must not take the page down.
+    #[tokio::test]
+    async fn an_unreachable_repository_still_serves_the_homepage() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        // Port 1 has nothing listening on it in the test container.
+        state.repositories = Arc::new(vec!["http://127.0.0.1:1".to_string()]);
+        let (status, html) = call_raw(state, get("/", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Start a session"));
+    }
+
+    /// The picker stays free-text: a ref in no catalog is still accepted and
+    /// creates a session, which then settles as `failed` because nothing serves
+    /// it — the point is that it is submitted, not rejected.
+    #[tokio::test]
+    async fn a_pasted_ref_outside_every_catalog_still_creates() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request(
+                "/sessions",
+                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%2Ftags%2Flatest&prompt=",
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let created = state
+            .registry
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|record| record.agent.contains("ghost/tags/latest"))
+            .expect("the pasted ref was accepted");
+        assert_eq!(
+            created.agent,
+            "https://nowhere.invalid/agents/ghost/tags/latest"
+        );
+    }
+
+    /// An unauthenticated form post is still refused.
+    #[tokio::test]
+    async fn the_start_form_requires_the_token_cookie() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call_raw(
+            state,
+            form_request("/sessions", "agent=ghost%40latest&prompt=", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A bad environment line keeps the chrome and a way back.
+    #[tokio::test]
+    async fn a_bad_environment_line_renders_an_html_page() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(
+            state,
+            form_request(
+                "/sessions",
+                "agent=echo&env=BROKEN+line",
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("environment line 1"), "{body}");
+        assert!(body.contains("Back to sessions"), "{body}");
+        assert!(body.contains("Cannot start the session"), "{body}");
+    }
+
+    /// An unknown session renders a page instead of a bare string.
+    #[tokio::test]
+    async fn an_unknown_session_renders_an_html_page() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(state, get("/sessions/does-not-exist", None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("Session not found"), "{body}");
+        assert!(body.contains("Back to sessions"), "{body}");
+    }
+
+    /// A deployed page must not be reused from the browser cache.
+    #[tokio::test]
+    async fn html_pages_are_not_cached() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let response = router(state).oneshot(get("/", None)).await.expect("router");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    /// Saving the token on a session page returns to that page.
+    #[tokio::test]
+    async fn saving_the_token_returns_to_the_session_referer() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/settings/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::REFERER, "http://localhost:7443/sessions/ui-live")
+            .body(Body::from("token=dev"))
+            .expect("form request");
+        let response = router(state).oneshot(request).await.expect("router");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/sessions/ui-live")
+        );
+    }
+
+    /// A stale one-time login link is a page, not bare text.
+    #[tokio::test]
+    async fn an_expired_login_ticket_renders_a_page() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(state, get("/?login=bogus", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("Login link expired"), "{body}");
+        assert!(body.contains("Back to sessions"), "{body}");
+    }
+
+    /// The web UI's start form takes a JWT cookie with `web` and
+    /// `session:create`: its `agents` list holds and its bag goes in.
+    #[tokio::test]
+    async fn a_jwt_cookie_starts_sessions_from_the_form() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) = mint_jwt(
+            &state,
+            json!({"scopes": ["web", "session:create"], "agents": ["deepwriter"]}),
+        )
+        .await;
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                "global-token",
+                r#"{"value":"glpat-form"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, page) = call_raw(
+            state.clone(),
+            form_request("/sessions", "agent=coder&prompt=", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(page.contains("cannot create coder sessions"), "{page}");
+
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request("/sessions", "agent=deepwriter&prompt=", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let record = state
+            .registry
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.agent == "deepwriter")
+            .expect("created");
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-form");
+
+        // The page offers the form to it; stopping stays administrative.
+        let (_, html) = call_raw(state.clone(), get_with_cookie("/", &token)).await;
+        assert!(html.contains("It starts sessions"), "settings panel");
+        assert!(!html.contains("Set an API token in"), "the form is enabled");
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request(&format!("/sessions/{}/stop", record.id), "", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Without `web` the cookie starts nothing.
+        let (no_web, _) = mint_jwt(&state, json!({"scopes": ["session:create"]})).await;
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request("/sessions", "agent=deepwriter&prompt=", Some(&no_web)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

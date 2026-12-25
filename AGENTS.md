@@ -65,6 +65,22 @@ extend the Nix side instead.
 - Secret values never appear in API responses, logs or session overlays, and never sit
   unencrypted in a root filesystem or snapshot.
 
+## Session sandbox
+
+A session reads untrusted text and its files and config are the tenant's; on a root runtime
+the runtime must never act on them with its own privileges
+([session isolation](./docs/architecture/session-isolation.md)).
+
+- Touch a session's home or workdir only through `beneath::Root` (by descriptor, no link
+  followed): no path-based `std::fs` call on a session path, no `cp`, `chmod -R` or
+  `chown -R` subprocess.
+- Run git on a session repo only through `session_git::git_output`; never add
+  `safe.directory=*`. Never put a tenant's workspace source into the shared store.
+- Every new sandbox spawn site starts bwrap with `env_clear()`. Read the runtime's env with
+  `rig_core::core::env::var`/`var_os`, never `std::env::var`.
+- Never derive a session uid from a path's owner, and give no sandbox process spawned from a
+  pool thread `--die-with-parent` (the holder, workdir clones).
+
 ## Performance
 
 Download time, launch time and time to first token are features. Add no serial step or extra

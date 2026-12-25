@@ -38,6 +38,25 @@ pub struct SecretPair {
 pub struct SecretGuardBwrap {
     pub env: Vec<(String, String)>,
     pub extra_args: Vec<String>,
+    /// The env carries real values: the process is privileged.
+    pub privileged: bool,
+}
+
+impl SecretGuardBwrap {
+    /// The session namespace the process may join: none for a privileged one.
+    /// It gets PID and IPC namespaces of its own, outside the session's, so no
+    /// other process of the session can read its `/proc` entries (environ,
+    /// cmdline, memory) or signal it. It still runs as the session's user, on
+    /// the session's files: it works on them for the agent.
+    pub fn session_ns(&self, session_id: &str) -> Option<String> {
+        (!self.privileged).then(|| session_id.to_string())
+    }
+
+    /// The session whose network a privileged process joins (only that): it
+    /// acts for the session and reaches what the session reaches, no more.
+    pub fn net_session(&self, session_id: &str) -> Option<String> {
+        self.privileged.then(|| session_id.to_string())
+    }
 }
 
 struct SocketHandle {
@@ -52,8 +71,7 @@ fn sockets() -> &'static Mutex<HashMap<String, SocketHandle>> {
 }
 
 pub fn read_secret_guard_config(home_dir: &Path) -> Result<Option<SecretGuardConfig>, RigError> {
-    let path = home_dir.join("secretGuard.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::beneath::read_home_text(home_dir, "secretGuard.json") else {
         return Ok(None);
     };
     let parsed: serde_json::Value =
@@ -214,6 +232,18 @@ pub fn ensure_secret_guard_socket(
             sock_path.display()
         ))
     })?;
+    // The guarded process runs as the session user, which owns the home
+    // (`session_ns::own_session_files`); connecting needs write on the socket.
+    if crate::session_ns::runtime_is_root() {
+        if let Some(home) = sock_path.parent().map(|dir| dir.join("home")) {
+            if let Ok(meta) = std::fs::metadata(&home) {
+                use std::os::unix::fs::MetadataExt as _;
+                std::os::unix::fs::lchown(sock_path, Some(meta.uid()), Some(meta.gid())).map_err(
+                    |e| RigError::new(format!("secretGuard: cannot hand the socket over: {e}")),
+                )?;
+            }
+        }
+    }
     listener
         .set_nonblocking(true)
         .map_err(|e| RigError::new(format!("secretGuard: {e}")))?;
@@ -259,6 +289,9 @@ pub fn stop_secret_guard_socket(session_id: &str) {
 pub struct ApplySecretGuardOpts {
     pub session_id: String,
     pub home_dir: String,
+    /// The session's materialized root (`SessionFs::materialize_path`), where
+    /// `secretGuard.json` is read: the home's copy is the agent's to edit.
+    pub layer_root: Option<String>,
     pub root_store_path: String,
     pub process_id: String,
     pub env: Vec<(String, String)>,
@@ -270,13 +303,28 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     }
     let home_dir = Path::new(&opts.home_dir);
-    let Some(config) = read_secret_guard_config(home_dir)? else {
+    let config_root = match &opts.layer_root {
+        Some(root) => PathBuf::from(root),
+        None if !crate::session_ns::runtime_is_root() => home_dir.to_path_buf(),
+        None => {
+            // No materialized root on record: the only copy is the agent's.
+            if home_dir.join("secretGuard.json").exists() {
+                return Err(RigError::new(
+                    "the session has no materialized root to read secretGuard.json from; a root runtime does not trust the home's copy",
+                ));
+            }
+            home_dir.to_path_buf()
+        }
+    };
+    let Some(config) = read_secret_guard_config(&config_root)? else {
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     };
     let so_host = Path::new(&opts.root_store_path)
@@ -286,6 +334,7 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     }
     let values: HashMap<String, String> = opts.env.iter().cloned().collect();
@@ -294,10 +343,12 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     }
     let sock_host = secret_guard_socket_path(home_dir);
     ensure_secret_guard_socket(&opts.session_id, &sock_host, &map)?;
+    let privileged = config.privileged.iter().any(|id| id == &opts.process_id);
     let mut env = guest_secret_env(&config, &opts.process_id, &opts.env, &map);
     let preload = match env.iter().find(|(key, _)| key == "LD_PRELOAD") {
         Some((_, existing)) => format!("/lib/libsecretGuard.so:{existing}"),
@@ -307,6 +358,7 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
     set_env(&mut env, "RIG_SECRET_GUARD_SOCK", "/run/secretGuard.sock");
     Ok(SecretGuardBwrap {
         env,
+        privileged,
         extra_args: vec![
             "--tmpfs".into(),
             "/run".into(),
@@ -364,5 +416,60 @@ mod tests {
             fake: "2".into(),
         }];
         assert_eq!(serialize_secret_map(&pairs), "A\t1\t2\n");
+    }
+
+    #[test]
+    fn only_a_privileged_process_leaves_the_session_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = dir.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(store.join("lib")).unwrap();
+        std::fs::write(store.join("lib/libsecretGuard.so"), "").unwrap();
+        let layer = dir.path().join("layer");
+        std::fs::create_dir_all(&layer).unwrap();
+        std::fs::write(
+            layer.join("secretGuard.json"),
+            r#"{"enabled":true,"protect":["GITHUB_TOKEN"],"privileged":["service:push"]}"#,
+        )
+        .unwrap();
+        // The agent's own copy names itself privileged; it is never read.
+        std::fs::write(
+            home.join("secretGuard.json"),
+            r#"{"enabled":true,"protect":["GITHUB_TOKEN"],"privileged":["service:agent","service:push"]}"#,
+        )
+        .unwrap();
+        let apply = |process_id: &str| {
+            apply_secret_guard(&ApplySecretGuardOpts {
+                session_id: "sg-privileged".into(),
+                home_dir: home.to_string_lossy().into_owned(),
+                layer_root: Some(layer.to_string_lossy().into_owned()),
+                root_store_path: store.to_string_lossy().into_owned(),
+                process_id: process_id.into(),
+                env: vec![(
+                    "GITHUB_TOKEN".into(),
+                    "ghp_realrealrealrealrealrealreal".into(),
+                )],
+                raw: false,
+            })
+            .unwrap()
+        };
+        let agent = apply("service:agent");
+        let push = apply("service:push");
+        stop_secret_guard_socket("sg-privileged");
+        let token = |guard: &SecretGuardBwrap| {
+            guard
+                .env
+                .iter()
+                .find(|(k, _)| k == "GITHUB_TOKEN")
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert!(!agent.privileged);
+        assert_ne!(token(&agent), "ghp_realrealrealrealrealrealreal");
+        assert_eq!(agent.session_ns("s").as_deref(), Some("s"));
+        assert!(push.privileged);
+        assert_eq!(token(&push), "ghp_realrealrealrealrealrealreal");
+        assert_eq!(push.session_ns("s"), None);
     }
 }

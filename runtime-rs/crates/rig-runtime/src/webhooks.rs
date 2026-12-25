@@ -56,7 +56,30 @@ pub async fn webhook(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let home = match resolve_agent_home(&state, &agent).await {
+    // Who is calling comes first: a bad bearer fails before anything is
+    // resolved, and what the runtime may fetch for the agent depends on it.
+    let caller = match crate::auth::bearer_credential(&headers) {
+        None => None,
+        Some(raw) => match state.tokens.validate(&raw) {
+            Some(token) => match admit_trigger_caller(&token, &agent) {
+                Ok(()) => Some((raw, token)),
+                Err(refusal) => return refusal.into_response(),
+            },
+            None => return crate::reject::unauthorized(),
+        },
+    };
+    let fetch = webhook_fetch(caller.as_ref().map(|(_, token)| token));
+    // A trigger's env reaches a session only from a runtime token: the
+    // provider secret is shared with whatever holds it.
+    let requested_env = session_env_from_headers(&headers);
+    if headers.contains_key(SESSION_ENV_HEADER) && caller.is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            "x-kit-session-env needs a runtime token (Authorization: Bearer)\n",
+        )
+            .into_response();
+    }
+    let home = match resolve_agent_home(&state, &agent, fetch).await {
         Ok(home) => home,
         Err(_) => return (StatusCode::NOT_FOUND, "unknown agent\n").into_response(),
     };
@@ -68,13 +91,38 @@ pub async fn webhook(
     };
     let triggers = read_triggers(&home).map(|t| t.triggers).unwrap_or_default();
 
-    let secrets = rig_core::session::secrets::load_secrets_from_manifest(
-        &StdPath::new(&home).join("secretspec.toml"),
+    // Who this request acts for: the caller's token, else the trigger itself
+    // (`trigger:<agent>:<provider>:<route>`), never the operator, since the
+    // provider secret is not the operator's token.
+    let trigger = rig_runtime_core::triggers::prompt::trigger_key(&agent, &provider.id, &route);
+    let tenants = match &caller {
+        Some((_, token)) if token.is_administrative() => {
+            vec![rig_runtime_core::session_origin::OPERATOR_TENANT.to_string()]
+        }
+        Some((_, token)) => rig_runtime_core::session_origin::session_tenants(
+            token.jti.as_deref(),
+            token.creator_token().as_deref(),
+            None,
+        ),
+        None => rig_runtime_core::session_origin::session_tenants(None, None, Some(&trigger)),
+    };
+    // The layer's manifest, resolved like a session's of those tenants: only
+    // the host variables the operator lists for them. Handlers get these.
+    let secrets: BTreeMap<String, String> =
+        rig_runtime_core::harness_runner::session_secrets_for_root(
+            StdPath::new(&home),
+            &agent,
+            tenants,
+        )
+        .into_iter()
+        .collect();
+    // The provider's own secret is resolved for this check alone: it is never
+    // session env, and handlers do not get it either.
+    let Some(secret) = rig_runtime_core::harness_runner::provider_auth_secret(
         StdPath::new(&home),
-    )
-    .map(|s| s.values)
-    .unwrap_or_default();
-    let Some(secret) = secrets.get(&provider.auth.env) else {
+        &agent,
+        &provider.auth.env,
+    ) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "provider secret missing\n").into_response();
     };
 
@@ -84,19 +132,18 @@ pub async fn webhook(
         query: query.clone(),
         body: body.clone(),
     };
-    if !verify_provider_auth(provider, secret, &auth_ctx) {
+    if !verify_provider_auth(provider, &secret, &auth_ctx) {
         return crate::reject::unauthorized();
     }
-    let caller = match crate::bearer_credential(&headers) {
-        None => None,
-        Some(raw) => match state.tokens.validate(&raw) {
-            Some(token) => match admit_trigger_caller(&token, &agent) {
-                Ok(()) => Some((raw, token)),
-                Err(refusal) => return refusal.into_response(),
-            },
-            None => return crate::reject::unauthorized(),
-        },
-    };
+    // A host workdir from the query is the operator's to hand over.
+    if query.iter().any(|(key, _)| key == "workdirHost") {
+        let administrative = caller
+            .as_ref()
+            .is_some_and(|(_, token)| token.is_administrative());
+        if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
+            return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+        }
+    }
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -171,7 +218,30 @@ pub async fn webhook(
     let resolved = if needs_session {
         let template = session_template_of(&triggers);
         let mut target = prompt_session_target(&agent, &render_ctx, template.as_deref());
-        target.env = session_env_from_headers(&headers);
+        if let Some(key) =
+            rig_runtime_core::harness_runner::refused_session_env(&requested_env, |value| {
+                state.tokens.is_administrative_secret(value)
+            })
+        {
+            tracing::warn!("trigger for {agent}: x-kit-session-env {key} refused (a runtime or provider secret)");
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("x-kit-session-env {key} is refused: a session never holds a runtime token or a trigger provider secret\n"),
+            )
+                .into_response();
+        }
+        target.env = requested_env
+            .into_iter()
+            .filter(|(key, _)| {
+                let allowed = rig_runtime_core::triggers::prompt::trigger_env_key_allowed(key);
+                if !allowed {
+                    tracing::warn!("trigger for {agent}: x-kit-session-env {key} refused");
+                }
+                allowed
+            })
+            .collect();
+        target.caller = caller.as_ref().map(|(_, token)| token.clone());
+        target.trigger = Some(trigger.clone());
         if let Some((raw, token)) = &caller {
             target.bag = match state.tokens.creation_bag(token) {
                 Ok(bag) => bag,
@@ -197,6 +267,21 @@ pub async fn webhook(
                 .await;
             }
         }
+        // A named persistent workdir is its first opener's: the bearer's
+        // tenant, else whoever holds the agent's webhook secret.
+        if let Some(rig_runtime_core::schemas::WorkdirSpec::Persistent { name }) = &target.workdir {
+            let claimant = match &caller {
+                Some((_, token)) => token.tenant(),
+                None => Some(format!("agent:{agent}")),
+            };
+            if let Err(err) =
+                state
+                    .registry
+                    .claim_workdir(target.workdir.as_ref(), name, claimant.as_deref())
+            {
+                return (StatusCode::FORBIDDEN, format!("{}\n", err.message)).into_response();
+            }
+        }
         Some(
             rig_runtime_core::triggers::prompt::resolve_trigger_session(
                 &state.registry,
@@ -209,6 +294,14 @@ pub async fn webhook(
         None
     };
 
+    if resolved.as_ref().is_some_and(|r| r.status == 403) {
+        return (
+            StatusCode::FORBIDDEN,
+            "the session is not this trigger's to reach\n",
+        )
+            .into_response();
+    }
+
     let session_id = resolved
         .as_ref()
         .and_then(|r| r.session.as_ref())
@@ -217,6 +310,27 @@ pub async fn webhook(
         .as_ref()
         .and_then(|r| r.session.as_ref())
         .and_then(|s| s.fs.clone());
+
+    // A handler that fires before its session exists runs in a throwaway
+    // sandbox on the agent's session root, never on the host.
+    let handler_without_session = fs.is_none()
+        && triggers.iter().any(|t| {
+            t.handler.is_some() && matched_names.contains(&t.kind) && t.provider == provider.id
+        });
+    let agent_root = if handler_without_session {
+        match state.registry.resolve_agent_root(&agent, fetch).await {
+            Ok(root) => Some(root),
+            Err(err) => {
+                tracing::warn!(
+                    "trigger for {agent}: no session root for its handlers: {}",
+                    err.message
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let stdin = json!({
         "headers": lower_headers(&headers),
@@ -238,6 +352,8 @@ pub async fn webhook(
         timeout_ms: 10_000,
         logs: Some(rig_runtime_core::session_logs::session_log_store().clone()),
         session_id,
+        agent_root,
+        data_dir: Some(state.data_dir.clone()),
     })
     .await;
 
@@ -257,6 +373,13 @@ pub async fn webhook(
     )
     .await;
 
+    if delivery.status == 403 {
+        return (
+            StatusCode::FORBIDDEN,
+            "the session is not this trigger's to reach\n",
+        )
+            .into_response();
+    }
     if delivery.status == 409 {
         rig_runtime_core::analytics::record_trigger(
             &provider.id,
@@ -308,7 +431,32 @@ fn admit_trigger_caller(token: &Token, agent: &str) -> Result<(), (StatusCode, &
     Ok(())
 }
 
-async fn resolve_agent_home(state: &AppState, agent: &str) -> Result<String, ()> {
+/// What a webhook may fetch for its agent. The provider secret is in the
+/// agent's layer, so the layer must be found before the request is
+/// authenticated: a root runtime then uses only an image already in its
+/// store (no pull, no catalog build) unless the request carries a runtime
+/// token, which fetches what a session that token creates would.
+fn webhook_fetch(caller: Option<&Token>) -> rig_runtime_core::backends::Fetch {
+    use rig_runtime_core::backends::Fetch;
+    if !rig_runtime_core::session_ns::runtime_is_root() {
+        return Fetch::Any;
+    }
+    match caller {
+        None => Fetch::StoreOnly,
+        Some(token) if token.is_administrative() => Fetch::Any,
+        Some(token) => Fetch::for_tenants(&rig_runtime_core::session_origin::session_tenants(
+            token.jti.as_deref(),
+            token.creator_token().as_deref(),
+            None,
+        )),
+    }
+}
+
+async fn resolve_agent_home(
+    state: &AppState,
+    agent: &str,
+    fetch: rig_runtime_core::backends::Fetch,
+) -> Result<String, ()> {
     // Fast path: the local DB already has a materialized image with the trigger
     // catalog — no network, and deterministic across redeploys.
     if let Ok(db) = open_rig_db(&state.data_dir) {
@@ -320,7 +468,7 @@ async fn resolve_agent_home(state: &AppState, agent: &str) -> Result<String, ()>
         }
     }
     // Slow path: pull (or reuse) a fresh image, then record it.
-    match state.registry.resolve_agent_materialize(agent).await {
+    match state.registry.resolve_agent_materialize(agent, fetch).await {
         Ok(home) => Ok(home),
         Err(err) => {
             tracing::warn!("webhook agent {agent} resolve failed: {err}");

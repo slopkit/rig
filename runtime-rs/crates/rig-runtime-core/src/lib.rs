@@ -7,6 +7,7 @@ pub mod acp_catalog;
 pub mod acp_work;
 pub mod analytics;
 pub mod backends;
+pub mod beneath;
 pub mod bwrap;
 pub mod config;
 pub(crate) mod constant_time;
@@ -21,11 +22,15 @@ pub mod schemas;
 pub mod secret_guard;
 pub mod session;
 pub mod session_context;
+pub mod session_dns;
 pub mod session_files;
 pub mod session_fs;
 pub mod session_git;
 pub mod session_logs;
 pub mod session_names;
+pub mod session_net;
+pub mod session_ns;
+pub mod session_origin;
 pub mod session_overlay;
 pub mod session_part;
 pub mod session_processes;
@@ -41,6 +46,7 @@ pub mod triggers;
 pub mod tty;
 pub mod version;
 pub mod web;
+pub mod workdir_claims;
 
 /// Test-only support shared across this crate's modules.
 ///
@@ -68,7 +74,7 @@ pub(crate) mod test_support {
 
     impl EnvVarGuard {
         pub(crate) fn set_config(path: &std::path::Path) -> Self {
-            let previous = std::env::var_os("RIG_USER_CONFIG");
+            let previous = rig_core::core::env::var_os("RIG_USER_CONFIG");
             std::env::set_var("RIG_USER_CONFIG", path);
             Self { previous }
         }

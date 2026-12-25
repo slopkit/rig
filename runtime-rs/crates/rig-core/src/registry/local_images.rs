@@ -68,7 +68,201 @@ pub fn open_rig_db(data_dir: &Path) -> Result<Connection, RigError> {
          );
          CREATE INDEX IF NOT EXISTS image_digests_digest ON image_digests(digest);",
     )?;
+    // Where a record came from: `pull` (fetched from the registry its key
+    // names) or `upload:<tenant>` (`POST /v1/images`). Rows from before the
+    // column are pulls: no upload path existed outside the administrative
+    // token.
+    let has_source: bool = db
+        .prepare("SELECT 1 FROM pragma_table_info('images') WHERE name = 'source'")?
+        .exists([])?;
+    if !has_source {
+        db.execute_batch("ALTER TABLE images ADD COLUMN source TEXT NOT NULL DEFAULT 'pull'")?;
+    }
     Ok(db)
+}
+
+/// `images.source` of a registry pull.
+pub const SOURCE_PULL: &str = "pull";
+/// `images.source` of an image file imported on this machine.
+pub const SOURCE_IMPORT: &str = "import";
+/// Key prefix of an uploaded image (`upload/<tenant>/<name>:<tag>`).
+pub const UPLOAD_PREFIX: &str = "upload/";
+
+/// The inventory key of an image `tenant` uploaded: never a registry ref, so
+/// an upload satisfies no ref but its own.
+pub fn upload_key(tenant: &str, name: &str, tag: &str) -> String {
+    let clean = |raw: &str| -> String {
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!(
+        "{UPLOAD_PREFIX}{}/{}:{}",
+        clean(tenant),
+        clean(name),
+        clean(tag)
+    )
+}
+
+/// Record an image `tenant` uploaded under [`upload_key`], with only the
+/// digest the upload was verified to have (`manifest_digest`): a card may
+/// claim any digest, and a claimed one would answer another image's pin.
+pub fn record_uploaded_image(
+    db: &mut Connection,
+    pulled: &PulledImage,
+    tenant: &str,
+    manifest_digest: &str,
+) -> Result<(), RigError> {
+    let named = card_digests(&pulled.card)
+        .into_iter()
+        .any(|(_, digest)| digest == manifest_digest);
+    if !named {
+        return Err(RigError::new(format!(
+            "the image's card does not name its own digest {manifest_digest}"
+        )));
+    }
+    let mut card = pulled.card.clone();
+    card.systems.iter_mut().for_each(|systems| {
+        systems.retain(|_, closure| closure.digest.as_deref() == Some(manifest_digest))
+    });
+    if card.digest.as_deref() != Some(manifest_digest) {
+        card.digest = None;
+    }
+    let key = upload_key(tenant, &card.name, &card.tag);
+    record_image(
+        db,
+        &PulledImage {
+            image: key,
+            card,
+            ..pulled.clone()
+        },
+        &format!("upload:{tenant}"),
+    )
+}
+
+/// Record an image file imported on this machine (`rig agent import`) under
+/// `<name>:<tag>`, never the registry ref its card claims: it answers its own
+/// name but is no pull, so it matches no registry repository.
+pub fn record_imported_image(db: &mut Connection, pulled: &PulledImage) -> Result<(), RigError> {
+    let key = format!("{}:{}", pulled.card.name, pulled.card.tag);
+    if key.contains("://") || key.starts_with(UPLOAD_PREFIX) || key.contains('/') {
+        return Err(RigError::new(format!(
+            "the image's card names '{key}', not a plain name:tag"
+        )));
+    }
+    record_image(
+        db,
+        &PulledImage {
+            image: key,
+            ..pulled.clone()
+        },
+        SOURCE_IMPORT,
+    )
+}
+
+/// The registry repository a pulled record names (`host[/path]/<name>`,
+/// without scheme, kind, tag or digest), when the record is a pull.
+pub fn pulled_repository(image: &str) -> Option<String> {
+    if image.starts_with(UPLOAD_PREFIX) {
+        return None;
+    }
+    let bare = image
+        .strip_prefix("https://")
+        .or_else(|| image.strip_prefix("http://"))
+        .or_else(|| image.strip_prefix("s3://"))
+        .unwrap_or(image);
+    // `repo/<agents|layers>/<name>/<tags|digests>/<x>`.
+    let parts: Vec<&str> = bare.split('/').collect();
+    let repository = 'found: {
+        if parts.len() >= 5 {
+            let n = parts.len();
+            if matches!(parts[n - 4], "agents" | "layers")
+                && matches!(parts[n - 2], "tags" | "digests")
+            {
+                break 'found format!("{}/{}", parts[..n - 4].join("/"), parts[n - 3]);
+            }
+        }
+        // OCI: `host/path[:tag][@digest]`.
+        let no_digest = bare.split('@').next().unwrap_or(bare);
+        let last_slash = no_digest.rfind('/')?;
+        let repo = match no_digest[last_slash..].rfind(':') {
+            Some(colon) => &no_digest[..last_slash + colon],
+            None => no_digest,
+        };
+        repo.to_string()
+    };
+    plain_repository(&repository)
+}
+
+/// `host/path/name` with a dotted host (lowercased, no trailing dot) and only
+/// plain segments, or `None`. A record from before refs were checked could
+/// carry `..` or an escape: it then names no repository, so it matches no
+/// allowlist entry.
+fn plain_repository(repository: &str) -> Option<String> {
+    let (host, path) = repository.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host_ok = host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b));
+    let path_ok = path.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    (host_ok && path_ok).then(|| format!("{host}/{path}"))
+}
+
+/// One registry pull that installed a materialized root: the repository its
+/// key names and every digest recorded for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledFrom {
+    pub repository: String,
+    pub digests: Vec<String>,
+}
+
+/// The registry pulls that installed `materialize_store_path` (one per pulled
+/// record that names it). Uploads and workspace builds name none: they are
+/// nobody's registry.
+pub fn pulls_of_materialize(
+    db: &Connection,
+    materialize_store_path: &str,
+) -> Result<Vec<PulledFrom>, RigError> {
+    let mut stmt = db.prepare(
+        "SELECT id, image FROM images WHERE source = 'pull' AND materialize_store_path = ?",
+    )?;
+    let rows = stmt
+        .query_map([materialize_store_path], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (id, image) in rows {
+        let Some(repository) = pulled_repository(&image) else {
+            continue;
+        };
+        let mut digests = db.prepare("SELECT digest FROM image_digests WHERE image_id = ?")?;
+        let digests = digests
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push(PulledFrom {
+            repository,
+            digests,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -181,6 +375,16 @@ fn units_from_pull(pulled: &PulledImage) -> Vec<(String, String)> {
 }
 
 pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<(), RigError> {
+    if pulled.image.starts_with(UPLOAD_PREFIX) {
+        return Err(RigError::new(format!(
+            "{} is an upload's key, not a registry ref",
+            pulled.image
+        )));
+    }
+    record_image(db, pulled, SOURCE_PULL)
+}
+
+fn record_image(db: &mut Connection, pulled: &PulledImage, source: &str) -> Result<(), RigError> {
     let card = &pulled.card;
     // `card.tag ?? "latest"`: an absent tag was already defaulted to `latest`
     // by deserialization, so an explicit empty tag is preserved here.
@@ -190,9 +394,10 @@ pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<
     tx.execute(
         "INSERT INTO images (
            kind, name, tag, repo, image, card_json, store_path,
-           materialize_store_path, size_bytes, pulled_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+           materialize_store_path, size_bytes, pulled_at, source
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?)
          ON CONFLICT(image) DO UPDATE SET
+           source = excluded.source,
            kind = excluded.kind,
            name = excluded.name,
            tag = excluded.tag,
@@ -212,6 +417,7 @@ pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<
             pulled.store_path,
             pulled.materialize_store_path,
             card.size_bytes as i64,
+            source,
         ],
     )?;
     let image_id: i64 = tx.query_row(
@@ -309,7 +515,7 @@ pub fn find_local_pull(db: &Connection, raw: &str) -> Result<Option<LocalPull>, 
             .query_row(
                 "SELECT i.image, d.card_json FROM image_digests d
                  JOIN images i ON i.id = d.image_id WHERE d.digest = ?
-                 ORDER BY d.recorded_at DESC LIMIT 1",
+                 ORDER BY (i.source = 'pull') DESC, (i.source = 'import') DESC, d.recorded_at DESC LIMIT 1",
                 [&digest],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -469,7 +675,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
             if let Some(row) = query_local_image(
                 db,
                 "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND name = ? AND tag = ?",
+                 WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?",
                 rusqlite::params![name, tag],
             )? {
                 return Ok(row);
@@ -477,11 +683,28 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         }
     }
 
+    // A ref that names its repository is answered only by a pull recorded
+    // under that very key: an import, an upload or a pull from another
+    // registry that shares the image's name is not it.
+    if trimmed.contains('/') {
+        if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
+            let key = crate::core::image_ref::format_image_ref(&reference);
+            if let Some(row) = query_local_image(
+                db,
+                "SELECT id, kind, name, tag, image, store_path FROM images
+                 WHERE kind = 'agent' AND source = 'pull' AND image = ?",
+                [&key],
+            )? {
+                return Ok(row);
+            }
+        }
+        return Err(RigError::new(format!("pulled agent not found: {trimmed}")));
+    }
     if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
         if let Some(row) = query_local_image(
             db,
             "SELECT id, kind, name, tag, image, store_path FROM images
-             WHERE kind = 'agent' AND name = ? AND tag = ?",
+             WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?",
             rusqlite::params![reference.name, reference.tag],
         )? {
             return Ok(row);
@@ -491,7 +714,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
     let matches = query_local_images(
         db,
         "SELECT id, kind, name, tag, image, store_path FROM images
-         WHERE kind = 'agent' AND name = ? ORDER BY tag",
+         WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? ORDER BY tag",
         [trimmed],
     )?;
     match matches.len() {
@@ -547,6 +770,144 @@ pub fn remove_store_path(path: &Path) -> bool {
     }
     chmod_tree_writable(path);
     std::fs::remove_dir_all(path).is_ok()
+}
+
+/// Delete the store paths `names` (basenames) from the dest store rooted at
+/// `dest_store` (`<dest_store>/nix/store`, database in
+/// `<dest_store>/nix/var/nix/db/db.sqlite`), unregistering each in the same
+/// step, so Nix never holds a `ValidPaths` row for a directory that is gone.
+/// A name some path outside `names` still references is kept, as is every
+/// registered name when the database cannot be updated. Returns how many were
+/// removed.
+pub fn delete_store_paths(dest_store: &Path, names: &[String]) -> usize {
+    let store_dir = dest_store.join("nix").join("store");
+    let db_path = dest_store.join("nix/var/nix/db/db.sqlite");
+    let mut doomed: Vec<String> = names
+        .iter()
+        .filter(|name| !name.is_empty() && !name.contains('/') && *name != "." && *name != "..")
+        .cloned()
+        .collect();
+    if db_path.is_file() {
+        match unregister_store_paths(&db_path, &doomed) {
+            Ok(kept) => doomed.retain(|name| !kept.contains(name)),
+            Err(err) => {
+                eprintln!(
+                    "store: cannot unregister store paths in {}: {err}; keeping registered ones",
+                    db_path.display()
+                );
+                let registered =
+                    registered_names(&db_path, &doomed).unwrap_or_else(|_| doomed.clone());
+                doomed.retain(|name| !registered.contains(name));
+            }
+        }
+    }
+    doomed
+        .iter()
+        .filter(|name| remove_store_path(&store_dir.join(name)))
+        .count()
+}
+
+fn open_nix_db(db_path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    Ok(conn)
+}
+
+fn registered_names(db_path: &Path, names: &[String]) -> rusqlite::Result<Vec<String>> {
+    let conn = open_nix_db(db_path)?;
+    let mut out = Vec::new();
+    for name in names {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                [format!("/nix/store/{name}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            out.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Drop the `ValidPaths` rows of `names` with their references and derivation
+/// outputs, in one transaction. Answers the names kept because a path outside
+/// the set still references them.
+fn unregister_store_paths(db_path: &Path, names: &[String]) -> rusqlite::Result<Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+    let mut conn = open_nix_db(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut ids: HashMap<i64, String> = HashMap::new();
+    for name in names {
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                [format!("/nix/store/{name}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            ids.insert(id, name.clone());
+        }
+    }
+    let mut kept = Vec::new();
+    loop {
+        let set: HashSet<i64> = ids.keys().copied().collect();
+        let mut held = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached("SELECT referrer FROM Refs WHERE reference = ?1")?;
+            for id in &set {
+                let referrers: Vec<i64> = stmt
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if referrers.iter().any(|r| !set.contains(r)) {
+                    held.push(*id);
+                }
+            }
+        }
+        if held.is_empty() {
+            break;
+        }
+        for id in held {
+            if let Some(name) = ids.remove(&id) {
+                kept.push(name);
+            }
+        }
+    }
+    for id in ids.keys() {
+        tx.execute(
+            "DELETE FROM Refs WHERE referrer = ?1 OR reference = ?1",
+            [id],
+        )?;
+        match tx.execute("DELETE FROM DerivationOutputs WHERE drv = ?1", [id]) {
+            Ok(_) => {}
+            Err(err) if err.to_string().contains("no such table") => {}
+            Err(err) => return Err(err),
+        }
+        tx.execute("DELETE FROM ValidPaths WHERE id = ?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(kept)
+}
+
+/// Remove `paths`: those in `dest_store`'s store through
+/// [`delete_store_paths`], which unregisters them too, any other directly.
+fn flush_store_removals(dest_store: &Path, paths: Vec<PathBuf>) {
+    let store_dir = dest_store.join("nix").join("store");
+    let mut names = Vec::new();
+    for path in paths {
+        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(parent), Some(name)) if parent == store_dir => names.push(name.to_string()),
+            _ => {
+                remove_store_path(&path);
+            }
+        }
+    }
+    delete_store_paths(dest_store, &names);
 }
 
 /// Every store path referenced by the local image index: each image row's
@@ -643,9 +1004,10 @@ pub fn remove_local_agent(
 
     session_blocker(&image.name, &image.tag, &image.image, "agent", opts)?;
 
-    let default_rm = |path: &Path| {
-        remove_store_path(path);
-    };
+    // Removed together once the image row is gone, so each path leaves the
+    // Nix database in the same step as its directory.
+    let pending = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let default_rm = |path: &Path| pending.borrow_mut().push(path.to_path_buf());
     let remove_path: &dyn Fn(&Path) = opts.remove_path.unwrap_or(&default_rm);
     let mut dropped = Vec::new();
     let mut kept = Vec::new();
@@ -665,6 +1027,7 @@ pub fn remove_local_agent(
     }
 
     db.execute("DELETE FROM images WHERE id = ?", [image.id])?;
+    flush_store_removals(&opts.dest_store, pending.take());
     Ok(RemoveResult {
         image: image.image,
         dropped,
@@ -693,9 +1056,10 @@ pub fn remove_local_layer(
 
     session_blocker(&layer.name, &layer.tag, &layer.image, "layer", opts)?;
 
-    let default_rm = |path: &Path| {
-        remove_store_path(path);
-    };
+    // Removed together once the image row is gone, so each path leaves the
+    // Nix database in the same step as its directory.
+    let pending = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let default_rm = |path: &Path| pending.borrow_mut().push(path.to_path_buf());
     let remove_path: &dyn Fn(&Path) = opts.remove_path.unwrap_or(&default_rm);
     let mut dropped = Vec::new();
     let mut kept = Vec::new();
@@ -729,6 +1093,7 @@ pub fn remove_local_layer(
         }
     }
 
+    flush_store_removals(&opts.dest_store, pending.take());
     Ok(RemoveResult {
         image: layer.image,
         dropped,
@@ -1100,6 +1465,45 @@ mod tests {
         )
         .unwrap();
         image
+    }
+
+    #[test]
+    fn delete_store_paths_unregisters_and_keeps_what_is_still_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("nix/store");
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+        }
+        let db = dir.path().join("nix/var/nix/db/db.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
+             CREATE TABLE Refs (referrer INTEGER NOT NULL, reference INTEGER NOT NULL);
+             INSERT INTO ValidPaths VALUES (1, '/nix/store/a'), (2, '/nix/store/b');
+             INSERT INTO Refs VALUES (1, 2), (1, 1);",
+        )
+        .unwrap();
+        let rows = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM ValidPaths", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        assert_eq!(
+            delete_store_paths(dir.path(), &["b".into()]),
+            0,
+            "a needs b"
+        );
+        assert!(store.join("b").exists());
+        assert_eq!(rows(&conn), 2);
+
+        assert_eq!(delete_store_paths(dir.path(), &["a".into(), "b".into()]), 2);
+        assert!(!store.join("a").exists() && !store.join("b").exists());
+        assert_eq!(rows(&conn), 0);
+        let refs: i64 = conn
+            .query_row("SELECT count(*) FROM Refs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refs, 0);
     }
 
     #[test]
@@ -1503,5 +1907,144 @@ mod tests {
             realized_store_path(Path::new("/data/store"), "/nix/store/abc123/"),
             PathBuf::from("/data/store/nix/store/abc123")
         );
+    }
+
+    #[test]
+    fn a_recorded_ref_with_dot_segments_names_no_repository() {
+        for bad in [
+            "https://repo.slopkit.dev/agency-x/../agents/gitlab-only/tags/latest",
+            "https://repo.slopkit.dev/agents/agency-x/../gitlab-only/tags/latest",
+            "https://repo.slopkit.dev/agency-%2e%2e/agents/x/tags/latest",
+            "https://repo.slopkit.dev./agents/agency-x/tags/latest",
+            "repo.slopkit.dev/agency-x/../gitlab-only:latest",
+        ] {
+            assert_eq!(pulled_repository(bad), None, "{bad}");
+        }
+        assert_eq!(
+            pulled_repository("https://REPO.slopkit.dev/agents/agency-x/tags/latest").as_deref(),
+            Some("repo.slopkit.dev/agency-x")
+        );
+    }
+
+    #[test]
+    fn an_upload_answers_no_ref_but_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_rig_db(dir.path()).unwrap();
+        let card = |digest: &str| -> ArtifactCard {
+            serde_json::from_value(serde_json::json!({
+                "name": "agency-developer", "tag": "latest", "kind": "agent",
+                "image": "https://repo.slopkit.dev/agents/agency-developer/tags/latest",
+                "system": "x86_64-linux", "digest": digest
+            }))
+            .unwrap()
+        };
+        let upload = PulledImage {
+            image: "ignored".into(),
+            card: card("sha256:aaaa"),
+            store_path: Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil".into()),
+            materialize_store_path: Some(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil-home".into(),
+            ),
+        };
+        // A card that claims a digest the upload does not have is refused.
+        assert!(record_uploaded_image(&mut db, &upload, "jwt:t", "sha256:bbbb").is_err());
+        record_uploaded_image(&mut db, &upload, "jwt:t", "sha256:aaaa").unwrap();
+        // Neither the registry ref nor the bare name finds the upload.
+        for raw in [
+            "https://repo.slopkit.dev/agents/agency-developer/tags/latest",
+            "agency-developer:latest",
+            "agency-developer",
+        ] {
+            assert!(find_local_pull(&db, raw).unwrap().is_none(), "{raw}");
+        }
+        assert!(find_agent_materialize_path(&db, "agency-developer", dir.path()).is_none());
+        // Its own key and its verified digest do.
+        let key = upload_key("jwt:t", "agency-developer", "latest");
+        assert_eq!(key, "upload/jwt_t/agency-developer:latest");
+        assert_eq!(find_local_pull(&db, &key).unwrap().unwrap().image, key);
+        assert_eq!(
+            find_local_pull(&db, "agency-developer#sha256:aaaa")
+                .unwrap()
+                .unwrap()
+                .image,
+            key
+        );
+        // It names no registry repository, and cannot pose as a pull.
+        assert!(
+            pulls_of_materialize(&db, "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil-home")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: key,
+                ..upload.clone()
+            }
+        )
+        .is_err());
+        // A real pull of the same digest wins the pin.
+        let pull = PulledImage {
+            image: "https://repo.slopkit.dev/agents/agency-developer/tags/latest".into(),
+            ..upload
+        };
+        record_pulled_image(&mut db, &pull).unwrap();
+        assert_eq!(
+            find_local_pull(&db, "agency-developer#sha256:aaaa")
+                .unwrap()
+                .unwrap()
+                .image,
+            pull.image
+        );
+        assert_eq!(
+            pulled_repository(&pull.image).as_deref(),
+            Some("repo.slopkit.dev/agency-developer")
+        );
+        assert_eq!(
+            pulled_repository("registry.example.com/team/agent:v1").as_deref(),
+            Some("registry.example.com/team/agent")
+        );
+        assert_eq!(pulled_repository("upload/jwt_t/x:latest"), None);
+        // A file imported on the machine keeps its name, never its card's ref,
+        // and is no pull either.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut db2 = open_rig_db(dir2.path()).unwrap();
+        record_imported_image(&mut db2, &pull).unwrap();
+        assert_eq!(
+            find_local_pull(&db2, "agency-developer:latest")
+                .unwrap()
+                .unwrap()
+                .image,
+            "agency-developer:latest"
+        );
+        assert!(find_local_pull(&db2, &pull.image).unwrap().is_none());
+        assert!(
+            find_local_pull(&db2, "repo.slopkit.dev/agency-developer:latest")
+                .unwrap()
+                .is_none()
+        );
+        // Nor does another registry's pull of the same name.
+        let mut other = pull.clone();
+        other.image = "https://evil.example/agents/agency-developer/tags/latest".into();
+        record_pulled_image(&mut db2, &other).unwrap();
+        assert_eq!(
+            find_local_pull(&db2, "evil.example/agency-developer:latest")
+                .unwrap()
+                .unwrap()
+                .image,
+            other.image
+        );
+        assert!(
+            find_local_pull(&db2, "repo.slopkit.dev/agency-developer:latest")
+                .unwrap()
+                .is_none()
+        );
+        assert!(pulls_of_materialize(
+            &db2,
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil-home"
+        )
+        .unwrap()
+        .iter()
+        .all(|p| p.repository != "repo.slopkit.dev/agency-developer"));
     }
 }

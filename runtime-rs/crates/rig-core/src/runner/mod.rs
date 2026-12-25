@@ -11,7 +11,7 @@ pub use identity::{did_ssh_public_key, RunnerIdentity, WellKnown};
 /// the data directory. `rig runner dial-stdio` and the runtime both call this,
 /// so they agree without configuration.
 pub fn runtime_socket_path(data_dir: &std::path::Path) -> std::path::PathBuf {
-    if let Some(path) = std::env::var_os("RIG_RUNTIME_SOCKET").filter(|p| !p.is_empty()) {
+    if let Some(path) = crate::core::env::var_os("RIG_RUNTIME_SOCKET").filter(|p| !p.is_empty()) {
         return path.into();
     }
     let direct = data_dir.join("runtime.sock");
@@ -21,7 +21,7 @@ pub fn runtime_socket_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
     let tag: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+    let base = crate::core::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join(format!("rig-runtime-{tag}.sock"))

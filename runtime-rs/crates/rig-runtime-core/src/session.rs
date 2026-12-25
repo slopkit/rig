@@ -100,6 +100,16 @@ pub struct PendingTurn {
     /// Opaque receipt the work service streamed early, when seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Value>,
+    /// The turn ran and its prompt is in the transcript, so a re-delivery
+    /// does not record it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
+    /// The work service's `cursor` of the last update the transcript holds; a
+    /// re-delivery sends it as `after`. It is saved at most once a second
+    /// while the turn streams, and exactly when the turn breaks off, so after
+    /// a crash the transcript can repeat at most that last second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Value>,
 }
 
 /// Applied sandbox policy summary attached to a session.
@@ -192,6 +202,14 @@ pub struct SessionRecord {
     /// this session as well as the ones it creates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_to: Vec<String>,
+    /// The trigger that created this session with no token (a webhook
+    /// carrying only the provider secret): `<agent>:<provider>:<route>`
+    /// ([`crate::triggers::prompt::trigger_key`]). Only that trigger reaches
+    /// it again ([`crate::triggers::prompt::trigger_may_reuse`]), and the
+    /// session's tenant is `trigger:<key>`, never the operator
+    /// ([`crate::session_origin::session_tenants`]). Not a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +294,21 @@ impl SessionRecord {
     pub fn own_as(&mut self, spec: &SessionSpec) {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
+        self.trigger_key = spec.trigger_key.clone();
+    }
+
+    /// The record as a caller that only manages the session sees it
+    /// ([`crate::tokens::Token::manages_session`]): what it needs to list,
+    /// stop and delete it, and none of the conversation. A managing token sits
+    /// in a session that reads untrusted text, so another session's prompt,
+    /// context, in-flight turn and progress line never reach it; nor do the
+    /// unknown fields `extra` round-trips, which may carry the same.
+    pub fn redacted_for_manager(mut self) -> Self {
+        self.work = None;
+        self.pending_turn = None;
+        self.progress = None;
+        self.extra = Map::new();
+        self
     }
 
     /// The bag a re-created session (resume, replay) carries.
@@ -354,6 +387,9 @@ pub struct SessionSpec {
     pub bag: Option<SessionBag>,
     /// The creating opaque token's id ([`crate::tokens::Token::creator_token`]).
     pub creator_token: Option<String>,
+    /// Set when a trigger with no token creates the session
+    /// ([`SessionRecord::trigger_key`]).
+    pub trigger_key: Option<String>,
 }
 
 /// A JWT token's secret bag as a session holds it.
@@ -385,6 +421,45 @@ pub struct HomeSeed {
 mod tests {
     use super::*;
 
+    /// What a backend's create does before the session's first start, whose
+    /// layer secrets resolve for the record's tenants.
+    #[test]
+    fn a_created_record_carries_its_creator_into_the_first_start() {
+        let spec = |creator: Option<&str>, trigger: Option<&str>| SessionSpec {
+            id: "s1".into(),
+            name: None,
+            agent: "repo.slopkit.dev/agency-reviewer".into(),
+            backend: "nix".into(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
+            bag: None,
+            creator_token: creator.map(str::to_string),
+            trigger_key: trigger.map(str::to_string),
+        };
+        let tenants = |spec: &SessionSpec| {
+            let mut record = SessionRecord::new(
+                spec.id.clone(),
+                None,
+                spec.agent.clone(),
+                "nix".into(),
+                "now".into(),
+            );
+            record.own_as(spec);
+            crate::session_secrets::tenants_of_session(&record)
+        };
+        assert_eq!(
+            tenants(&spec(None, Some("agency-reviewer:gitlab-agency:w"))),
+            ["trigger:agency-reviewer:gitlab-agency:w"]
+        );
+        assert_eq!(tenants(&spec(Some("t1"), None)), ["token:t1"]);
+        assert_eq!(tenants(&spec(None, None)), ["operator"]);
+    }
+
     #[test]
     fn pending_turn_round_trips_camel_case() {
         let record = SessionRecord {
@@ -396,6 +471,8 @@ mod tests {
                     context: Some(serde_json::json!({"conversationId": "c1"})),
                 },
                 receipt: Some(serde_json::json!({"submissionId": "sub_ik_1"})),
+                started: true,
+                cursor: Some(serde_json::json!({"batch": 7, "index": 2})),
             }),
             ..Default::default()
         };
@@ -403,10 +480,23 @@ mod tests {
         assert_eq!(json["pendingTurn"]["key"], "turn-1");
         assert_eq!(json["pendingTurn"]["work"]["prompt"], "hello");
         assert_eq!(json["pendingTurn"]["receipt"]["submissionId"], "sub_ik_1");
+        assert_eq!(json["pendingTurn"]["cursor"]["batch"], 7);
         let back: SessionRecord = serde_json::from_value(json).unwrap();
         let pending = back.pending_turn.unwrap();
         assert_eq!(pending.key, "turn-1");
         assert_eq!(pending.work.prompt.as_deref(), Some("hello"));
+        assert!(pending.started);
+        assert_eq!(
+            pending.cursor,
+            Some(serde_json::json!({"batch": 7, "index": 2}))
+        );
+        // A pending turn written before these fields reads as not started.
+        let old: PendingTurn = serde_json::from_value(serde_json::json!({
+            "key": "turn-0", "work": {"prompt": "hi"}
+        }))
+        .unwrap();
+        assert!(!old.started);
+        assert_eq!(old.cursor, None);
     }
 
     #[test]

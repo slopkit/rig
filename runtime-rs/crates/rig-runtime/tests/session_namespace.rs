@@ -1,0 +1,267 @@
+//! The session sandbox against the real bwrap and the built `rig-runtime` as
+//! its helper: no capability, a PID namespace per session that every entry
+//! shares and that outlives one entry, and nothing of the runtime or another
+//! session in view. Skips on a host without bwrap, bash and coreutils.
+
+use std::path::Path;
+use std::process::Command;
+
+use rig_runtime_core::bwrap::{bwrap_enter_args, resolve_bwrap, BwrapOpts};
+use rig_runtime_core::session_ns;
+
+fn store_path(marker: &str, relative: &str) -> Option<String> {
+    for entry in std::fs::read_dir("/nix/store").ok()?.flatten() {
+        if !entry.file_name().to_string_lossy().contains(marker) {
+            continue;
+        }
+        let candidate = entry.path().join(relative);
+        if candidate.exists() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// A session root with bash and coreutils on `/bin`, and a home and workdir
+/// under `<data>/sessions/<id>/`.
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: String,
+    path: String,
+    data: std::path::PathBuf,
+}
+
+fn fixture() -> Option<Fixture> {
+    let bash = store_path("-bash-", "bin/bash")?;
+    let coreutils = store_path("-coreutils-", "bin/stty")?;
+    let coreutils = Path::new(&coreutils)
+        .parent()?
+        .to_string_lossy()
+        .into_owned();
+    let bwrap = resolve_bwrap().ok()?;
+    let works = Command::new(&bwrap)
+        .args(["--ro-bind", "/", "/", &bash, "-c", "true"])
+        .output()
+        .ok()?
+        .status
+        .success();
+    if !works {
+        return None;
+    }
+    let dir = tempfile::tempdir().ok()?;
+    let root = dir.path().join("root");
+    for path in [
+        "home/agent",
+        "nix/store",
+        "tmp",
+        "dev",
+        "proc",
+        "etc",
+        "bin",
+    ] {
+        std::fs::create_dir_all(root.join(path)).ok()?;
+    }
+    for path in ["etc/resolv.conf", "etc/hosts"] {
+        std::fs::write(root.join(path), "").ok()?;
+    }
+    std::os::unix::fs::symlink(&bash, root.join("bin/bash")).ok()?;
+    Some(Fixture {
+        data: dir.path().join("data"),
+        root: root.to_string_lossy().into_owned(),
+        path: format!("{coreutils}:/bin"),
+        _dir: dir,
+    })
+}
+
+impl Fixture {
+    fn run(&self, session: &str, script: &str) -> (i32, String, String) {
+        self.run_as(session, script, false)
+    }
+
+    /// `service`: a PID namespace of its own under the session's, as a
+    /// service gets, so its bwrap stays in view as that namespace's PID 1.
+    fn run_as(&self, session: &str, script: &str, service: bool) -> (i32, String, String) {
+        let session_dir = self.data.join("sessions").join(session);
+        let home = session_dir.join("home");
+        let workdir = session_dir.join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let argv = bwrap_enter_args(&BwrapOpts {
+            root_store_path: self.root.clone(),
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: workdir.to_string_lossy().into_owned(),
+            command: vec!["/bin/bash".into(), "-c".into(), script.into()],
+            env: vec![("PATH".into(), self.path.clone())],
+            session_id: Some(session.to_string()),
+            unshare_pid: service,
+            new_session: true,
+            ..Default::default()
+        })
+        .expect("argv");
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            // What a spawn site would leak if the helper did not clear it.
+            .env("RIG_RUNTIME_TOKEN", "the-administrative-secret")
+            .output()
+            .expect("run");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+#[test]
+fn a_session_shares_one_pid_namespace_and_sees_nothing_else() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+
+    // No capability and no way to gain one, PID 1 is the holder, only the
+    // session's processes are in view, and none carries the runtime's token.
+    let (code, out, err) = fx.run(
+        "a",
+        r#"while read -r k v; do case $k in CapPrm:|CapEff:|NoNewPrivs:) echo "$k $v";; esac; done < /proc/self/status
+           tr '\0' ' ' < /proc/1/cmdline; echo
+           n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo $n
+           t=0; for f in /proc/[0-9]*/environ; do
+             while IFS= read -r -d '' l; do [[ $l == RIG_RUNTIME_TOKEN* ]] && t=$((t+1)); done < "$f" 2>/dev/null
+           done; echo $t
+           nohup sleep 600 >/dev/null 2>&1 </dev/null & echo bg=$!"#,
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "CapPrm: 0000000000000000", "{out}");
+    assert_eq!(lines[1], "CapEff: 0000000000000000", "{out}");
+    assert_eq!(lines[2], "NoNewPrivs: 1", "{out}");
+    assert!(lines[3].contains("bwrap"), "PID 1 is the holder: {out}");
+    assert!(
+        lines[4].parse::<usize>().unwrap() <= 5,
+        "only the session's processes: {out}"
+    );
+    assert_eq!(lines[5], "0", "no runtime token in view: {out}");
+    let bg = lines[6].strip_prefix("bg=").expect("bg pid").to_string();
+    assert!(session_ns::has_session_namespace("a"));
+
+    // The background process outlived its entry and the next one sees it.
+    let (code, out, err) = fx.run(
+        "a",
+        &format!("kill -0 {bg} && tr '\\0' ' ' < /proc/{bg}/cmdline"),
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.starts_with("sleep"), "{out}");
+
+    // Another session does not.
+    let (code, out, _) = fx.run("b", &format!("kill -0 {bg} 2>/dev/null && echo seen; true"));
+    assert_eq!(code, 0);
+    assert!(!out.contains("seen"), "{out}");
+
+    // Stopping the session ends everything in its namespace.
+    session_ns::stop_session_namespace("a");
+    assert!(!session_ns::has_session_namespace("a"));
+    let (_, out, _) = fx.run(
+        "a",
+        "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done 2>/dev/null",
+    );
+    assert!(
+        !out.contains("sleep 600"),
+        "the old namespace's processes are gone: {out}"
+    );
+    session_ns::stop_session_namespace("a");
+    session_ns::stop_session_namespace("b");
+}
+
+/// Counts environ entries naming the runtime token across every readable
+/// `/proc/*/environ`, and prints PID 1's command.
+const TOKEN_PROBE: &str = r#"[[ $(tr '\0' ' ' < /proc/1/cmdline) == *bwrap* ]] && echo pid1-bwrap
+    t=0; for f in /proc/[0-9]*/environ; do
+      while IFS= read -r -d '' l; do [[ $l == *RIG_RUNTIME_TOKEN* ]] && t=$((t+1)); done < "$f" 2>/dev/null
+    done; echo $t"#;
+
+#[test]
+fn a_service_sees_no_runtime_secret_in_any_environ() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    for service in [false, true] {
+        let (code, out, err) = fx.run_as("svc", TOKEN_PROBE, service);
+        assert_eq!(code, 0, "{out}{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "pid1-bwrap", "PID 1 is a bwrap: {out}");
+        assert_eq!(lines[1], "0", "service={service}: {out}");
+    }
+    session_ns::stop_session_namespace("svc");
+}
+
+#[test]
+fn sessions_do_not_share_an_ipc_namespace() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let ipc = |session: &str, script: &str| {
+        let (code, out, err) = fx.run(session, script);
+        assert_eq!(code, 0, "{out}{err}");
+        out.trim().to_string()
+    };
+    let runtime = std::fs::read_link("/proc/self/ns/ipc")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // A background process keeps session a's namespace alive, so no later
+    // namespace can reuse its inode number while b is looked at.
+    let a1 = ipc(
+        "ipc-a",
+        "nohup sleep 30 >/dev/null 2>&1 </dev/null & readlink /proc/self/ns/ipc",
+    );
+    let a2 = ipc("ipc-a", "readlink /proc/self/ns/ipc");
+    let b = ipc("ipc-b", "readlink /proc/self/ns/ipc");
+    assert!(a1.starts_with("ipc:["), "{a1}");
+    assert_ne!(a1, runtime, "not the runtime's");
+    assert_ne!(b, runtime, "not the runtime's");
+    if session_ns::runtime_is_root() {
+        // A root helper joins the holder's: one per session, none shared.
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b, "not another session's");
+    } else {
+        // Each process has its own; the background one still holds a's.
+        assert_ne!(a2, b);
+        let held = ipc("ipc-a", "for p in /proc/[0-9]*; do [[ $(tr '\\0' ' ' < $p/cmdline) == sleep* ]] && readlink $p/ns/ipc; done; true");
+        assert_ne!(held, b, "not another session's");
+        assert_eq!(held, a1);
+    }
+    session_ns::stop_session_namespace("ipc-a");
+    session_ns::stop_session_namespace("ipc-b");
+}
+
+/// bwrap does not close the namespace descriptors it was given to join. The
+/// command inherits them, but they are the session's own namespaces (and the
+/// user namespace that owns its PID namespace), which it holds no capability
+/// in, so `setns` with them fails; the IPC one is closed before bwrap runs.
+#[test]
+fn the_inherited_descriptors_are_only_the_sessions_own_namespaces() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let (code, out, err) = fx.run(
+        "fds",
+        r#"echo "self $(readlink /proc/self/ns/user) $(readlink /proc/self/ns/pid)"
+           for f in /proc/self/fd/*; do l=$(readlink "$f"); case $l in user:*|pid:*|ipc:*|mnt:*|net:*|uts:*|cgroup:*|time:*) echo "fd $l";; esac; done"#,
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let mut lines = out.lines();
+    let own: Vec<&str> = lines
+        .next()
+        .and_then(|l| l.strip_prefix("self "))
+        .expect("self line")
+        .split(' ')
+        .collect();
+    let fds: Vec<&str> = lines.filter_map(|l| l.strip_prefix("fd ")).collect();
+    for fd in &fds {
+        assert!(
+            fd.starts_with("user:[") || fd.starts_with("pid:["),
+            "only user and PID namespaces: {out}"
+        );
+        if fd.starts_with("pid:[") {
+            assert_eq!(*fd, own[1], "the session's own PID namespace: {out}");
+        }
+    }
+    assert!(!fds.iter().any(|fd| fd.starts_with("ipc:[")), "{out}");
+    session_ns::stop_session_namespace("fds");
+}
