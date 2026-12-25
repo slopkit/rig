@@ -17,6 +17,6 @@ if grep -q '\\n' "$KEY" 2>/dev/null && ! grep -q 'BEGIN' "$KEY"; then
 fi
 export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
 export KIT_SSH_DIR="$DIR"
-echo "kit-ssh-setup: key ready at $KEY"
+echo "kit-ssh-setup: key ready at $KEY" >&2
 echo "export GIT_SSH_COMMAND=$(printf %q "$GIT_SSH_COMMAND")"
 echo "export KIT_SSH_DIR=$(printf %q "$DIR")"

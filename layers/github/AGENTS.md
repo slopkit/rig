@@ -1,3 +1,2 @@
-## GitHub layer
-
-Use `gh` and the GitHub MCP for pull requests, Actions, and issues. Prefer read-only unless asked to write.
+# github
+Write to GitHub (comment, push, review, merge, close) only when the user asks; read freely with `gh` and the `github` MCP.

@@ -246,15 +246,15 @@ set the new value where it is read, and revoke the old one.
 
 | Secret | Source | Where it is set |
 |---|---|---|
-| `RIG_RUNTIME_TOKEN` (administrative) | `$work/admin` | CI variable on slopkit/rig. The runtime reads `RIG_RUNTIME_TOKEN`, else `KIT_RUNTIME_TOKEN`. A rig box reads it from `~/.config/rig/box-admin-token`. |
-| `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN` | Slack app → Basic Information → *Regenerate*; OAuth → *Reinstall*. Last, as below | CI variables on slopkit/rig |
-| `GITLAB_TOKEN` (CI `GITLAB_GROUP_ACCESS_TOKEN`) | GitLab group → Access tokens: create a new one, revoke the old | CI variable on slopkit/rig; kit-relay's `GITLAB_TOKEN` too |
-| `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` | Each provider's console: new key, delete the old | CI variables (rig; DeepSeek on agency too) |
-| `HUNT_TOKEN` (CI `HUNT_SERVER_TOKEN`) | hunt-server's write token (slopkit/hunt `deploy/hunt-server`) | Group CI variable |
-| `FLUE_DATABASE_URL`, `DATABASE_URL` (CI `FLUE_PG_PASSWORD`) | `ALTER ROLE <FLUE_PG_USER> PASSWORD …` on `postgres-main` | Group CI variable; kit-relay's `FLUE_DATABASE_URL` too |
+| `RIG_RUNTIME_TOKEN` (administrative) | `$work/admin` | CI variable `RIG_RUNTIME_TOKEN` on the slopkit group, slopkit/rig and slopkit/agency; Secrets `kit-relay-env` and `slopkit-roast-env` (namespace `slopkit-roast`). The runtime reads `RIG_RUNTIME_TOKEN`, else `KIT_RUNTIME_TOKEN`. A rig box reads it from `~/.config/rig/box-admin-token`. |
+| `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN` | Slack app → Basic Information → *Regenerate*; OAuth → *Reinstall*. Last, as below | CI variables on slopkit/rig. The rig review apps (`slopkit-rig-rev-*` namespaces) hold copies: patch them or let their next deploy do it |
+| `GITLAB_TOKEN` (CI `GITLAB_GROUP_ACCESS_TOKEN`) | The group access token `slopkit-agency-ci`: rotate it (below) | Group CI variables `GITLAB_GROUP_ACCESS_TOKEN`, `GITLAB_TOKEN` and `GITLAB_ACCESS_TOKEN`; project CI variable `GITLAB_TOKEN` on gitlab-pipelines, gitlab-provider and gawk-demo; the panels' Secrets (below) |
+| `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` | Each provider's console: new key, delete the old | Group CI variables. DeepSeek is also in the `memory-ask` token's bag (§ 3) and in the dev-agency test projects |
+| `HUNT_TOKEN` (CI `HUNT_SERVER_TOKEN`) | hunt-server's write token (slopkit/hunt `deploy/hunt-server`) | Group CI variable. hunt-server's Secret `slopkit-hunt-server-env` has it once per project inside `HUNT_SERVER_PROJECTS`: replace every occurrence, then restart it |
+| `FLUE_DATABASE_URL`, `DATABASE_URL` (CI `FLUE_PG_PASSWORD`) | `ALTER ROLE <FLUE_PG_USER> PASSWORD …` on `postgres-main` (below) | Group CI variables `FLUE_PG_PASSWORD` and `FLUE_DATABASE_URL`; kit-relay's `FLUE_DATABASE_URL`; db-operator's Secret `slopkit-agency-db-secret` (`POSTGRES_PASSWORD`, `DATABASE_URL`) |
 | `GITLAB_WEBHOOK_TOKEN` | `$work/hook` | § 4 |
-| `RIG_TRANSCRIPT_TOKENS` | `$work/transcript` (one per reader, comma separated) | Group CI variable; give each reader its new value |
-| `KIT_TOKEN_DEVELOPER`, `_PLANNER`, `_REVIEWER`, `_SCAFFOLDER`, `_TESTER` | Each role user's PAT in GitLab: new one, revoke the old | Agency CI variables `KIT_TOKEN_<ROLE>`. `deploy.nix` dropped these keys (d6f1fab9), but `kubectl apply` never pruned them from the Secret: remove them (below) |
+| `RIG_TRANSCRIPT_TOKENS` | `$work/transcript` (one per reader, comma separated) | Group CI variable. Its one reader is slopkit/kit-memory-tiered's `tiered:daily` job (`MEM_RIG_TOKEN: $RIG_TRANSCRIPT_TOKENS`), which reads the group variable |
+| `KIT_TOKEN_DEVELOPER`, `_PLANNER`, `_REVIEWER`, `_SCAFFOLDER`, `_TESTER` | Each role user's PAT in GitLab: rotate it (below) | Group CI variables `KIT_TOKEN_<ROLE>`. `deploy.nix` dropped these keys (d6f1fab9), but `kubectl apply` never pruned them from the Secret: remove them (below) |
 | Runner identity key, `runner/tokens.json` | § 3 | The data volume |
 
 Not secrets: `GITLAB_HOST`, `RIG_DATA_DIR`, `RIG_RELEASE_VERSION`,
@@ -270,17 +270,78 @@ k -n slopkit-rig patch secret slopkit-rig-env --type=json -p '[
   {"op":"remove","path":"/data/KIT_TOKEN_TESTER"}]'
 ```
 
+**Rotate GitLab tokens in place.** GitLab's rotate call revokes the old token
+and returns a new one with the same name, user and scopes. It sets a one-week
+expiry unless you pass one, so pass the old token's `expires_at`. As an
+instance admin, `PRIVATE-TOKEN` from `$work/auth`:
+
+```sh
+gl=https://gitlab.techtailors.net/api/v4
+exp="$(curl -sf -H @"$work/auth" "$gl/personal_access_tokens/<id>" | jq -r .expires_at)"
+curl -sf -X POST -H @"$work/auth" --data-urlencode "expires_at=$exp" \
+  "$gl/personal_access_tokens/<id>/rotate" | jq -j .token > "$work/pat/<role>"
+# a group access token: …/groups/slopkit/access_tokens/<id>/rotate
+# a CI variable, from the file:
+curl -sf -X PUT -H @"$work/auth" --data-urlencode "value@$work/pat/<role>" "$gl/groups/slopkit/variables/<KEY>"
+```
+
+`GET /personal_access_tokens/self` with a token tells its id. Some CI
+variables are *masked and hidden*: the API returns no value for them, so a
+search by value misses them (the `RIG_TOKEN_<ROLE>` group variables are
+hidden). Set them by name.
+
+**Secrets that hold the group token**, besides `slopkit-rig-env`: the
+`GITLAB_TOKEN` (and `GITLAB_PROVIDER_TOKEN`) of `gawk-demo-panel-env`,
+`gawk-template-panel-env`, `gitlab-pipelines-panel-env`,
+`gitlab-provider-provider-env`, `quickpage-panel-env` and
+`rig-analytics-panel-env`, each in the namespace of the same name. Patch
+each and restart its deployments, or a panel runs on a revoked token until
+its next deploy. To find every Secret that holds a value, compare the value
+from a file against `k get secrets -A -o json` in a script, printing only
+names.
+
+**Tokens CI jobs carried.** The pod was privileged, so a root session could
+reach the node, and with it the env of every CI job the agentix runner ran
+there. Rotate the GitLab tokens those jobs get from group variables as well:
+`KIT_ADMIN_TOKEN` and `RELAY_GITLAB_TOKEN` (admin tokens with `sudo`),
+`GITLAB_CLEANUP_TOKEN`, `HUNT_GITLAB_TOKEN` and `KIT_TOKEN_DEBUGGER`. If
+`KIT_ADMIN_TOKEN` is the token your own `glab` uses, rotate it last, with
+`…/personal_access_tokens/self/rotate`, and put the new value in
+`~/.config/glab-cli/config.yml`.
+
+**The database password.** `ALTER ROLE … PASSWORD '<plaintext>'` puts the
+password in the server log if statements are logged. Send a SCRAM verifier
+instead (`SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>`, computed
+locally from `$work/pg`), through stdin:
+
+```sh
+k -n postgresql exec -i postgresql18-0 -- psql -U postgres -v ON_ERROR_STOP=1 -q < "$work/pg.sql"
+```
+
+Then replace the old password in every Secret and variable in the table at
+once and restart kit-relay and the runtime: until then each one fails on its
+next new connection.
+
 **kit-relay's secrets that reached the runtime.** kit-relay (namespace
 `kit-relay`, Secret `kit-relay-env`) hands its sessions their env
-(`src/runtime/*-env.ts`), and the runtime stored it in `/data`. Rotate, as
-agency CI variables:
+(`src/runtime/*-env.ts`), and the runtime stored it in `/data`. Rotate these,
+then set each where it lives (`kit-relay-env` and the CI variable of the same
+name):
 
 - `KIT_TOKEN_<ROLE>` for all 11 roles: developer, documenter, guardian,
   indexer, janitor, operator, planner, reviewer, scaffolder, steward,
   tester. Each is a slopkit group CI variable. `kit-relay-env` holds 10:
   `deploy.nix` does not pass `KIT_TOKEN_INDEXER`, which only the CI indexer
   jobs read, but their indexer sessions ran on this runtime with it.
-- `BRAVE_API_KEY`, `MOB_API_KEY`, `GAWK_PUSH_TOKEN`, and `MEM_ASK_TOKEN` (§ 3).
+- `BRAVE_API_KEY` (group and slopkit/agency variables) and `MOB_API_KEY`
+  (slopkit/agency), at each provider's console.
+- `GAWK_PUSH_TOKEN`: a shared secret, 32 random bytes. The group variable,
+  the project variables on gitlab-pipelines and gawk-demo, and the Secrets
+  `gawk-demo-panel-env` and `gitlab-pipelines-panel-env` besides
+  `kit-relay-env`.
+- `MEM_ASK_TOKEN` (slopkit/agency): § 3.
+- `RELAY_GITLAB_TOKEN` on slopkit/agency is kit-relay's `GITLAB_TOKEN` (the
+  `kit-relay-ci` PAT). The group variable of the same name is another token.
 - `RIG_TOKEN_<ROLE>` and `RIG_RUNTIME_TOKEN` follow from § 3 and this table.
 
 kit-relay's `KIT_CONSOLE_SECRET`, `KIT_CONSOLE_OAUTH_CLIENT_SECRET` and
@@ -298,6 +359,7 @@ Where else the administrative token lives:
 - OpenBao `secret/platform/runtime/shared`, field `token`: kit-relay-cloud.
   Set it with `bao kv patch secret/platform/runtime/shared token=- < "$work/admin"`
   (`patch`, not `put`: `put` drops the `trigger` field).
+- `slopkit-roast-env` (namespace `slopkit-roast`): Roast's runtime client.
 - `~/.config/rig/runtimes.json` on every machine that saved the runner with
   it: § 5.
 - Previews generate their own token (`scripts/ci/generate-runtime-token.sh`):
@@ -393,6 +455,18 @@ Procedure, in one maintenance window:
    done < "$work/agency-sessions"
    ```
 
+   `GET /v1/sessions` leaves out `recycled` and `archived` sessions, and
+   there are thousands of them. They keep their sealed env, and every read
+   of them logs `cannot open its stored env` (about 600 lines a minute for
+   2,900 records). List them from the database, read-only, and delete the
+   Agency and tenant ones the same way (`DELETE` works on them):
+
+   ```sh
+   printf '.timeout 10000\nselect id || char(9) || coalesce(name,%s) from sessions where deleted_at is null;\n' "''" > "$work/live.sql"
+   k -n slopkit-rig exec -i deploy/relay -- sh -c 'cat > /tmp/live.sql; nix --extra-experimental-features "nix-command flakes" shell nixpkgs#sqlite -c sqlite3 "file:/data/rigdb.sqlite?mode=ro" < /tmp/live.sql' \
+     < "$work/live.sql" | awk -F'\t' '$2 ~ /^agency-|^gh-[a-z0-9-]+\.|\.agency-/ {print $1}' > "$work/agency-sessions"
+   ```
+
 5. Re-mint Agency's tokens with the new administrative token:
 
    ```sh
@@ -413,10 +487,25 @@ Procedure, in one maintenance window:
    indexer's PAT is the group CI variable `KIT_TOKEN_INDEXER`). The indexer's
    `RIG_TOKEN_INDEXER` is minted like the others; its bag gets that PAT.
 
-   Put each line of `$work/root.env` and `$work/roles.env` in the agency CI
-   variable of the same name (masked, protected), then redeploy kit-relay.
-   Mint `MEM_ASK_TOKEN` again the way it was made (`rig token mint`) and set
-   it on slopkit/agency.
+   Put each `RIG_TOKEN_<ROLE>` from `$work/roles.env` in the slopkit **group**
+   CI variable of the same name (they are hidden: set them by name) and in
+   `kit-relay-env`, then restart or redeploy kit-relay. `RIG_AGENCY_TOKEN`
+   (`$work/root.env`) is no CI variable: keep it only for minting.
+
+   Mint `MEM_ASK_TOKEN` again as it was made: a root token labelled
+   `memory-ask (agency mem-ask)`, scopes `session:create` and `acp`, agent
+   `memory-ask`, with `DEEPSEEK_API_KEY` in its bag. Set it on slopkit/agency
+   and in `kit-relay-env`. When the DeepSeek key rotates, set it in this bag
+   too.
+
+   ```sh
+   printf '{"label":"memory-ask (agency mem-ask)","scopes":["session:create","acp"],"agents":["memory-ask"]}' > "$work/memask-mint.json"
+   curl -sf -H @"$work/admin.h" -H 'content-type: application/json' --data-binary @"$work/memask-mint.json" \
+     "$RIG_RUNTIME_URL/v1/tokens" > "$work/memask.json"
+   jq -n --rawfile v "$work/deepseek" '{value: ($v | rtrimstr("\n"))}' > "$work/ds.json"
+   curl -sf -X PUT -H @"$work/admin.h" -H 'content-type: application/json' --data-binary @"$work/ds.json" \
+     "$RIG_RUNTIME_URL/v1/tokens/$(jq -r .id "$work/memask.json")/secrets/DEEPSEEK_API_KEY"
+   ```
 6. Hosted tenants: delete every `secret/tenant/<id>/runtime/<runtime>/{session,manage}`
    path in OpenBao, as admin. kit-relay-cloud mints new ones at the next
    delivery. List, then delete (an own runtime's `token` path stays):
@@ -434,7 +523,9 @@ Procedure, in one maintenance window:
    ```
 
    A path that is not there answers fine; `metadata delete` removes every
-   version.
+   version. An empty list is possible right after the migration (§ 0): it
+   deleted the legacy paths, and kit-relay-cloud writes new ones only at a
+   tenant's next delivery.
 7. Operator control tokens need nothing: kit-relay mints one at each wake and
    each subscription prompt that finds less than 12 hours left.
 
@@ -455,8 +546,11 @@ root). The count: `curl -sf -H @"$work/admin.h" https://rig-runtime.slopkit.dev/
 to kit-relay, and kit-relay sends it to the runtime's triggers. Change it
 everywhere at once.
 
-1. The CI variables `KIT_WEBHOOK_TOKEN` (agency group) and `GITLAB_WEBHOOK_TOKEN`
-   (slopkit/rig): the content of `$work/hook`.
+1. The CI variables `KIT_WEBHOOK_TOKEN` (slopkit/agency) and
+   `GITLAB_WEBHOOK_TOKEN` (slopkit group): the content of `$work/hook`. Patch
+   `kit-relay-env` (`KIT_WEBHOOK_TOKEN`) and `slopkit-rig-env`
+   (`GITLAB_WEBHOOK_TOKEN`) as well, so the restart in step 4 needs no
+   pipeline.
 2. `bao kv patch secret/platform/runtime/shared trigger=- < "$work/hook"`.
 3. Every GitLab hook that points at kit-relay, on the group and on each
    project. GitLab's PUT replaces the hook, so send its `url` with the token:
@@ -470,8 +564,15 @@ everywhere at once.
    # per project: …/api/v4/projects/<id>/hooks and …/projects/<id>/hooks/<hook id>
    ```
 
-4. Redeploy rig, kit-relay and kit-relay-cloud. Re-send a delivery that failed
-   in between from the hook's *Recent events*.
+   This instance has no group hooks: every hook is a project hook (113 of
+   them, all `https://relay.slopkit.dev/hooks/gitlab`), so walk every
+   project under the group. A PUT with only `url` and `token` keeps the
+   hook's event flags. Run the PUTs in parallel, so the gap stays short.
+
+4. Redeploy or restart rig, kit-relay and kit-relay-cloud. Re-send a delivery
+   that failed in between from the hook's *Recent events*. To check the new
+   secret without waiting for traffic, `POST …/projects/<id>/hooks/<hook id>/test/push_events`
+   on a sandbox project: its *Recent events* must show 204.
 
 ## 5. Machines, and no old token left
 
@@ -482,6 +583,12 @@ link is dead. On each machine that uses the runtime:
 rig runner rm <name> --keep-token
 rig runner add <name> rig-runtime.slopkit.dev   # approve the login
 ```
+
+`~/.config/rig/runners.toml` pins the runner's identity (`did`), and § 3
+changed it: `rig runner show <name>` reports `identity: CHANGED`, and the
+saved login answers 401. `rig runner add` pins the new identity. Check the
+new `did` against the runtime's own (`k -n slopkit-rig exec deploy/relay`)
+before you trust it.
 
 Make new connect links for editors that used one. Then list the tokens with
 the new administrative token: everything on the list must be something you
@@ -509,6 +616,18 @@ volume, and in the archive from § 3, look for:
   paths in `/data` that no session needs (`POST /v1/gc` lists what it keeps).
 - Files whose owner is not the runtime's uid, or that changed while the
   runtime was down.
+
+The sessions' shared Nix store is on the volume (`/data/store`): check that
+no store path was changed after it was built.
+
+```sh
+k -n slopkit-rig exec deploy/relay -- nix-store --store "local?root=/data/store" --verify --check-contents
+```
+
+It must print no `path … was modified` line. In the cluster, look for
+cluster roles, bindings, DaemonSets, webhooks and CronJobs created since the
+incident began, and check what the runtime's service account may do
+(`k auth can-i --list --as=system:serviceaccount:slopkit-rig:default -n slopkit-rig`).
 
 On the node: the pod was privileged, so check what a root process in it
 could reach. Look at the host's `authorized_keys`, systemd units and timers,
@@ -555,6 +674,9 @@ EOF
 RIG_RUNTIME_TOKEN="$(cat "$work/probe")" rig shell proc-probe --script "$(cat "$work/probe.sh")"
 ```
 
+If `rig shell --script` hangs on the multi-line script (rig 0.5.35 does),
+run each line of `probe.sh` as its own `--script`.
+
 Do not check `/proc/1/environ`: inside the session's PID namespace, pid 1 is
 the session's own init, so reading it proves nothing. The `grep` looks for
 the names of the pod's secrets in the environment of every process the
@@ -582,4 +704,15 @@ curl -sf -X DELETE -H @"$work/admin.h" "$RIG_RUNTIME_URL/v1/tokens/$(cat "$work/
 rm -rf "$work"
 ```
 
-Then mention an Agency role on an MR: it must wake.
+Then mention an Agency role on an MR: it must wake. To check a re-minted
+role token and its bag without an MR, create a session with
+`RIG_TOKEN_REVIEWER` and look for `GITLAB_TOKEN` in the agent's processes.
+`rig shell` starts a shell without the bag, so an empty `$GITLAB_TOKEN`
+there proves nothing:
+
+```sh
+rig shell <session> --script 'for p in /proc/[0-9]*; do tr "\0" "\n" < $p/environ 2>/dev/null | grep -q "^GITLAB_TOKEN=." && echo "$p $(tr "\0" " " < $p/cmdline | cut -c1-40)"; done'
+```
+
+GitLab on omega answers `503 no available server` under load. Retry every
+API call in a loop, and check each result before going on.

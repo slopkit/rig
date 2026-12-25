@@ -1,3 +1,8 @@
+---
+name: flue
+description: "Use when sending work to the Flue agent in this session: post prompts to the warm `flue-agent-server` service instead of starting Flue or running `flue run`."
+---
+
 # Flue
 
 Flue runs as a **warm session service**, not once per prompt. The runtime

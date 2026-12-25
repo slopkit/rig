@@ -1,2 +1,2 @@
 # unslop
-Apply the **unslop** skill to prose you produce or edit: remove AI tells, add human voice.
+Apply the `unslop` skill to every piece of prose you write or edit.

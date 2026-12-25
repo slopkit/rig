@@ -12,6 +12,6 @@ FILE="$DIR/config.json"
 umask 077
 printf '%s\n' "$DOCKER_AUTH_CONFIG" > "$FILE"
 chmod 600 "$FILE"
-echo "kit-docker-setup: docker config ready at $FILE"
+echo "kit-docker-setup: docker config ready at $FILE" >&2
 echo "export DOCKER_CONFIG=$(printf %q "$DIR")"
 echo "export REGISTRY_AUTH_FILE=$(printf %q "$FILE")"

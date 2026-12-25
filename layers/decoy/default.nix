@@ -16,11 +16,27 @@ let
   # @slopkit/decoy for products that do not install it from npm: link it with
   # `ln -s "$DECOY_SDK" node_modules/@slopkit/decoy`.
   decoySdk = "${built.decoy-sdk}/lib/node_modules/@slopkit/decoy";
+
+  # The decoy skill: SKILL.md from this layer plus the pinned release's own
+  # README and docs, so the reference moves with decoyRev.
+  decoySkill = pkgs.runCommand "decoy-skill" { } ''
+    mkdir -p "$out/docs"
+    cp ${./SKILL.md} "$out/SKILL.md"
+    cp ${decoySrc}/README.md ${decoySrc}/CONTEXT.md "$out/"
+    cp ${decoySrc}/docs/*.md "$out/docs/"
+  '';
 in
 {
   description = "SlopKit Decoy: the `decoy` CLI, a DNS server and HTTPS proxy that answers third-party traffic with Rules, and the @slopkit/decoy Handler SDK.";
 
   packages = [ built.decoy ];
+
+  skills = [
+    {
+      name = "decoy";
+      path = "${decoySkill}";
+    }
+  ];
 
   secrets = {
     DECOY_SDK = {

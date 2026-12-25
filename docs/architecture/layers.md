@@ -1,0 +1,176 @@
+# Layers (capability model)
+
+Layers are the unit of composition. Agents use ordered compose lists. Later layers override earlier ones unless a path is **mergeable**. Every agent composition starts with **base** (`repo.slopkit.dev/base:latest`); agents do not list it.
+
+Layer flakes expose one self-contained `layer` module; agent flakes expose `agent` plus their
+packages; the engine owns `lib.eval` / `lib.materializeAgent`, and `rig.lib.workspace` binds
+local modules and flake inputs into one catalog
+([flake architecture ADR](../adr/2026-08-30-flake-architecture-adr.md)). Compose with
+`nix build <agent-flake>#default -o .agent`.
+
+**A layer carries its own source directory.** The `layer` module has a `source`
+option. `rig.lib.workspace` injects the directory each assembled layer came from
+(`layers/<name>`, a flake input's `outPath`, or `layers/base`) as a default, and
+a standalone layer sets `source = ./.`. `lib.eval` exports it as the catalog
+entry's `dir`, which `rig publish` archives as that layer's flake. A consumer
+composing kit layers therefore passes `layerModules` and never enumerates sibling
+layer directories; `layerDirs` stays as a fallback for a module with no `source`.
+
+**Package-less layers** (for example `unslop`) are not bwrap roots and carry no shell; they
+still merge into agent roots that are.
+
+## Skills (native entity)
+
+Skills are first-class composed data, not a harness-specific file drop.
+
+- Layers **declare** them (`agent.layers.<name>.skills` — local `path` or GitHub `repo`+`rev`+SRI `hash`).
+- `lib.eval` **collects** them onto the agent (`agent.skills`; later compose entries win on the same name).
+- Materialize always installs the canonical tree at `skills/<name>/`.
+- The `layers/opencode` layer installs that tree into `.config/opencode/skills`, `.agents/skills`, and `opencode.json` `"skills": ["~/skills"]`; Claude Code’s harness module installs it into `.claude/skills`. Defining a skill is enough — do not add per-harness copies or `files."opencode.json"`.
+
+GitHub skills are pinned with **`rev` + SRI `hash`** (`sha256-…`), resolved by Nix via `pkgs.fetchFromGitHub` in [`modules/agent/skill-src.nix`](../../modules/agent/skill-src.nix) during `materialize.nix`. Optional `skill` selects a subdirectory (`skills/<name>` or `<name>`). Example:
+
+```nix
+skills = [{
+  name = "find-skills";
+  repo = "vercel-labs/skills";
+  skill = "find-skills";
+  rev = "435076e78988e1e6ec40d00b0b1d76bdbbc5419a";
+  hash = "sha256-qD+gGPYjgbArf1Nz5rtlJVCS/2KNTuspag/B079l014=";
+}];
+```
+
+If the repo contents at that rev change, the hash no longer matches and the Nix build fails. Kit does **not** run `npx skills add` or pass skill paths into Nix.
+
+Local and GitHub skills compose the same way in the ordered layer list.
+
+## Models (portable)
+
+Layers declare `models.default` and `models.providers.<id>` (`kind`, `baseURL`, `apiKeyEnv`, model display names). Harness modules map that into vendor config. The DeepSeek layer is a model provider, not an OpenCode JSON file.
+
+## Harness modules and OpenCode
+
+Each harness is a Nix module in [`modules/harness/`](../../modules/harness/) that receives the composed agent (`skills`, `hooks`, `models`) and returns generated `files` plus `skillLinks` to canonical `skills/`.
+
+| Harness/module | Skill install | Generated from |
+|---|---|---|
+| **claude, flue** | `.claude/skills` / service files | Claude hooks → `.claude/settings.json`; Flue → session service + `harness.json` (portable hooks) |
+| **`layers/opencode`** | `.config/opencode/skills`, `.agents/skills` | models → native 2.x `opencode.json` (`providers`, `permissions`); hooks → `.opencode/plugins/kit-hooks.js`; collected tools → `.opencode/tools/` + `.opencode/plugins/kit-tools.ts`; service → `services.opencode` (ACP on stdio, no `ready`), `tty` → TUI on a fork |
+| **`layers/claude-code`** | (the claude module's `.claude/skills`) | no vendor files; `claude` + `claude-agent-acp` packages, `services.claude` (ACP on stdio, no `ready`), `tty` → `claude` |
+| **`layers/codex`** | none yet | `codex` + `codex-acp` packages, `services.codex` (ACP on stdio, no `ready`), `tty` → `codex`; `acp.sh` writes `~/.codex/auth.json` from `CODEX_AUTH` or `OPENAI_API_KEY` |
+
+Materialize applies the Claude and Flue harness modules, plus the stacked OpenCode layer when present. OpenCode is not a harness module. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
+
+Cursor, Windsurf, Pi: add a module when needed (`docs/superpowers/roadmap.md`). Codex has a layer but no harness module yet (below).
+
+**OpenCode 2.x (`layers/opencode`).** `pkgs.opencode` from the flake's nixpkgs. `services.opencode` runs `harness/opencode/acp.sh`: `cd` to the workdir, then `opencode acp`, ACP on stdio with no `ready` probe (2.x dropped `--cwd/--hostname/--port`; `session/new` carries the cwd). `opencode acp` starts a private `opencode serve --stdio` (random port and password) and exits when stdin closes; it advertises `loadSession`. Nothing runs at build time, so there is no init home and no npm install: the generated plugins import nothing from npm and the openai-compatible provider is built in (`@opencode/ai/providers/openai-compatible`). `opencode.json` is native 2.x config: `providers.<id>` with `package`, `env: [apiKeyEnv]`, `settings.baseURL`; `disableNativeTools` → `permissions` = deny `*`, then allow each layer tool. Plugins are 2.x modules (`export default { id, setup(ctx) }`) that OpenCode finds in `$HOME/.opencode/plugins/` (configured plugin paths must be directories, so the layer relies on discovery): `kit-hooks.js` registers the portable hooks and `kit-tools.ts` adds each layer tool with `ctx.tool.transform`. A layer tool source (`tools.<name>.source`) default-exports `{ description, input, execute }`: `input` is JSON Schema and `execute(input, context)` returns a string or `{ content }`; the V1 `tool()` helper from `@opencode-ai/plugin` is gone. `.config/opencode/service.json` is `{"disabled": true}`, so no `opencode` command in a session (the TUI, `opencode run` in `rig shell`) starts OpenCode's background service: its startup sweep resumes every turn whose claim is still held, including the turns the ACP service is running. Separate private servers sharing the store do not sweep.
+
+**Codex (`layers/codex`).** `pkgs.codex-acp` (the ACP project's TypeScript adapter, which runs `codex app-server`) and `pkgs.codex` from the flake's nixpkgs; nixpkgs points the adapter's `CODEX_PATH` at that `codex`, so the service and the TUI run one binary. `services.codex` runs `codex-acp` on stdio with no `ready` probe; it advertises `loadSession`, and conversations live in `~/.codex/sessions`, so `~/.codex` is on `lifecycle.keepPaths`. The app-server reads credentials only from `~/.codex/auth.json`: `OPENAI_API_KEY` in env counts only when a client calls ACP `authenticate`, which the runtime does not, and `session/new` then fails with `auth_required`. `harness/codex/acp.sh` therefore writes `CODEX_AUTH` verbatim, or `{"OPENAI_API_KEY": …}`, to that file with mode 0600 before exec. Codex replaces the file (temp file and rename in `~/.codex`) when it refreshes ChatGPT tokens and the old refresh token dies, so the wrapper keeps a hash of the env value it last wrote (`~/.codex/.rig-auth-source`) and rewrites only when the file is missing or the env value changed. `service:codex` is on the secret-guard privileged list, because a fake written into a file is never swapped back. Skills and `AGENTS.md` for Codex wait for a `modules/harness/codex.nix`.
+
+**Writable store trees.** Generators may return `copies` and `initCapture` for any store tree
+that must be writable in `$HOME`. Materialize of an agent with `ready.tcp` services creates a
+throwaway `$HOME`, runs those services until they listen, snapshots the `initCapture` dests
+into a store path and points `copies.json` at them; session create reflink-copies them into
+`$HOME` (`cp --reflink=auto`), so a new home installs nothing.
+
+**Flue.** The harness runner stays harness-agnostic: `@flue` and Flue's Node layout belong in
+the `flue` layer. Flue runs as a warm session service, with agent Node packages under `/lib`
+(Flue-only resolve) and workspace dependencies under the workdir's `node_modules`. Flue's
+`/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call,
+tool_call_update, assistant text); the runner forwards a generic `updates` array, and ACP
+pushes those instead of `{ output }` when the array is non-empty. Only the prompt's own
+submission is mapped: Flue's `read()` replays the whole conversation, so
+`server/src/submission-chunks.mjs` drops earlier turns' chunks and sends each chunk once (its
+`position` is the identity, sent as the update frame's `cursor`; a re-delivery's `after` skips
+every chunk up to it, see durable turn replay in [sessions](./sessions.md)). Prefer layers that declare
+language and runtime dependencies through the generic language modules, so agent and
+workspace installs do not conflict.
+
+## Sandbox (default deny)
+
+Each layer may declare **sandbox** policy. **Default for an agent runtime: nothing is allowed** until layers (or the agent) grant it.
+
+| Policy | Default | Layer grants |
+|---|---|---|
+| **Egress network** | Deny all | Allow by **domain**, **IP**, or **subnet** (CIDR) |
+| **Filesystem writes** | Deny all (except runtime-managed ephemeral paths the runtime defines) | Allow writes only under listed **paths** (globs or prefixes) |
+
+Merge across the composition: **union of allow rules** from composed layers — **later layers may widen** (add allows). An agent may set additional allows. Explicit **deny** lists (if present) apply after allows; later compose entries win on conflicting deny/allow for the same selector. Build fails on malformed selectors.
+
+Enforcement is backend-specific (Firecracker net + guest LSM/landlock / runtime proxy; `nix` backend uses the best available host controls and must document gaps). No grant ⇒ no access.
+
+Example (`gitlab` layer):
+
+```nix
+sandbox = {
+  network.allow = [
+    { domain = "gitlab.com"; }
+    { domain = "*.gitlab.com"; }
+    { cidr = "…"; }  # optional self-hosted
+  ];
+  fs.writeAllow = [
+    "/workspace"
+    "/tmp/rig-*"
+  ];
+};
+```
+
+## Files
+
+- **Default:** same destination path from two layers → **build error**, unless byte-identical (then OK, once).
+- **Mergeable paths** (configurable; defaults include `AGENTS.md`): concatenate in **compose order** (base → later), with clear separators / provenance headers.
+- Non-mergeable conflicts with differing content always fail the build.
+
+## Hooks module (cross-harness)
+
+Layers declare **portable** hooks (`session.start|idle|end`, `prompt.submit`, `tool.before|after`, `permission.ask`, …).
+Each harness module or vendor layer maps them into vendor files (Claude `settings.json`, OpenCode plugin, …). Unknown hook ids for a given surface are skipped.
+
+A hook is a shell command. It receives the pending event as JSON and blocks the tool by exiting non-zero:
+
+| Surface | Event | Payload | Blocking |
+|---|---|---|---|
+| Claude Code | `PreToolUse` (`*` matcher) | event JSON on stdin (`.tool_name`, `.tool_input`) | exit `2` blocks the call and returns stderr to the model |
+| OpenCode plugin | `ctx.tool.hook("execute.before")` / `("execute.after")` | `$KIT_HOOK_META` = `{ hook, layer, input, output }`; `input` = `{ tool, sessionID, callID }`, tool input at `.output.args` (shell command at `.output.args.command`); `tool.after` adds `.output.status` and `.output.result` or `.output.error` | `tool.before`: any non-zero exit blocks; the plugin throws the hook's captured stderr |
+| Flue service | `agent_start` → `session.start`, `submission_queued` → `prompt.submit`, `idle` → `session.idle`, terminal `tool` → `tool.after` | `$KIT_HOOK_META` = `{ hook, layer, event }` (session events), `{ hook, layer, input }` (`prompt.submit`), or `{ hook, layer, input, output }` (`tool.after`, shell exit code at `.output.exitCode`) | non-blocking; `tool.before` is **unsupported** for Flue (no harness-level pre-tool hook) |
+
+On OpenCode, `prompt.submit` (`ctx.session.hook("prompt")`) and `permission.ask` carry `{ hook, layer, input }` with no `output`; `permission.ask` runs only when a rule evaluates to `ask`, and a non-zero exit turns it into a deny. Session events carry the 2.x `event`: `session.start` on `session.created`, `session.idle` when a turn ends (`session.execution.succeeded|failed|interrupted`), `session.end` on `session.deleted`. OpenCode hooks get stdin from `/dev/null`. The Flue service subscribes to the `@flue/runtime` observation stream before `start()` (`layers/flue/server/src/portable-hooks.mjs`) and reads its `hooks` from `$HOME/harness.json`. Because Flue's shell tool does not flag a non-zero exit as a tool error, `tool.after` reads success from the exit code, not `isError`; `tool.before` cannot block and is skipped, not faked. The JS surfaces share `KIT_HOOK_META`'s 64 KiB bound and drop order through [`modules/harness/hook-meta.mjs`](../../modules/harness/hook-meta.mjs); the Claude surface uses stdin JSON instead. Read stdin only when `KIT_HOOK_META` is unset (`layers/worktrunk/files/worktrunk-git-guard.sh`). `KIT_HOOK_META` is capped at 64 KiB because a single exec env string cannot exceed `MAX_ARG_STRLEN` and a tool argument can: past the cap the encoder drops `output` (`outputOmitted: true`), then everything but `hook` and `layer` (`metaOmitted: true`). Treat a missing field as "no detail available" and fail open, never block on it.
+
+## Capabilities
+
+`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`, and an HTTP service sets `work.replay = true` to accept a replay of an interrupted turn), `secrets` (secretspec), `env`, `contextEnv` (env name → dotted `context.json` path; materialize writes it to `runtime.json`; the runtime applies it to the harness and service env — see [sessions](./sessions.md)), `tty` (the harness terminal `rig attach` runs — see [harness surfaces](./sessions.md#harness-surfaces-tty-and-web)), `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` and registers it from `.opencode/plugins/kit-tools.ts` — the attr key is the tool name, e.g. `slack-send-message`; the source default-exports `{ description, input, execute }`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
+
+## Remote layers (v1 — core)
+
+Fetching layers from a **named registry** is required from day one (not deferred). Registry entries are **flake refs + locks** (`flake-ref.json` with `url` and `narHash` / rev). `rig pull` caches the ref; it does not feed directory copies into materialize. Local paths and remote flakes compose identically as flake inputs. Hub UI may come later; **registry client + flake lock cache** are in v1.
+
+## Secrets
+
+- SecretSpec per layer (`extends` + scopes); inject at process start; do not bake tokens into rootfs/snapshots without encryption + policy.
+- **A layer names its secrets; the runtime names none.** On session start and on each turn, the runtime reads the materialized manifest chain (`<root>/secretspec.toml` and the `secrets/<layer>.secretspec.toml` files it extends) and resolves every name declared there, required or optional, through the `env` and dotenv providers. That resolved set becomes the harness env, the session services env, and the `GITLAB_TOKEN` used by a `clone` workdir. A host variable no composed layer declares never reaches the session, and a layer's secretspec `default` supplies a value the host lacks. Optional secrets the host does not provide are skipped; `rig session create` and `rig run` still refuse to start a workspace agent when a required one is missing.
+- The runtime carries no allowlist of agent secret names and no `KIT_TOKEN_<ROLE>` fallback. Per-role tokens arrive as create-time session `env` (trigger ingress seeds them from `x-kit-session-env`) or in the creating JWT's secret bag (a trigger request carrying a JWT as `Authorization: Bearer` creates its session as that JWT, bag included; the provider secret still admits the request).
+- **One precedence, every surface** (`rig_runtime_core::session_secrets`): layer secrets < the creating token's bag < create-time `env`, then context env and fixed values. A session created with a JWT keeps its bag sealed to the runner key (`bagSealed`, apart from `envSealed`, so an export never carries it) and resumes without its caller; a request that carries that JWT on a route naming the session (or on `/v1/acp`, at most every 30 s) re-resolves the bag and reseals the copy, logging removed names. Bag values never appear in responses, logs or overlays.
+- **Layer secrets** (`session_secrets`, `harness_runner::session_secrets_for_root`): a session's secrets come from the materialized layer's `secretspec.toml` (`materialize_path`), never from the home, and its dotenv provider reads only `<layer>/.env` (no cwd fallback). The resolver reads by path, so `LayerManifests::copy` first copies `secretspec.toml`, its `extends` chain (confined to the layer, at most 64 manifests of 1 MiB) and `.env` into a private 0700 dir through `beneath::Root::read_file` with no link followed; a link, an escape or a non-regular file gives the session no secrets and a log line. The `env` provider admits only the names `RIG_AGENT_RUNTIME_SECRETS` lists for where the layer came from (`LayerOrigin`) and who created the session (`session_origin::session_tenants`). A key is `TENANT|REPO[@sha256:<64hex>]` (`OriginKey`), e.g. `label:agency|repo.slopkit.dev/agency-*=A,B;operator|repo.slopkit.dev/x@sha256:…=C`. `TENANT` is `operator` (the administrative token, or the runtime itself), `trigger:<agent>:<provider>:<route>` (a session a trigger without a bearer created, `session_origin::TRIGGER_TENANT_PREFIX`; production grants `slack-agent` its Slack and DeepSeek keys this way and nothing else), `jwt:<jti>` (that JWT or any token minted under it: `TokenTree::tenants_of` walks the chain), `label:<label>` (every token under a root token with that label; only the administrative token mints roots, so a label cannot be forged, and it survives a root rotation that keeps the label) or `token:<id>` (an opaque token). A revoked or unknown jti has no tenant. Agency's sessions are created by `agency/<role>` children of its `agency` root, so production keys name `operator` and `label:agency`. `REPO` is an exact `host/path`, a `prefix*` matching within one path segment only (`agency-*` never matches `agency-x/y`), or `*`; it is matched against the `pull` rows whose `materialize_store_path` is the layer (`pulls_of_materialize`), and a recorded ref with a `.`, `..` or empty segment names no repository (`plain_repository`). A root runtime never matches the agent name a client sends; it refuses keys without a tenant, bare names, malformed keys and `*` without `RIG_AGENT_RUNTIME_SECRETS_ALL_TENANTS=1` at start (`check_runtime_secrets_config`). Unset, a root runtime admits none and one that is not root admits all; off root bare agent names still match. Webhook provider secrets and trigger handlers take the same path.
+- **File secrets.** `secrets.CODEX_AUTH = { file = ".codex/auth.json"; mode = "0600"; }` keeps the secret in the manifest and adds it to `secretFiles.json`; the runtime writes the winning value to `$HOME/<file>` with that mode at every start and resume and does not export it as env. Paths that leave the home or cross a symlink are refused. A tool may refresh the file; the refresh is not written back and the next start overwrites it.
+
+## Secret guard
+
+The opt-in `secret-guard` layer wraps session processes with `LD_PRELOAD`; the runtime holds
+the real-to-fake map, and a process sees fakes unless its id is on the layer's privileged list
+(`harness:` / `service:` / `mcp:` ids; other layers and agents may change it). The engine's
+secret submodule stays `description` / `required` / `default`; the layer extends
+`secrets.*.secret`. The default list (`layers/secret-guard/default.nix`) names the processes
+whose own TLS the wrap cannot rewrite, such as Bun `--compile` binaries with a static
+BoringSSL. Flue and Node MCP servers use a dynamic libssl, so exec/stdio/`SSL_write` covers
+them and they stay unprivileged. There is no MITM proxy. `rig shell --raw-secrets` gets the
+real env and no preload.
+
+## Triggers
+
+Agents and layers both declare triggers, many per agent or layer. Vendor layers
+(`slack-triggers`, `gitlab-triggers`, `github-triggers`) own auth and the trigger kinds they
+expose, and the webhook endpoint shape is theirs. An optional Mustache `session` names the
+upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Specs:
+[layer triggers](../superpowers/specs/2026-09-12-layer-triggers-design.md),
+[trigger session identity](../superpowers/specs/2026-09-13-trigger-session-identity-design.md).
+
