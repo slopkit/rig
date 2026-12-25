@@ -295,20 +295,35 @@ impl crate::sessions::SessionRegistry {
 
     /// Reseal session `id`'s bag from `token`, when that JWT created the
     /// session and its bag key is at hand (the token itself, or an SSH key
-    /// bound to it). Returns whether the stored copy changed.
+    /// bound to it). A home token reseals its owner's sessions with the
+    /// owner's bag. Returns whether the stored copy changed.
     pub fn reseal_from(
         &self,
         tokens: &crate::tokens::TokenStore,
         token: &crate::tokens::Token,
         id: &str,
     ) -> Result<bool, RigError> {
-        let Some(jti) = token.jti.as_deref() else {
-            return Ok(false);
-        };
         let Some(bag) = tokens.session_bag(token)? else {
             return Ok(false);
         };
-        self.refresh_bag(id, jti, &bag.values)
+        self.refresh_bag(id, &bag.jti, &bag.values)
+    }
+
+    /// Keep `token` (its `jti` is `jti`) as the home token of `t3-env`
+    /// session `id`. Returns the updated record.
+    pub fn set_home_token(
+        &self,
+        id: &str,
+        token: &str,
+        jti: &str,
+    ) -> Result<Option<SessionRecord>, RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(None);
+        };
+        record.home_token = Some(token.to_string());
+        record.home_token_jti = Some(jti.to_string());
+        self.store().upsert(&record)?;
+        Ok(Some(record))
     }
 
     /// Give a session that no token owns yet the bag of the token that just

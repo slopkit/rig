@@ -471,6 +471,15 @@ impl NixBackend {
 /// failure is a line in the session's process log, never a failed session: the
 /// agent still runs, without the workspace's tools.
 async fn prepare_dev_env(data_dir: &Path, session_id: &str, fs: &crate::session_fs::SessionFs) {
+    if fs.is_home_mapped() {
+        // Its files are another session's, which changes them at will: the
+        // runtime evaluates nothing there.
+        note_process(
+            session_id,
+            "[rig-runtime] no workspace environment: the workdir is a T3 home mapping",
+        );
+        return;
+    }
     let data_dir = data_dir.to_path_buf();
     let workdir = PathBuf::from(&fs.workdir_host_path);
     let session_id_owned = session_id.to_string();

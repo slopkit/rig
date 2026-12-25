@@ -451,14 +451,26 @@ pub fn identity_at(home_dir: &str, workdir_host_path: &str) -> Result<Option<Ide
 
 /// The key a session's uid is stored under: the persistent workdir it shares
 /// with other sessions, or its own session dir.
+///
+/// A workdir inside another session's dir (a T3 thread's home mapping,
+/// `sessions/<H>/home/<rel>`) takes `H`'s key: the thread works on files `H`
+/// owns, as `H`'s user, and nothing of `H`'s tree changes owner.
 fn owner_key(data: &Path, home_dir: &Path, workdir: &Path) -> Option<String> {
     let session_dir = home_dir.parent()?;
-    let owner = if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
-        workdir
+    let sessions = session_dir.parent()?;
+    let owner = if let Some(other) = workdir
+        .strip_prefix(sessions)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .filter(|_| sessions.starts_with(data) && !workdir.starts_with(session_dir))
+    {
+        sessions.join(other.as_os_str())
+    } else if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
+        workdir.to_path_buf()
     } else {
-        session_dir
+        session_dir.to_path_buf()
     };
-    relative_key(data, owner)
+    relative_key(data, &owner)
 }
 
 fn relative_key(data: &Path, path: &Path) -> Option<String> {
@@ -878,6 +890,20 @@ fn chown_tree_within(
         ));
     }
     Ok(())
+}
+
+/// [`grant_traverse`] for a runtime-owned directory sessions bind read-only
+/// (the T3 server cache): a no-op unless the runtime is root.
+pub fn grant_search(data_dir: &Path, target: &Path) -> Result<(), RigError> {
+    if !runtime_is_root() {
+        return Ok(());
+    }
+    grant_traverse(data_dir, target).map_err(|e| {
+        RigError::new(format!(
+            "cannot let sessions reach {}: {e}",
+            target.display()
+        ))
+    })
 }
 
 /// Add search (`o+x`) to every directory from `data_dir` down to `target`,
@@ -1957,6 +1983,30 @@ mod tests {
             dir.join("home").to_string_lossy().into_owned(),
             dir.join("workdir").to_string_lossy().into_owned(),
         )
+    }
+
+    /// A T3 thread on its home's worktree runs as the home's user, so
+    /// nothing in the home changes owner.
+    #[test]
+    fn a_workdir_in_another_sessions_home_takes_that_sessions_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let range = UidRange {
+            base: 20000,
+            count: 4,
+        };
+        let (h_home, h_work) = session(data, "h");
+        let h = allocate_identity(&h_home, &h_work, range).unwrap();
+        let (t_home, _) = session(data, "t");
+        let mapped = format!("{h_home}/.t3/worktrees/p/t1");
+        assert_eq!(allocate_identity(&t_home, &mapped, range).unwrap(), h);
+        assert_eq!(
+            owner_key(data, Path::new(&t_home), Path::new(&mapped)).as_deref(),
+            Some("sessions/h")
+        );
+        // Its own workdir stays its own.
+        let (u_home, u_work) = session(data, "u");
+        assert_ne!(allocate_identity(&u_home, &u_work, range).unwrap(), h);
     }
 
     #[test]

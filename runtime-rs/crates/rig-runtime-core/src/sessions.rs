@@ -1253,6 +1253,8 @@ impl SessionRegistry {
         record.avatar_url = old.avatar_url.clone();
         record.extra = old.extra.clone();
         record.handed_to = old.handed_to.clone();
+        record.home_token = old.home_token.clone();
+        record.home_token_jti = old.home_token_jti.clone();
         record.acp = old.acp.clone().map(|mut acp| {
             if acp.guest_workdir.is_none() {
                 acp.guest_workdir = spec.guest_workdir.clone();
@@ -1266,7 +1268,11 @@ impl SessionRegistry {
         runtime_log(format!(
             "session {} was recycled; starting it over in {}",
             record.address(),
-            if keep_home { "its kept home" } else { "a fresh home" }
+            if keep_home {
+                "its kept home"
+            } else {
+                "a fresh home"
+            }
         ));
         crate::analytics::begin_session(&record);
         Ok((record, spec))
@@ -1516,6 +1522,19 @@ impl SessionRegistry {
                 report.recycled_nix += 1;
             }
         }
+
+        // T3 server versions (`t3::cache`): the newest two and any a live
+        // `t3-env` process maps stay.
+        let cache = crate::t3::cache::T3Cache::of(&self.data_dir);
+        let in_use = crate::t3::cache::versions_in_use();
+        let removed = cache.gc(&in_use, grace);
+        if !removed.is_empty() {
+            runtime_log(format!(
+                "gc: removed T3 {} from the cache",
+                removed.join(", ")
+            ));
+        }
+        report.t3_versions += removed.len();
 
         if !retention.is_zero() {
             let old: Vec<String> = records

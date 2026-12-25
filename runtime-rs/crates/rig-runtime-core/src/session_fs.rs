@@ -85,6 +85,17 @@ impl SessionFs {
         }
     }
 
+    /// Whether the workdir is a T3 home mapping: a directory inside another
+    /// session's home, bound at the same path inside this one
+    /// ([`crate::bwrap::home_workdir_error`]). That session changes the path
+    /// at will, so the runtime never resolves it: bwrap binds it by
+    /// descriptor, the file routes read it through [`held_workdir`], and
+    /// what would run a program on it by path (git, the dev-env evaluation,
+    /// an overlay snapshot) skips it.
+    pub fn is_home_mapped(&self) -> bool {
+        crate::bwrap::is_inside_guest_home(self.guest_workdir())
+    }
+
     /// Build the writable per-session Nix store mount, if it was prepared.
     pub fn nix_store_mount(&self) -> Option<crate::bwrap::NixStoreMount> {
         Some(crate::bwrap::NixStoreMount {
@@ -864,6 +875,73 @@ pub struct PrepareInput {
     pub home_seed: Option<crate::session::HomeSeed>,
 }
 
+/// Why a guest workdir inside the agent home cannot be this session's, or
+/// `None`: it must be a home mapping ([`crate::bwrap::home_workdir_error`]),
+/// and its first component under `/home/agent` must not be an entry of the
+/// session's materialized home, so the mount never hides `.config`, `.claude`
+/// or another file the harness brought.
+pub fn home_mapping_error(guest: &str, workdir_host_path: &str, home: &Path) -> Option<String> {
+    if let Some(reason) =
+        crate::bwrap::home_workdir_error(guest, workdir_host_path, &home.to_string_lossy())
+    {
+        return Some(reason);
+    }
+    // The mapped directory exists and no link leads to it, by descriptor.
+    match crate::bwrap::held_dirs::open_mapped(workdir_host_path, &home.to_string_lossy()) {
+        Ok(fd) => crate::bwrap::held_dirs::release(&["--bind-fd".to_string(), fd.to_string()]),
+        Err(err) => return Some(err.message),
+    }
+    let rel = guest.strip_prefix(&format!("{}/", crate::bwrap::GUEST_HOME))?;
+    let first = rel.split('/').next().unwrap_or_default();
+    // Anything there but a missing entry (a file, a directory, a link) is
+    // the harness's and stays visible.
+    let taken = match crate::beneath::Root::open(home) {
+        Ok(root) => !matches!(
+            root.open_at(Path::new(first), libc::O_PATH, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        Err(_) => true,
+    };
+    taken.then(|| {
+        format!(
+            "guest workdir {guest} would hide {first} of the agent home; \
+             only a path the agent's home does not carry can be mapped"
+        )
+    })
+}
+
+/// A session's workdir as the runtime may open it by path. For a home
+/// mapping ([`SessionFs::is_home_mapped`]) that is `/proc/self/fd/<n>` of a
+/// descriptor opened without following a link, valid while this lives;
+/// otherwise the recorded path.
+pub struct HeldWorkdir {
+    _fd: Option<std::os::fd::OwnedFd>,
+    path: PathBuf,
+}
+
+impl HeldWorkdir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Open `fs`'s workdir for runtime reads ([`HeldWorkdir`]).
+pub fn held_workdir(fs: &SessionFs) -> Result<HeldWorkdir, RigError> {
+    use std::os::fd::AsRawFd as _;
+    if !fs.is_home_mapped() {
+        return Ok(HeldWorkdir {
+            _fd: None,
+            path: PathBuf::from(&fs.workdir_host_path),
+        });
+    }
+    let fd = crate::bwrap::held_dirs::open_mapped_fd(&fs.workdir_host_path, &fs.home_dir)?;
+    let path = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+    Ok(HeldWorkdir {
+        _fd: Some(fd),
+        path,
+    })
+}
+
 /// The exact `nix copy --to local?root=<root> <store-path>` argv.
 pub fn store_copy_argv(nix: &Path, package: &str, dest_root: &Path) -> Vec<String> {
     let mut argv = rig_nix::command::prefix(nix);
@@ -941,8 +1019,12 @@ pub fn prepare_session_fs_deferred(
 
     let guest_workdir = match input.guest_workdir.as_deref() {
         Some(path) => {
-            if let Some(reason) = crate::bwrap::guest_workdir_error(path) {
-                return Err(RigError::new(reason));
+            // A path inside the home is a home mapping or nothing; that needs
+            // the host workdir and the materialized home, checked below.
+            if !crate::bwrap::is_inside_guest_home(path) {
+                if let Some(reason) = crate::bwrap::guest_workdir_error(path) {
+                    return Err(RigError::new(reason));
+                }
             }
             path.to_string()
         }
@@ -969,6 +1051,10 @@ pub fn prepare_session_fs_deferred(
         .map_err(|e| RigError::new(format!("cannot make home writable: {e}")))?;
     if let Some(seed) = &input.home_seed {
         apply_home_seed(&layout.home_dir, seed)?;
+    }
+    if crate::bwrap::is_inside_guest_home(&guest_workdir) {
+        home_mapping_error(&guest_workdir, &workdir_host_path, &layout.home_dir)
+            .map_or(Ok(()), |reason| Err(RigError::new(reason)))?;
     }
     // The client-path layout points `$HOME/workdir` at the guest path. bwrap
     // cannot create that link: `/home/agent` is a writable bind of this home, so
@@ -1423,6 +1509,31 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn a_home_mapping_may_not_hide_an_entry_of_the_materialized_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = std::fs::canonicalize(dir.path()).unwrap();
+        let other = data.join("sessions/h1/home");
+        for path in [".t3/w", ".claude/w"] {
+            std::fs::create_dir_all(other.join(path)).unwrap();
+        }
+        // The harness's own home brings `.claude`.
+        std::fs::create_dir_all(data.join("materialize/.claude")).unwrap();
+        let mapped = |rel: &str| {
+            let mut input = prepare(&data, &other.join(rel));
+            input.guest_workdir = Some(format!("/home/agent/{rel}"));
+            prepare_session_fs(&data, &input)
+        };
+        let fs = mapped(".t3/w").expect("a path the home does not carry");
+        assert_eq!(fs.guest_workdir(), "/home/agent/.t3/w");
+        let err = mapped(".claude/w").expect_err("shadows the harness");
+        assert!(
+            err.message.contains("would hide .claude"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

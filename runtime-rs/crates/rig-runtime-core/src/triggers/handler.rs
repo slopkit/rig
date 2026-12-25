@@ -181,7 +181,13 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = match command.spawn() {
+    let entry: Vec<String> = std::iter::once(program.clone())
+        .chain(args.iter().cloned())
+        .collect();
+    crate::bwrap::held_dirs::inherit_tokio(&mut command, &entry);
+    let spawned = command.spawn();
+    crate::bwrap::held_dirs::release(&entry);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             append_trigger(

@@ -39,6 +39,7 @@ pub mod session_services;
 pub mod session_turn;
 pub mod sessions;
 pub mod store;
+pub mod t3;
 pub mod token_bags;
 pub mod tokens;
 pub mod transcripts;

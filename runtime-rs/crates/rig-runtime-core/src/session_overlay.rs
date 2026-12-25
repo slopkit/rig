@@ -397,6 +397,11 @@ fn remove_tree(dir: &Path) {
 
 /// Reflink copies of what a session may change, taken while turns are held.
 fn snapshot(fs_info: &SessionFs, dir: &Path) -> Result<(), RigError> {
+    if fs_info.is_home_mapped() {
+        return Err(RigError::new(
+            "a T3 thread session works on its home's worktree; export the home session instead",
+        ));
+    }
     fs::create_dir_all(dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
     copy(Path::new(&fs_info.home_dir), &dir.join("home"))?;

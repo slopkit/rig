@@ -84,6 +84,54 @@ pub struct Token {
     /// and nothing more (`label:agency`): the administrative token mints it
     /// for a session that manages other sessions ([`Token::manages_session`]).
     pub manages: Vec<String>,
+    /// A home token's owner (the `delegateOf` claim): the owner id
+    /// ([`Token::owner_id`]) of the token whose `t3-env` home session holds
+    /// it. Such a token acts as that owner: it reaches what the owner
+    /// reaches and what it creates belongs to the owner.
+    pub delegate_of: Option<String>,
+}
+
+/// The owner id of the administrative token ([`Token::owner_id`]).
+pub const ADMIN_OWNER: &str = "admin";
+
+/// What an owner id ([`Token::owner_id`]) names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerKind<'a> {
+    /// The administrative token.
+    Admin,
+    /// An opaque token, by its id (16 hex characters).
+    Opaque(&'a str),
+    /// A JWT, by its `jti`.
+    Jwt(&'a str),
+}
+
+impl<'a> OwnerKind<'a> {
+    /// Read an owner id. Opaque ids are 16 hex characters, a `jti` is 32
+    /// ([`crate::token_bags::new_jti`]), so the two never collide.
+    pub fn of(owner: &'a str) -> Self {
+        if owner == ADMIN_OWNER {
+            Self::Admin
+        } else if owner.len() == 16 && owner.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Self::Opaque(owner)
+        } else {
+            Self::Jwt(owner)
+        }
+    }
+}
+
+/// Whether `session` belongs to the owner `owner` names: the JWT that holds
+/// its bag, the opaque token that created it or that it was handed to. The
+/// administrative owner holds every session (a home token of that owner does
+/// not: [`Token::reaches_session`]).
+pub fn owned_by(session: &crate::session::SessionRecord, owner: &str) -> bool {
+    match OwnerKind::of(owner) {
+        OwnerKind::Admin => true,
+        OwnerKind::Jwt(jti) => session.token_jti.as_deref() == Some(jti),
+        OwnerKind::Opaque(id) => {
+            session.creator_token.as_deref() == Some(id)
+                || session.handed_to.iter().any(|h| h == id)
+        }
+    }
 }
 
 /// The private half of a token's bag key (an age X25519 identity). It comes
@@ -148,6 +196,30 @@ impl Token {
         self.session_id.is_none() && self.allows(scope::ALL)
     }
 
+    /// Who this token acts for: its `delegateOf` for a home token, else the
+    /// JWT's `jti`, the opaque token's id, or [`ADMIN_OWNER`]. `None` for a
+    /// session-bound token, which owns nothing. A `t3-env` home is named
+    /// after it, and lane A's home mapping compares it: a home token of `H`'s
+    /// owner counts as `H`'s owner.
+    pub fn owner_id(&self) -> Option<String> {
+        if let Some(owner) = &self.delegate_of {
+            return Some(owner.clone());
+        }
+        if self.is_administrative() {
+            return Some(ADMIN_OWNER.to_string());
+        }
+        if self.session_id.is_some() {
+            return None;
+        }
+        self.jti.clone().or_else(|| self.opaque_id.clone())
+    }
+
+    /// The owner id a home token delegates to (`delegateOf`), `None` for any
+    /// other token.
+    pub fn delegate_of(&self) -> Option<&str> {
+        self.delegate_of.as_deref()
+    }
+
     /// Whether this token reaches `session` at all: lists it, reads it,
     /// resumes or loads it, enters it. Scopes then decide what it may do
     /// there. The one ownership rule behind the HTTP routes, the WebSockets,
@@ -170,6 +242,14 @@ impl Token {
         }
         if let Some(bound) = &self.session_id {
             return *bound == session.id;
+        }
+        // A home token reaches what its owner reaches, except that the
+        // administrative owner's lends it nothing of the whole runner: it
+        // owns what it creates, as any JWT does.
+        if let Some(owner) = &self.delegate_of {
+            if OwnerKind::of(owner) != OwnerKind::Admin {
+                return owned_by(session, owner);
+            }
         }
         match (&self.jti, &self.opaque_id) {
             (Some(jti), _) => session.token_jti.as_deref() == Some(jti.as_str()),
@@ -224,7 +304,16 @@ impl Token {
     /// What a session this token creates records as its creator: the id of
     /// an opaque, non-administrative token bound to no session. A JWT owns
     /// what it creates through its bag ([`TokenStore::creation_bag`]).
+    ///
+    /// A home token's sessions belong to its owner: an opaque owner's id
+    /// is recorded, a JWT owner owns through the bag.
     pub fn creator_token(&self) -> Option<String> {
+        if let Some(owner) = &self.delegate_of {
+            return match OwnerKind::of(owner) {
+                OwnerKind::Opaque(id) => Some(id.to_string()),
+                _ => None,
+            };
+        }
         if self.is_administrative() || self.session_id.is_some() || self.jti.is_some() {
             return None;
         }
@@ -335,6 +424,18 @@ impl TokenStore {
         &self,
         token: &Token,
     ) -> Result<Option<crate::session::SessionBag>, RigError> {
+        // A home token carries no bag of its own that sessions get: its JWT
+        // owner's is theirs, opened with the key the owner's SSH binding
+        // kept (the home was created over SSH).
+        if let Some(owner) = &token.delegate_of {
+            return match (OwnerKind::of(owner), self.jwt()) {
+                (OwnerKind::Jwt(jti), Some(bags)) => match bags.owner_grant(jti) {
+                    Some(grant) if grant.bag.is_some() => self.session_bag(&grant),
+                    _ => Ok(None),
+                },
+                _ => Ok(None),
+            };
+        }
         let (Some(jti), Some(_), Some(bags)) = (&token.jti, &token.bag, self.jwt()) else {
             return Ok(None);
         };
@@ -356,6 +457,20 @@ impl TokenStore {
     ) -> Result<Option<crate::session::SessionBag>, RigError> {
         if let Some(bag) = self.session_bag(token)? {
             return Ok(Some(bag));
+        }
+        if let Some(owner) = &token.delegate_of {
+            match OwnerKind::of(owner) {
+                OwnerKind::Jwt(jti) => {
+                    return Ok(Some(crate::session::SessionBag {
+                        jti: jti.to_string(),
+                        values: Default::default(),
+                    }))
+                }
+                OwnerKind::Opaque(_) => return Ok(None),
+                // The administrative owner's home token owns its sessions
+                // itself (below), so they are never the operator's.
+                OwnerKind::Admin => {}
+            }
         }
         Ok(token.jti.as_ref().map(|jti| crate::session::SessionBag {
             jti: jti.clone(),
@@ -619,7 +734,15 @@ impl TokenStore {
             return Some(Token::administrative());
         }
         if crate::jwt::looks_like_jwt(presented) {
-            return self.jwt.as_ref()?.validate(presented);
+            let token = self.jwt.as_ref()?.validate(presented)?;
+            // A JWT owner's revocation reaches a home token through its
+            // parent chain; an opaque owner's only through this check.
+            if let Some(OwnerKind::Opaque(id)) = token.delegate_of.as_deref().map(OwnerKind::of) {
+                if !self.opaque_live(id) {
+                    return None;
+                }
+            }
+            return Some(token);
         }
         let mut entries = self.entries.lock().expect("token store");
         let Some(entry) = entries.get(presented) else {
@@ -634,6 +757,17 @@ impl TokenStore {
             return None;
         }
         Some(entry.record.clone())
+    }
+
+    /// Whether the durable opaque token with id `id` still exists and has not
+    /// expired.
+    fn opaque_live(&self, id: &str) -> bool {
+        let now = now_millis();
+        self.durable
+            .lock()
+            .expect("token store")
+            .iter()
+            .any(|(key, entry)| key.starts_with(id) && !entry.token(key).is_expired(now))
     }
 
     fn validate_durable(&self, presented: &str) -> Option<Token> {
@@ -817,7 +951,7 @@ pub enum DevicePoll {
     SlowDown,
     Denied,
     Expired,
-    Approved(MintedToken),
+    Approved(Box<MintedToken>),
 }
 
 impl Default for DeviceFlow {
@@ -929,7 +1063,7 @@ impl DeviceFlow {
                 }
             }
             Some(_) => match grants.remove(device_code).and_then(|g| g.outcome) {
-                Some(Ok(token)) => DevicePoll::Approved(token),
+                Some(Ok(token)) => DevicePoll::Approved(Box::new(token)),
                 _ => DevicePoll::Denied,
             },
         }

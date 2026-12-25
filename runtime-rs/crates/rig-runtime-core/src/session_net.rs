@@ -1190,6 +1190,32 @@ pub async fn connect(
     tokio::net::TcpStream::from_std(stream)
 }
 
+/// A TCP listener on `addr` inside `session_id`'s own network, made on a
+/// thread of its own that enters the namespace and ends, as [`connect`] does.
+/// Answers it with the namespace's inode, or `None` when the session shares
+/// the runtime's network (bind in the runtime's then). The listener keeps the
+/// namespace alive: drop it once that inode is not the session's any more.
+pub fn listen_in(
+    session_id: &str,
+    addr: SocketAddr,
+) -> std::io::Result<Option<(std::net::TcpListener, u64)>> {
+    let Some(net) = net_of(Some(session_id))? else {
+        return Ok(None);
+    };
+    let thread = std::thread::Builder::new()
+        .name("session-net".into())
+        .spawn(move || {
+            net.enter()?;
+            let listener = std::net::TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            Ok::<_, std::io::Error>(listener)
+        })?;
+    let listener = thread
+        .join()
+        .map_err(|_| std::io::Error::other("the session-net thread panicked"))??;
+    Ok(Some((listener, net.ino)))
+}
+
 /// A loopback port in the runtime's network that forwards every connection to
 /// `target` inside a session's network, while it lives. For clients that
 /// cannot take a socket (reqwest). Only the runtime is in its network: no

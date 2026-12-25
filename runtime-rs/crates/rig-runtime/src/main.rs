@@ -29,15 +29,18 @@ mod prompt_stream;
 mod reject;
 mod runner;
 mod session_data;
+mod session_listeners;
 mod sessions;
 mod spool;
 mod ssh_server;
 mod store_push;
+mod t3_home;
 #[cfg(test)]
 mod test_support;
 mod token_routes;
 mod web;
 mod webhooks;
+mod workdir_authority;
 mod ws;
 
 #[derive(Clone)]
@@ -229,6 +232,7 @@ async fn serve(config: RuntimeConfig) {
         plain: config.plain,
         acp_http: Default::default(),
     };
+    t3_home::set_runtime_url(config.plain, config.port);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;

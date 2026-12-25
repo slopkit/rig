@@ -86,8 +86,7 @@ pub fn due_actions(
                     .as_ref()
                     .map(|l| l.recycle_after_ms)
                     .unwrap_or(recycle_default_ms);
-                if after != 0 && now - anchor >= Duration::milliseconds(saturating_millis(after))
-                {
+                if after != 0 && now - anchor >= Duration::milliseconds(saturating_millis(after)) {
                     actions.push(LifecycleAction::Recycle(record.id.clone()));
                 }
             }

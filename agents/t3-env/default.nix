@@ -16,12 +16,11 @@
       layers."fhs-loader"
       layers."t3-env"
     ];
-    # T3's server runs between logins; archiving or recycling the session
-    # would kill it. TODO(t3-hosted-env): set both to 0 ("never") and
-    # `persistentHome = true;` once modules/agent/options.nix accepts 0 and
-    # declares lifecycle.persistentHome. Until then 0 is rejected (positive
-    # ints) and would archive at once in the runtime, so use about 100 years.
-    lifecycle.idleTimeoutMs = 3155760000000;
-    lifecycle.recycleAfterMs = 3155760000000;
+    # T3's server runs between logins and the home holds the user's
+    # worktrees: never archive or recycle it (0 = never), and should an
+    # operator recycle it anyway, keep the home.
+    lifecycle.idleTimeoutMs = 0;
+    lifecycle.recycleAfterMs = 0;
+    lifecycle.persistentHome = true;
   };
 }

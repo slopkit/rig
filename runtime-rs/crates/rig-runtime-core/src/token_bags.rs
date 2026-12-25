@@ -29,7 +29,7 @@ use rig_core::core::time::now_millis;
 use serde::{Deserialize, Serialize};
 
 use crate::jwt::{Claims, RunnerKeys};
-use crate::tokens::{durable_id, scope, write_private, BagKey, Token};
+use crate::tokens::{durable_id, scope, write_private, BagKey, OwnerKind, Token};
 
 /// Longest secret value a bag takes (a Codex `auth.json` is a few KiB).
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -94,6 +94,9 @@ pub struct TokenRecord {
     /// Tenants whose sessions the token manages ([`Token::manages_session`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manages: Vec<String>,
+    /// A home token's owner id (`delegateOf`, see [`Self::mint_delegate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_of: Option<String>,
 }
 
 impl std::fmt::Debug for TokenRecord {
@@ -122,6 +125,7 @@ impl TokenRecord {
             bag: None,
             opaque_id: None,
             manages: self.manages.clone(),
+            delegate_of: self.delegate_of.clone(),
         }
     }
 
@@ -516,6 +520,7 @@ impl TokenBags {
             bag: Some(BagKey(claims.bag_identity)),
             opaque_id: None,
             manages: record.manages.clone(),
+            delegate_of: claims.delegate_of,
         })
     }
 
@@ -523,6 +528,11 @@ impl TokenBags {
     /// `tokens:mint` JWT mints a child no wider than itself.
     pub fn mint(&self, minter: &Token, request: MintRequest) -> Result<MintedJwt, TokenError> {
         let admin = minter.is_administrative();
+        if minter.delegate_of.is_some() {
+            return Err(TokenError::Forbidden(
+                "a home token cannot mint tokens".into(),
+            ));
+        }
         if !admin && !minter.allows(scope::TOKENS_MINT) {
             return Err(TokenError::Forbidden(
                 "minting a token takes the administrative token or tokens:mint".into(),
@@ -663,6 +673,7 @@ impl TokenBags {
             parent: minter.jti.clone(),
             agents: agents.clone(),
             bag_identity: bag_key_claim(&bag_identity)?,
+            delegate_of: None,
         };
         let token = self.keys.issue(&claims)?;
         let record = TokenRecord {
@@ -679,6 +690,7 @@ impl TokenBags {
             ssh_keys: Vec::new(),
             ssh_bag_key: None,
             manages,
+            delegate_of: None,
         };
         let mut record = record;
         {
@@ -735,6 +747,93 @@ impl TokenBags {
             record,
             replaced,
             revoked,
+        })
+    }
+
+    /// Mint the home token of a `t3-env` home session whose owner is the
+    /// owner id `owner` ([`Token::owner_id`]): `delegateOf: owner`, scopes
+    /// `acp`, `session:create` and `upload`, the owner's `agents` claim, and
+    /// no expiry of its own. A JWT owner is its parent, so revoking the owner
+    /// revokes it and it never outlives the owner; an opaque owner's
+    /// revocation is checked at validation
+    /// ([`crate::tokens::TokenStore::validate`]). Its own bag stays empty:
+    /// sessions it creates get the owner's.
+    pub fn mint_delegate(&self, owner: &str, label: &str) -> Result<MintedJwt, TokenError> {
+        let (parent, agents, expires_at) = match OwnerKind::of(owner) {
+            OwnerKind::Jwt(jti) => {
+                let state = self.lock();
+                let record = state
+                    .records
+                    .get(jti)
+                    .filter(|_| !state.is_revoked(jti))
+                    .ok_or_else(|| {
+                        TokenError::NotFound(format!("the home's owner token {jti} is revoked"))
+                    })?;
+                (
+                    Some(jti.to_string()),
+                    record.agents.clone(),
+                    record.expires_at,
+                )
+            }
+            OwnerKind::Opaque(_) | OwnerKind::Admin => (None, None, 0),
+        };
+        let scopes: Vec<String> = [scope::ACP, scope::SESSION_CREATE, scope::UPLOAD]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let now = now_millis();
+        let bag_identity = age::x25519::Identity::generate();
+        let jti = new_jti();
+        let label: String = label.chars().take(120).collect();
+        let claims = Claims {
+            sub: label.clone(),
+            jti: jti.clone(),
+            iat: now / 1000,
+            exp: (expires_at != 0).then_some(expires_at / 1000),
+            scopes: scopes.clone(),
+            sid: None,
+            parent: parent.clone(),
+            agents: agents.clone(),
+            bag_identity: bag_key_claim(&bag_identity)?,
+            delegate_of: Some(owner.to_string()),
+        };
+        let token = self.keys.issue(&claims)?;
+        let record = TokenRecord {
+            hash: durable_id(&token),
+            parent: parent.clone(),
+            label,
+            created_at: now,
+            expires_at: claims.exp.map(|exp| exp * 1000).unwrap_or(0),
+            scopes,
+            session_id: None,
+            agents,
+            bag_recipient: bag_identity.to_public().to_string(),
+            secrets: BTreeMap::new(),
+            ssh_keys: Vec::new(),
+            ssh_bag_key: None,
+            manages: Vec::new(),
+            delegate_of: Some(owner.to_string()),
+        };
+        let mut state = self.lock();
+        if parent.as_deref().is_some_and(|p| state.is_revoked(p)) {
+            return Err(TokenError::NotFound(
+                "the home's owner token is revoked".into(),
+            ));
+        }
+        let bucket = state.bucket(parent.as_deref(), &record.label);
+        if state.bucket_len(&bucket) >= MAX_RECORDS_PER_BUCKET {
+            return Err(TokenError::Forbidden(format!(
+                "the home's owner holds {MAX_RECORDS_PER_BUCKET} token records, the limit"
+            )));
+        }
+        self.persist_record(&jti, &record)?;
+        state.records.insert(jti.clone(), record.clone());
+        Ok(MintedJwt {
+            token,
+            jti,
+            record,
+            replaced: None,
+            revoked: Vec::new(),
         })
     }
 
@@ -965,6 +1064,10 @@ impl TokenBags {
         let Some(token) = self.validate(presented) else {
             return Ok(false);
         };
+        // A home token lives in its home session; a key would carry it out.
+        if token.delegate_of.is_some() {
+            return Ok(false);
+        }
         let jti = token.jti.expect("a validated JWT has a jti");
         let sealed_key = match &token.bag {
             Some(bag) => Some(STANDARD.encode(self.keys.seal(bag.0.as_bytes())?)),
@@ -1015,6 +1118,19 @@ impl TokenBags {
             .records
             .iter()
             .find(|(_, record)| record.ssh_keys.iter().any(|bound| bound == key))?;
+        self.kept_grant(&state, jti, record)
+    }
+
+    /// The live JWT `jti`'s grant with the bag key its SSH binding kept, as
+    /// a key bound to it logs in with: what a home token's sessions take
+    /// their bag from ([`crate::tokens::TokenStore::session_bag`]).
+    pub fn owner_grant(&self, jti: &str) -> Option<Token> {
+        let state = self.lock();
+        let record = state.records.get(jti)?;
+        self.kept_grant(&state, jti, record)
+    }
+
+    fn kept_grant(&self, state: &State, jti: &str, record: &TokenRecord) -> Option<Token> {
         let mut token = record.grant(jti);
         if token.is_expired(now_millis()) || state.is_revoked(jti) {
             return None;
@@ -1853,5 +1969,143 @@ mod tests {
         assert!(token.jti.is_none() && token.bag.is_none() && token.agents.is_none());
         assert!(token.admits_agent("anything"));
         assert!(r.bags().list(&r.admin()).is_empty());
+    }
+
+    fn session(token_jti: Option<&str>, creator: Option<&str>) -> crate::session::SessionRecord {
+        crate::session::SessionRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            token_jti: token_jti.map(str::to_string),
+            creator_token: creator.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// A home token acts as its JWT owner: the owner's agents, sessions and
+    /// bag, the narrow scopes, no minting, and the owner's revocation.
+    #[test]
+    fn a_home_token_delegates_to_its_jwt_owner() {
+        let r = runner();
+        let (_, owner) = r.mint(
+            &r.admin(),
+            MintRequest {
+                agents: Some(vec!["t3-env".into(), "claude-code".into()]),
+                ..request(&[scope::SESSION_CREATE, scope::ACP, scope::TOKENS_MINT])
+            },
+        );
+        let owner_jti = owner.jti.clone().unwrap();
+        let minted = r.bags().mint_delegate(&owner_jti, "t3-env home").unwrap();
+        let home = r.store.validate(&minted.token).expect("validates");
+        assert_eq!(home.delegate_of(), Some(owner_jti.as_str()));
+        assert_eq!(home.owner_id().as_deref(), Some(owner_jti.as_str()));
+        assert!(home.allows(scope::ACP) && home.allows(scope::SESSION_CREATE));
+        assert!(home.allows(scope::UPLOAD));
+        assert!(!home.allows(scope::TOKENS_MINT) && !home.is_administrative());
+        assert_eq!(home.agents, owner.agents);
+        assert_eq!(home.expires_at, 0);
+
+        assert!(home.reaches_session(&session(Some(&owner_jti), None)));
+        assert!(!home.reaches_session(&session(Some("someone-else"), None)));
+        assert!(!home.reaches_session(&session(None, None)));
+        assert_eq!(
+            home.creator_token(),
+            None,
+            "a JWT owner owns through its bag"
+        );
+
+        let refused = r.bags().mint(&home, request(&[scope::ACP])).unwrap_err();
+        assert!(
+            refused.message().contains("cannot mint"),
+            "{}",
+            refused.message()
+        );
+        assert!(!r
+            .bags()
+            .bind_ssh_key(&minted.token, "ssh-ed25519 AAAA home")
+            .unwrap());
+
+        r.bags().revoke(&r.admin(), &owner_jti).unwrap();
+        assert!(
+            r.store.validate(&minted.token).is_none(),
+            "revoked with its owner"
+        );
+        assert!(r.bags().mint_delegate(&owner_jti, "again").is_err());
+    }
+
+    /// A home token's sessions get the owner's bag, opened with the key the
+    /// owner's SSH binding kept.
+    #[test]
+    fn a_home_tokens_sessions_get_the_owners_bag() {
+        let r = runner();
+        let minted = r
+            .bags()
+            .mint(&r.admin(), request(&[scope::SESSION_CREATE, scope::ACP]))
+            .unwrap();
+        r.bags()
+            .set_secret(&r.admin(), &minted.jti, "GITLAB_TOKEN", "glpat-owner")
+            .unwrap();
+        let home = r.bags().mint_delegate(&minted.jti, "home").unwrap();
+        let home = r.store.validate(&home.token).unwrap();
+        // Before a key binding the bag key is not at hand: an empty bag that
+        // the owner still owns.
+        let bag = r.store.creation_bag(&home).unwrap().unwrap();
+        assert_eq!(bag.jti, minted.jti);
+        assert!(bag.values.is_empty());
+        assert!(r
+            .bags()
+            .bind_ssh_key(&minted.token, "ssh-ed25519 AAAA owner")
+            .unwrap());
+        let bag = r.store.creation_bag(&home).unwrap().unwrap();
+        assert_eq!(bag.jti, minted.jti);
+        assert_eq!(bag.values["GITLAB_TOKEN"], "glpat-owner");
+    }
+
+    /// An opaque owner (a runner login, a connect link) and the
+    /// administrative one.
+    #[test]
+    fn a_home_token_of_an_opaque_or_admin_owner() {
+        let r = runner();
+        let login = r
+            .store
+            .mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::SESSION_CREATE.into(), scope::ACP.into()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                "laptop",
+            )
+            .unwrap();
+        let id = login.record.opaque_id.clone().unwrap();
+        let home = r.bags().mint_delegate(&id, "home").unwrap();
+        let token = r.store.validate(&home.token).unwrap();
+        assert_eq!(token.creator_token().as_deref(), Some(id.as_str()));
+        assert!(token.reaches_session(&session(None, Some(&id))));
+        assert!(!token.reaches_session(&session(None, Some("0000000000000000"))));
+        assert!(r.store.creation_bag(&token).unwrap().is_none());
+        r.store.revoke_durable(&id).unwrap();
+        assert!(
+            r.store.validate(&home.token).is_none(),
+            "revoked with its owner"
+        );
+
+        let admin_home = r
+            .bags()
+            .mint_delegate(crate::tokens::ADMIN_OWNER, "home")
+            .unwrap();
+        let token = r.store.validate(&admin_home.token).unwrap();
+        assert!(!token.is_administrative());
+        // The administrative owner lends its home token nothing of the
+        // runner: it reaches and owns only what it creates itself.
+        assert!(!token.reaches_session(&session(Some("anyone"), None)));
+        assert!(!token.reaches_session(&session(None, None)));
+        assert!(token.reaches_session(&session(Some(&admin_home.jti), None)));
+        assert_eq!(token.creator_token(), None);
+        let bag = r.store.creation_bag(&token).unwrap().expect("its own bag");
+        assert_eq!(bag.jti, admin_home.jti);
+        assert_eq!(
+            token.owner_id().as_deref(),
+            Some(crate::tokens::ADMIN_OWNER)
+        );
     }
 }

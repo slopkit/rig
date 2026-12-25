@@ -126,6 +126,13 @@ impl Root {
         open_beneath(self.fd.as_raw_fd(), rel, flags, follow)
     }
 
+    /// The directory `rel` beneath the root as an `O_PATH` descriptor, with
+    /// no symlink followed anywhere on the way: what a bind by descriptor
+    /// mounts (a T3 home mapping).
+    pub fn open_dir(&self, rel: &Path) -> io::Result<OwnedFd> {
+        self.open_at(rel, libc::O_PATH | libc::O_DIRECTORY, false)
+    }
+
     /// The path `fd` (opened beneath this root) names, relative to the root.
     pub fn relative(&self, fd: &OwnedFd) -> Option<PathBuf> {
         let real = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;

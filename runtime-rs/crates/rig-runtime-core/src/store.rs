@@ -160,6 +160,15 @@ impl SessionStore {
                 )),
             }
         }
+        if let Some(sealed) = record.home_token_sealed.take() {
+            match self.open_map(&sealed) {
+                Ok(mut held) => record.home_token = held.remove("token"),
+                Err(err) => crate::log::runtime_log(format!(
+                    "session {}: cannot open its stored home token ({}); a new one is minted",
+                    record.id, err.message
+                )),
+            }
+        }
         record
     }
 
@@ -206,6 +215,10 @@ impl SessionStore {
             // and never a bag.
             if !record.bag.is_empty() {
                 map.insert("bagSealed".to_string(), self.seal_map(&record.bag)?);
+            }
+            if let Some(token) = &record.home_token {
+                let held = std::collections::BTreeMap::from([("token".to_string(), token.clone())]);
+                map.insert("homeTokenSealed".to_string(), self.seal_map(&held)?);
             }
         }
         let extra = serde_json::to_string(&value)
