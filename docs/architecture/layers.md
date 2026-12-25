@@ -86,6 +86,11 @@ every chunk up to it, see durable turn replay in [sessions](./sessions.md)). Pre
 language and runtime dependencies through the generic language modules, so agent and
 workspace installs do not conflict.
 
+## Prebuilt binaries and the T3 env
+
+- **`layers/fhs-loader`**: nix-ld at the FHS loader path (`/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1` on aarch64), so a prebuilt glibc binary (T3's release `t3`, vendored node addons) runs in a session. nix-ld's defaults are patched at build time to the store's glibc loader and a library path of gcc's lib output (libstdc++, libgcc_s, libatomic) and glibc, because the runtime passes no layer env to exec and shell processes; `/etc/profile.d/nix-ld.sh` (read through the layer's `/etc/profile` by login shells) exports the same `NIX_LD` and `NIX_LD_LIBRARY_PATH`. The loader package sets `passthru.sessionRootLinks = [ "/lib64" ]`; `session-root.nix` links an extra top-level dir only when a package asks, so other roots stay the same derivation.
+- **`layers/t3-env`** and **`agents/t3-env`**: the home session T3 Code's SSH launcher lands in (no harness). The layer adds procps, `rig` built from this checkout (the same derivation as `packages.<system>.rig`; its default.nix reads `../../nix/rig.nix`, so its published flake archive is not self-contained), and `/etc/profile.d/t3-rig-provider.sh`, which seeds `providerInstances.rig` (`commandPath = "/bin/rig"`, `commandArgs = ["acp"]`) into `${T3CODE_HOME:-~/.t3}/userdata/settings.json` from a login shell, only when the file is missing or empty or a JSON object with no `rig` instance. A login shell, because the launcher starts T3 with `$SHELL -l -c`, and a script rather than a layer `files` entry, so a re-materialized home never overwrites the user's settings. The agent composes shell, git, unix-tools, fhs-loader and t3-env and never ages out (see the TODO next to its `lifecycle`).
+
 ## Sandbox (default deny)
 
 Each layer may declare **sandbox** policy. **Default for an agent runtime: nothing is allowed** until layers (or the agent) grant it.
