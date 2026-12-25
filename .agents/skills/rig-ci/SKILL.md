@@ -56,6 +56,10 @@ pipeline runs; a plain `git push` loses the bump. CI runs Bun scripts with `bun 
 - `scripts/ci/rust-checks.sh` lints both workspaces (`rig-cli`, `runtime-rs`) before it tests
   either. Keep the two passes in that order: with one loop a `rig-cli` lint failure hid that
   `runtime-rs` tests never compiled (job 74974).
+- Test binaries run through `scripts/test-runner.sh` (cargo's Linux `runner` in
+  `.cargo/config.toml`): `TMPDIR` is a directory in `/dev/shm`, removed when the binary exits.
+  Temp files cost memory, so keep fixtures small and never pull a real image in a test;
+  `rig-runtime`'s `test_state` points `RIG_USER_CONFIG` at a repository that refuses connections.
 - Compiles go through `mbx` (mr boxington) against the cache server in namespace
   `slopkit/rig`; merge requests read with the group's `MBX_CACHE_TOKEN`, protected branches
   write with `MBX_CACHE_WRITE_TOKEN` (`scripts/ci/mbx-env.sh`). Locally prefer `mbx build`,

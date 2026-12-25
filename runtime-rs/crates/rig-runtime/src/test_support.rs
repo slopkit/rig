@@ -104,7 +104,27 @@ pub(crate) const READER_TOKEN: &str = "transcript-reader-0123456789abcdef";
 /// The agent mem's reader sees in a transcript.
 pub(crate) const MEM_AGENT: &str = "agency-developer";
 
+/// Point `RIG_USER_CONFIG` at a repository that refuses connections, once per
+/// process, and return that config. Without it a test that creates a session
+/// pulls the named agent from the default repository: hundreds of megabytes of
+/// the published image, in the background, after the test has its answer.
+pub(crate) fn dead_repository_config() -> &'static std::path::Path {
+    static CONFIG: std::sync::OnceLock<tempfile::NamedTempFile> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let file = tempfile::NamedTempFile::new().expect("config file");
+            std::fs::write(file.path(), DEAD_REPOSITORY).expect("config");
+            std::env::set_var("RIG_USER_CONFIG", file.path());
+            file
+        })
+        .path()
+}
+
+/// The `repositories` line of [`dead_repository_config`].
+pub(crate) const DEAD_REPOSITORY: &str = "repositories = [\"http://127.0.0.1:1\"]\n";
+
 pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
+    dead_repository_config();
     let registry = SessionRegistry::new(
         dir,
         dir,

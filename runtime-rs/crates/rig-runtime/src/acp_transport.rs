@@ -2643,10 +2643,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_editor_opens_an_unbound_session_and_cannot_prompt_it() {
-        // The only test in this crate that sets `RIG_USER_CONFIG`.
+        // The only test in this crate that replaces the shared `RIG_USER_CONFIG`.
+        let shared_config = crate::test_support::dead_repository_config();
         let dir = crate::test_support::tempdir().expect("tempdir");
         let config = dir.path().join("config.toml");
-        std::fs::write(&config, "[acp]\nagents = [\"echo\", \"deepwriter\"]\n").unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "{}[acp]\nagents = [\"echo\", \"deepwriter\"]\n",
+                crate::test_support::DEAD_REPOSITORY
+            ),
+        )
+        .unwrap();
         std::env::set_var("RIG_USER_CONFIG", &config);
         let registry = SessionRegistry::new(
             dir.path(),
@@ -2771,7 +2779,7 @@ mod tests {
 
         // Same catalog, seen through a JWT limited to one agent.
         a_jwt_editor_sees_and_binds_only_its_agents(dir.path(), registry.clone(), &bound.id).await;
-        std::env::remove_var("RIG_USER_CONFIG");
+        std::env::set_var("RIG_USER_CONFIG", shared_config);
     }
 
     /// A JWT from `rig token mint` (here limited to `echo`, with a bag)

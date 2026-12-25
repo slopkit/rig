@@ -1099,6 +1099,9 @@ mod tests {
         assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
         assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-from-bag");
         assert_eq!(record.secret_env()["OTHER"], "from-create");
+        // The create fails in the background (no repository) and writes the
+        // whole record back, so let it settle before the value rotates.
+        state.registry.when_settled(&id, 30_000).await;
 
         // A rotated value reaches the session on the next request that carries
         // the token for it.
