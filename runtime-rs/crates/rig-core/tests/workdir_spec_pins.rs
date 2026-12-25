@@ -3,7 +3,7 @@
 //! and unknown kind fields. These assertions move unchanged when the
 //! declaration moves into `rig_core::session_wire`.
 
-use rig_runtime_core::schemas::{parse_workdir_spec, WorkdirSpec};
+use rig_core::session_wire::{parse_workdir_spec, WorkdirSpec};
 use serde_json::json;
 
 #[test]

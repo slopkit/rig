@@ -28,7 +28,6 @@ use crate::backends::{Backend, Capabilities, Fetch};
 use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
-use crate::schemas::WorkdirSpec;
 use crate::secret_guard::stop_secret_guard_socket;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_fs::{prepare_session_fs_deferred, PrepareInput, SessionFs};
@@ -39,6 +38,7 @@ use crate::session_processes::{
 use crate::session_services::{
     session_has_agent_process, start_session_services, stop_session_services, StartServicesOpts,
 };
+use rig_core::session_wire::WorkdirSpec;
 
 pub struct NixBackend {
     pub workspace_root: PathBuf,

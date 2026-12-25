@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_rfc3339_millis;
 use rig_core::registry::local_images::{all_referenced_store_paths, open_rig_db};
+use rig_core::session_wire::SessionWork;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -22,9 +23,7 @@ use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
 use crate::harness_runner::{run_session_harness, CursorCallback, TurnDelivery};
 use crate::log::runtime_log;
-use crate::session::{
-    PendingTurn, SessionLifecycle, SessionRecord, SessionSpec, SessionStatus, SessionWork,
-};
+use crate::session::{PendingTurn, SessionLifecycle, SessionRecord, SessionSpec, SessionStatus};
 use crate::session_names::allocate_session_name;
 use crate::session_turn::enqueue_session_turn_recording;
 use crate::store::{SessionStore, SessionUsage};
@@ -149,12 +148,12 @@ impl SessionRegistry {
     /// default one named after the session. Other kinds claim nothing.
     pub fn claim_workdir(
         &self,
-        workdir: Option<&crate::schemas::WorkdirSpec>,
+        workdir: Option<&rig_core::session_wire::WorkdirSpec>,
         id: &str,
         claimant: Option<&str>,
     ) -> Result<(), RigError> {
         let name = match workdir {
-            Some(crate::schemas::WorkdirSpec::Persistent { name }) => name.as_str(),
+            Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) => name.as_str(),
             None => id,
             Some(_) => return Ok(()),
         };
@@ -357,7 +356,7 @@ impl SessionRegistry {
         &self,
         id: &str,
         backend: &str,
-        workdir: Option<crate::schemas::WorkdirSpec>,
+        workdir: Option<rig_core::session_wire::WorkdirSpec>,
         guest_workdir: Option<String>,
     ) -> Result<SessionRecord, RigError> {
         if !self.backends.contains_key(backend) {
@@ -1730,7 +1729,7 @@ impl SessionRegistry {
             // worker that would stall /healthz for minutes. GC removes it
             // from a blocking thread.
         }
-        if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
+        if let Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
                 remove_contained(
                     &self.data_dir.join("workdirs").join(name),
@@ -2203,9 +2202,9 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
 fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
     let fs = record.fs.as_ref()?;
     let owned = match &record.workdir {
-        Some(crate::schemas::WorkdirSpec::Clone { .. }) => true,
-        Some(crate::schemas::WorkdirSpec::Persistent { name }) => name == &record.id,
-        Some(crate::schemas::WorkdirSpec::Host { .. }) | None => false,
+        Some(rig_core::session_wire::WorkdirSpec::Clone { .. }) => true,
+        Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) => name == &record.id,
+        Some(rig_core::session_wire::WorkdirSpec::Host { .. }) | None => false,
     };
     if owned || fs.workdir_host_path.is_empty() {
         return None;
@@ -4212,7 +4211,7 @@ mod tests {
         {
             let mut record = store.get("s1").unwrap().unwrap();
             let host = project.path().to_string_lossy().into_owned();
-            record.workdir = Some(crate::schemas::WorkdirSpec::Host { path: host.clone() });
+            record.workdir = Some(rig_core::session_wire::WorkdirSpec::Host { path: host.clone() });
             record.fs.as_mut().unwrap().workdir_host_path = host;
             store.upsert(&record).unwrap();
         }
@@ -4260,7 +4259,7 @@ mod tests {
     async fn renewing_a_recycled_session_keeps_its_id_name_and_workdir() {
         let (dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
         let mut old = live_session(&registry, "fake", SessionStatus::Recycled);
-        old.workdir = Some(crate::schemas::WorkdirSpec::Persistent {
+        old.workdir = Some(rig_core::session_wire::WorkdirSpec::Persistent {
             name: "t3-project".into(),
         });
         old.work = Some(SessionWork {

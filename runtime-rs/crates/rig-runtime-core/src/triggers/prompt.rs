@@ -5,13 +5,13 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::log::runtime_log;
-use crate::schemas::WorkdirSpec;
-use crate::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
 use crate::session_names::{allocate_from_base, image_name_base, is_nato_sibling};
 use crate::sessions::SessionRegistry;
 use crate::triggers::catalog::{TriggerDecl, TriggersFile};
 use crate::triggers::mustache::render_template;
+use rig_core::session_wire::{SessionWork, WorkdirSpec};
 
 /// Mustache render context: `{ payload, headers, query, body }`.
 #[derive(Debug, Clone, Default)]

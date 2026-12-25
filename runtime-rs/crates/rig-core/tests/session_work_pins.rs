@@ -3,7 +3,7 @@
 //! assertions move unchanged when the declaration moves into
 //! `rig_core::session_wire`.
 
-use rig_runtime_core::session::SessionWork;
+use rig_core::session_wire::SessionWork;
 use serde_json::json;
 
 #[test]

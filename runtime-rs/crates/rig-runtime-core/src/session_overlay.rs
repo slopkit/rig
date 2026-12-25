@@ -194,7 +194,7 @@ impl SessionRegistry {
             agent,
             backend: options.backend.unwrap_or_else(|| record.backend.clone()),
             work: None,
-            workdir: Some(crate::schemas::WorkdirSpec::Persistent { name: id.clone() }),
+            workdir: Some(rig_core::session_wire::WorkdirSpec::Persistent { name: id.clone() }),
             guest_workdir: (guest != crate::bwrap::GUEST_WORKDIR && !guest.is_empty())
                 .then_some(guest),
             env,

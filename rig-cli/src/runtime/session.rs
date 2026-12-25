@@ -1,27 +1,8 @@
 //! Runtime session wire types (mirrors `runtime/src/backends/types.ts` and the
 //! CLI's `RuntimeSession` / `WorkdirSpec` in `rig/src/lib/runtime-client.ts`).
 
+use rig_core::session_wire::{SessionWork, WorkdirSpec};
 use serde::{Deserialize, Serialize};
-
-/// A workdir request attached to `session create`. Tagged by `kind`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum WorkdirSpec {
-    Host {
-        path: String,
-    },
-    Clone {
-        url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        r#ref: Option<String>,
-        /// `0` fetches the full history; absent leaves the runtime default.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        depth: Option<u32>,
-    },
-    Persistent {
-        name: String,
-    },
-}
 
 /// Prepared session filesystem paths (present after a successful create).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -60,7 +41,7 @@ pub struct RuntimeSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work: Option<serde_json::Value>,
+    pub work: Option<SessionWork>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,7 +69,7 @@ pub struct CreateSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub work: Option<serde_json::Value>,
+    pub work: Option<SessionWork>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     /// Guest path the workdir is bound onto inside the sandbox.
@@ -180,10 +161,13 @@ mod tests {
             image: Some("deepwriter:latest".into()),
             agent: "deepwriter:latest".into(),
             backend: Some("nix".into()),
-            work: Some(json!({"prompt": "do it"})),
+            work: Some(SessionWork {
+                prompt: Some("do it".into()),
+                context: None,
+            }),
             workdir: Some(WorkdirSpec::Clone {
                 url: "https://gitlab.com/a/b.git".into(),
-                r#ref: Some("main".into()),
+                git_ref: Some("main".into()),
                 depth: Some(1),
             }),
             guest_workdir: Some("/home/dev/project".into()),

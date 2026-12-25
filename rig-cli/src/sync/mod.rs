@@ -264,7 +264,7 @@ impl RunSync {
     /// keeps its files elsewhere, or Autobahn cannot run: the session works
     /// either way, and one line says why.
     pub fn begin(session: &crate::runtime::session::RuntimeSession, runtime: &str) -> Option<Self> {
-        use crate::runtime::session::WorkdirSpec;
+        use rig_core::session_wire::WorkdirSpec;
         let local = std::env::current_dir().ok()?.to_string_lossy().into_owned();
         let ours = crate::acp::relay::project_workdir_name(&local);
         if !matches!(&session.workdir, Some(WorkdirSpec::Persistent { name }) if *name == ours) {

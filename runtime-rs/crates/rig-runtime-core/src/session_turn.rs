@@ -8,7 +8,9 @@ use serde_json::Value;
 use crate::acp::{begin_session_turn, complete_session_turn, AcpBridge};
 use crate::acp_work::UpdateCallback;
 use crate::harness_runner::{enqueue_session_work, HarnessRunResult};
-use crate::session::{SessionRecord, SessionWork};
+use rig_core::session_wire::SessionWork;
+
+use crate::session::SessionRecord;
 
 /// Build a callback that records a harness update into the ACP bridge.
 ///
@@ -109,7 +111,9 @@ mod tests {
     use super::*;
     use crate::acp::update_turn_id;
     use crate::harness_runner::{deliver_http_work, HarnessRunResult, WorkTimeouts};
-    use crate::session::{SessionRecord, SessionWork};
+    use rig_core::session_wire::SessionWork;
+
+    use crate::session::SessionRecord;
     use crate::session_logs::{LogStream, SessionLogStore};
     use serde_json::json;
     use std::io::{Read, Write};

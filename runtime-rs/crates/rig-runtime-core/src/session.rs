@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::schemas::WorkdirSpec;
 use crate::session_fs::SessionFs;
+use rig_core::session_wire::{SessionWork, WorkdirSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -71,19 +71,6 @@ impl SessionStatus {
     pub fn is_resumable(self) -> bool {
         matches!(self, Self::Idle | Self::Archived | Self::Stopped)
     }
-}
-
-/// Initial work included in a create request.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionWork {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    /// Context contribution for this turn, deep-merged into the session's
-    /// persisted `context.json` before the harness runs. A trigger returns
-    /// `{ prompt, contextOverrides? }`; these overrides become this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<Value>,
 }
 
 /// An in-flight work service turn the runtime replays idempotently after a

@@ -17,8 +17,8 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
-use rig_runtime_core::schemas::parse_workdir_spec;
-use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use rig_core::session_wire::{parse_workdir_spec, SessionWork};
+use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
 use serde::Deserialize;
 use serde_json::json;
@@ -121,7 +121,7 @@ async fn create_session(
     let workdir = body.workdir.as_ref().and_then(parse_workdir_spec);
     if matches!(
         workdir,
-        Some(rig_runtime_core::schemas::WorkdirSpec::Host { .. })
+        Some(rig_core::session_wire::WorkdirSpec::Host { .. })
     ) {
         let administrative = caller.as_ref().is_none_or(Token::is_administrative);
         if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
@@ -533,7 +533,8 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
 #[cfg(test)]
 mod manager_view_tests {
     use super::view_for;
-    use rig_runtime_core::session::{SessionRecord, SessionWork};
+    use rig_core::session_wire::SessionWork;
+    use rig_runtime_core::session::SessionRecord;
     use rig_runtime_core::tokens::Token;
     use serde_json::json;
 
