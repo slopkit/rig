@@ -5,6 +5,7 @@ kind: epic
 spec: trending-2026-12-24
 source_mr_iid: 189
 split_from_mr_iid: 189
+mr_iid: 206
 ---
 # Cinetic and marketing-skills rig layers
 
@@ -24,7 +25,7 @@ split_from_mr_iid: 189
 
 ## What the epic delivers
 
-- **`layers/cinetic`:** the two pinned cinetic skills (`cinetic` with its Remotion kit, `cinetic-studio` with its Python helpers), `compose = [ layers.node ]`, a Nix-built `node_modules` exported as `CINETIC_NODE_MODULES` and patched so the compositor and esbuild binaries run in a `buildEnv` tree, a headless Chrome shell exported as `CINETIC_BROWSER`, ffmpeg with ffprobe, a `python3` that imports numpy and cv2, egress allowed to the sound, music, footage and logo hosts the kit fetches, and a one-line mergeable `AGENTS.md` that tells the agent to create a film with `--no-install`, link or copy `$CINETIC_NODE_MODULES`, and run `frames.mjs check` before handing over a render. No `layers.chromium` or `layers.python` composition, no `uharfbuzz`.
+- **`layers/cinetic`:** the two pinned cinetic skills (`cinetic` with its Remotion kit, `cinetic-studio` with its Python helpers), `compose = [ layers.node ]`, a Nix-built `node_modules` exported as `CINETIC_NODE_MODULES` and patched so the compositor and esbuild binaries run in a `buildEnv` tree, a headless Chrome shell exported as `CINETIC_BROWSER`, ffmpeg with ffprobe, a `python3` that imports numpy and cv2, egress allowed to exactly the spec's sound, music, footage and logo hosts, and a one-line mergeable `AGENTS.md` that tells the agent to create a film with `--no-install`, link or copy `$CINETIC_NODE_MODULES`, and run `frames.mjs check` before handing over a render. No `layers.chromium` or `layers.python` composition, no `uharfbuzz`.
 - **`layers/marketing-skills`:** the eight pinned skills (`product-marketing`, `copywriting`, `copy-editing`, `seo-audit`, `ai-seo`, `schema`, `site-architecture`, `launch`) under `skills/`, `compose = [ layers.node ]` for `ai-seo`'s dependency-free script, no packages or egress of its own, and a one-line mergeable `AGENTS.md` telling the agent to read or create `.agents/product-marketing.md` with `product-marketing` first and to treat vendor and partner tables in the references as optional.
 - **`agents/cinetic-demo` and `agents/marketing-skills-demo`:** each composes its layer with `opencode` and `openrouter` and sets the model to `openrouter/z-ai/glm-5.3:free`; the free model line lands in `layers/openrouter` with whichever task merges first.
 - **Proof:** one recorded demonstration per demo agent, showing the skill loading and its output, with the cast committed under `docs/recordings/`, a GIF attached to the task MR, and the rendered MP4 (or a GIF of it) attached next to the cinetic cast.
@@ -49,6 +50,8 @@ Neither task blocks the other. Whichever task lands first adds the free GLM line
 - **skia is absent from nixpkgs.** `lettering.py` and `kinetic.py` stay out of scope; task 1's `fx_preview.py --help` check covers the cv2/numpy scripts that ship. If a demo run shows the agent needs those two scripts, report it on the MR rather than packaging skia inside the task.
 - **Free model on the proof runs.** A `:free` line is rate-limited and its tool calling decides whether a recording completes; `OPENROUTER_API_KEY` comes from secretspec and may not be in a task's session. A task that cannot record on the pinned free model, or cannot see the key, keeps the layer and its checks landing and asks a human on the MR instead of skipping the proof or switching models.
 - **One shared line in `layers/openrouter`.** Both tasks add `z-ai/glm-5.3:free` if it is still absent when they start. The second to merge rebases onto the existing line rather than adding a duplicate or editing the same entry.
+- **The recorded cast is committed with the API key in the environment.** The demo runs with `OPENROUTER_API_KEY` exported and `asciinema` records every byte printed to the terminal. If an agent prints its environment or the key, the secret lands in `docs/recordings/` and in git history, and the GIF attached to the MR carries it visually. Each task owns this for its own recording: check the cast for the key value before committing it, and re-record instead of pushing a cast that contains it.
+- **The cinetic skill downloads third-party media at run time.** The layer opens egress to a fixed list of sound, music, footage and logo hosts and the skill writes those downloads into the film project. The grant must stay exactly the spec's host list with no wildcard, and the demo turns sound off so the proof run fetches nothing. Task 1 owns the egress assertion in the layer check.
 
 ## Acceptance criteria
 
@@ -59,14 +62,15 @@ Neither task blocks the other. Whichever task lands first adds the free GLM line
 - Given a session composing `marketing-skills`, when `node skills/ai-seo/scripts/check-ai-crawlers.mjs` runs against a local fixture it exits 0.
 - Given the spec's prompt to `rig run cinetic-demo`, when the recording ends, it shows the skill loading, the `frames.mjs check` report, and an `.mp4` path; the rendered film (or its GIF) is attached to the MR.
 - Given the spec's prompt to `rig run marketing-skills-demo`, when the recording ends, it shows the skills loading, the context file, the audit findings, the rewritten hero and the JSON-LD block.
-- Given the repo with both layers landed, `bun run test:nix` passes, with `bundled-cinetic-layer` (compose exactly `node`, two pinned skills, both env defaults set) and `bundled-marketing-skills-layer` (compose exactly `node`, eight pinned skills) among the bundled checks, plus the engine materialize checks.
+- Given a session composing `cinetic`, its sandbox grants the spec's media hosts and nothing outside what `layers.node` already allows; a session composing `marketing-skills` adds no egress of its own.
+- Given the repo with both layers landed, the workspace catalog exposes both as bundled layers (cinetic composes exactly `node`, carries two pinned skills and both env defaults; marketing-skills composes exactly `node` and carries eight pinned skills), and the repo's validation accepts them alongside the engine's materialize checks.
 - No shipped agent other than the two demos composes `cinetic` or `marketing-skills`, and no licence notice changes.
 
 ## Proof
 
-- `bun run test:nix` logs: the two bundled layer checks' assertions and the engine materialize checks for each layer, including the offline `still` render and `fx_preview.py --help` for `cinetic`, and the eight `SKILL.md` files and crawler script run for `marketing-skills`.
+- `bun run test:nix` logs: `bundled-cinetic-layer` (compose exactly `node`, two pinned skills, both env defaults, the spec's egress hosts) and `bundled-marketing-skills-layer` (compose exactly `node`, eight pinned skills, no egress) pass, and the engine's `cinetic-layer` and `marketing-skills-layer` materialize checks pass, including the offline `still` render and `fx_preview.py --help` for `cinetic`, and the eight `SKILL.md` files and crawler script run for `marketing-skills`.
 - The materialized agent inspection for `cinetic`: `$CINETIC_BROWSER` resolves inside the store the runtime mounts, `"$CINETIC_BROWSER" --version` prints a version, and the env probes exit 0.
-- Each demo MR carries `docs/recordings/<name>-demo.cast`, the `agg`-rendered GIF attached with a caption naming the scenario and screen, the cinetic MP4 (or GIF) attached next to its cast, and a green pipeline on the MR.
+- Each demo MR carries `docs/recordings/<name>-demo.cast`, the `agg`-rendered GIF attached with a caption naming the scenario and screen, the cinetic MP4 (or GIF) attached next to its cast, and a green pipeline on the MR. The cast is checked for the `OPENROUTER_API_KEY` value before commit and carries none of it.
 
 ## Open decisions
 
