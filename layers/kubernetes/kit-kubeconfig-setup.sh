@@ -12,7 +12,7 @@ FILE="$DIR/config"
 umask 077
 printf '%s\n' "$KUBECONFIG_CONTENT" > "$FILE"
 chmod 600 "$FILE"
-echo "kit-kubeconfig-setup: kubeconfig ready at $FILE"
+echo "kit-kubeconfig-setup: kubeconfig ready at $FILE" >&2
 echo "export KUBECONFIG=$(printf %q "$FILE")"
 if [ -n "${KUBE_NAMESPACE:-}" ]; then
   echo "export KUBE_NAMESPACE=$(printf %q "$KUBE_NAMESPACE")"

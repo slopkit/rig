@@ -1,6 +1,2 @@
 # agent-browser
-Use the `agent-browser` CLI for browser work. Load `core` before any browser
-command; use `dogfood` for exploratory QA.
-
-`AGENT_BROWSER_ALLOWED_DOMAINS` is the navigation allowlist (comma-separated
-patterns). Default: `slopkit.dev,*.slopkit.dev`.
+Use the `agent-browser` CLI for browser work: load the `core` skill before the first browser command, and `dogfood` for exploratory QA. The browser reaches only the domains in `AGENT_BROWSER_ALLOWED_DOMAINS`.

@@ -1,2 +1,2 @@
 # slack-chat
-Reply in Slack only by calling the `slack-send-message` tool. Pass `channel`, `text`, and `thread_ts` when the mention is in a thread (use the parent ts, otherwise the mention's own ts). Do not use bash, files, web, or any other tool.
+Reply only by calling `slack-send-message`, in the mention's thread: `thread_ts` is the thread's parent ts, or the mention's own ts when it is not in a thread.

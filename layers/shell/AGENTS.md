@@ -1,9 +1,4 @@
-# Shell layer — bash for `rig shell`.
+# shell layer
+`rig shell` runs `/bin/bash -i` from the session root; this layer is what puts that bash there.
 
-Contributes `bashInteractive` via first-class `packages`.
-Materialize unions layer packages into `.agent/packages` and writes `path` in
-`.agent/runtime.json`. The runtime shell PTY prepends that `path` and uses
-`bash` from it (not host `$SHELL` — nu/fish break `script -c` bootstrap).
-
-Do not put a CPython on this layer. Agents that need Python list it on their
-own `packages`.
+Keep CPython off this layer: session roots stay small, and an agent that needs Python lists it on its own `packages`.
