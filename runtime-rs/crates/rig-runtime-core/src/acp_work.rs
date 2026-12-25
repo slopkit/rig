@@ -665,8 +665,14 @@ async fn write_raw(inner: &Arc<Inner>, message: &Value) {
 /// It repeats the turn's last `usage_update`, so a client that reads only the
 /// context meter sees the same numbers twice. A harness that sent none gets
 /// `used` from the breakdown and a `size` of 0: the window is unknown.
+///
+/// A turn that asked no model has none: claude-agent-acp answers `/context`
+/// with counts that are all 0, and an update would reset the client's meter.
 fn usage_breakdown_update(usage: &Value, updates: &[Value]) -> Option<Value> {
-    let fields = usage.as_object().filter(|fields| !fields.is_empty())?;
+    let fields = usage.as_object()?;
+    if !fields.values().any(|count| count.as_f64() > Some(0.0)) {
+        return None;
+    }
     let mut update = updates
         .iter()
         .rfind(|update| update["sessionUpdate"] == "usage_update")
@@ -702,6 +708,29 @@ fn collect_message_text(updates: &[Value]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_turn_that_asked_no_model_leaves_the_meter_alone() {
+        // claude-agent-acp's answer to `/context`, `/usage` or `/clear`.
+        let nothing = json!({"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0,
+            "cachedWriteTokens": 0, "totalTokens": 0});
+        let meter = json!({"sessionUpdate": "usage_update", "used": 41005, "size": 1000000});
+        assert_eq!(usage_breakdown_update(&nothing, &[]), None);
+        assert_eq!(
+            usage_breakdown_update(&nothing, std::slice::from_ref(&meter)),
+            None
+        );
+        assert_eq!(usage_breakdown_update(&json!({}), &[]), None);
+        assert_eq!(usage_breakdown_update(&Value::Null, &[]), None);
+        // Null for a count the harness does not know is not one.
+        let some = json!({"inputTokens": 3, "thoughtTokens": null, "totalTokens": 3});
+        let update = usage_breakdown_update(&some, &[meter]).unwrap();
+        assert_eq!(
+            (&update["used"], &update["size"]),
+            (&json!(41005), &json!(1000000))
+        );
+        assert_eq!(update["_meta"]["usage"], some);
+    }
 
     #[test]
     fn prefers_allow_once_then_reject() {
