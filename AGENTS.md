@@ -274,6 +274,11 @@ aborted on a lint before reaching the `runtime-rs` tests, which had never been c
 read `lint: <manifest>` and `test: <manifest>`. It is still one job, so a `runtime-rs` lint failure
 still prevents the `rig-cli` test run.
 
+Test binaries run through `scripts/test-runner.sh` (cargo's `runner` for Linux in
+`.cargo/config.toml`), which points `TMPDIR` at a directory in `/dev/shm` and removes it when the
+binary exits. Temp dirs therefore cost memory, so keep fixtures small and never pull a real image:
+`rig-runtime`'s `test_state` points `RIG_USER_CONFIG` at a repository that refuses connections.
+
 `pkgs.stdenv.cc` in `devenv.nix` gives a developer checkout a linker, not an agent session root
 ([root devenv ADR](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md)).
 

@@ -8,12 +8,12 @@
 # (scripts/install-mbx.sh) and, in CI, the env scripts/ci/mbx-env.sh sets.
 # The cargo target dir is per job (CARGO_TARGET_DIR); the registry is shared.
 #
-# The tests get a TMPDIR of their own, removed when the job ends. Tests that
-# create sessions copy agent closures (300M to 770M, read-only) into temp
-# dirs; a test process that is killed cannot remove them, and they filled
-# the runner's /tmp. `--clean` (the job's after_script, which runs on a
-# timeout or cancel too) removes this job's; every run removes ones older
-# than six hours, which a killed runner left.
+# The job gets a TMPDIR of its own, in memory where the host has /dev/shm, and
+# removes it when it ends. scripts/test-runner.sh gives each test binary a
+# directory inside it and removes that; this covers a job that is killed, whose
+# leftovers used to fill the runner's /tmp. `--clean` (the job's after_script,
+# which runs on a timeout or cancel too) removes this job's; every run removes
+# ones older than six hours, which a killed runner left.
 #
 # Reads: HOME, CARGO_TARGET_DIR, CI_JOB_ID.
 set -euo pipefail
@@ -22,7 +22,11 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 export CARGO_HOME="$HOME/.cache/rig-cargo/home"
 
-tmp_root="/tmp/rig-test-tmp-$(id -u)"
+tmp_base=/tmp
+if [[ -d /dev/shm && -w /dev/shm ]]; then
+  tmp_base=/dev/shm
+fi
+tmp_root="$tmp_base/rig-test-tmp-$(id -u)"
 job_tmp="$tmp_root/${CI_JOB_ID:-local-$$}"
 remove_tree() {
   # Store paths are read-only: make every directory writable first.

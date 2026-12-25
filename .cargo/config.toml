@@ -4,3 +4,7 @@
 # binaries run outside cargo are unaffected.
 [env]
 COLLECTOR_ANALYTICS_INGEST_URL = "http://127.0.0.1:1"
+
+# Test binaries get an in-memory TMPDIR that is removed when they exit.
+[target.'cfg(target_os = "linux")']
+runner = "scripts/test-runner.sh"
