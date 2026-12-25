@@ -104,6 +104,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- A trigger for an agent named without its registry (`agency-scaffolder`) finds the agent's current pull again. A runtime that had pulled it before refs were written `name:tag` still holds a record keyed `<repo>/agents/<name>@<tag>`, which nothing refreshes and the lookup found first. Since secrets go only to images from an allowlisted repository, and that key names none, every such trigger answered `503 provider secret missing`. The old record now gives way to the same registry's current one.
 - A T3 thread on a project under the home's `~/workdir` starts. `~/workdir` is a mount of the home session's persistent workdir, but the home mapping looked for the project in the home on disk and answered `cwd /home/agent/workdir/<project> does not exist in the home session`; a thread on `~/workdir` itself worked in an empty directory nobody else sees. Both now bind the home's workdir, and the thread runs as the home's session user there too.
 - An ACP client that loaded a session gets a turn's last updates before the answer to its `session/prompt`, not after it.
 - Two clients that create a session of the same name at the same moment: the second one gets `session name '…' already exists` (HTTP 409), not the database's `UNIQUE constraint failed` (500).
