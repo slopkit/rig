@@ -269,6 +269,39 @@
               test "${builtins.concatStringsSep "," workspace.rig.layers.memory.compose}" = "memory-services,flue"
               touch "$out"
             '';
+          # The oracle keeps one corpus in its conversation, so a setting that
+          # rewrites the prefix, drops the cache early or adds a model call
+          # costs money without failing. The offline turns check the requests.
+          bundled-oracle-agent = pkgs.runCommand "rig-bundled-oracle-agent"
+            {
+              agent = workspace.packages.${system}.agents-oracle;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.oracle.compose}" = "base,opencode,anthropic"
+              jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"}]' "$agent/opencode.json" >/dev/null
+              jq -e '.model == "anthropic/claude-haiku-5-5"' "$agent/opencode.json" >/dev/null
+              jq -e '.agents == {"build":{"model":"anthropic/claude-haiku-5-5#low"},"title":{"disabled":true}}' "$agent/opencode.json" >/dev/null
+              jq -e '.compaction == {"auto":false}' "$agent/opencode.json" >/dev/null
+              jq -e '.providers.anthropic.settings.cache.ttl == "1h"' "$agent/opencode.json" >/dev/null
+              jq -e '.lifecycle.idleTimeoutMs > 3600000' "$agent/runtime.json" >/dev/null
+              grep -q '^ANTHROPIC_API_KEY = .*required = true' "$agent/secrets/anthropic.secretspec.toml"
+
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              cp -a "$agent/." "$HOME/"
+              chmod -R u+w "$HOME"
+              mkdir -p "$HOME/workdir"
+              export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+              export PATH="$agent/packages/bin:$PATH" ANTHROPIC_API_KEY=sk-fake
+              port=18556
+              jq --arg url "http://127.0.0.1:$port/v1" '.providers.anthropic.settings.baseURL = $url' \
+                "$agent/opencode.json" > "$HOME/opencode.json"
+              cd "$HOME"
+              python3 ${./tests/opencode/oracle-turns.py} "$port" "$TMPDIR"
+              touch "$out"
+            '';
           # Evaluation only: building the layer's browser takes about an hour.
           bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
             test "${workspace.rig.layers.hunt.name}" = hunt
