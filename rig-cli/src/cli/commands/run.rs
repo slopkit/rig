@@ -987,6 +987,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_built_workdir_json_keeps_todays_keys() {
+        let clone = parse_workdir("clone:https://gitlab.com/a/b.git#main", Some(1)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&clone).unwrap(),
+            serde_json::json!({
+                "kind": "clone",
+                "url": "https://gitlab.com/a/b.git",
+                "ref": "main",
+                "depth": 1
+            })
+        );
+    }
+
+    #[test]
     fn workdir_kinds_parse() {
         assert_eq!(
             parse_workdir("persistent:notes", None).unwrap(),
