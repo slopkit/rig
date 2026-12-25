@@ -199,6 +199,13 @@ impl SessionRegistry {
         crate::acp_catalog::catalog(&self.data_dir)
     }
 
+    /// The agent that took the place of `agent` in the catalog, when `agent` is
+    /// a ref in the spelling the catalog no longer offers.
+    pub fn replacement_agent(&self, agent: &str) -> Option<String> {
+        use rig_core::registry::local_images::{open_rig_db, replacement_of_retired};
+        replacement_of_retired(&open_rig_db(&self.data_dir).ok()?, agent).ok()?
+    }
+
     /// Archive a stopped session `after` it stopped
     /// (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`, default one hour).
     pub fn set_stopped_archive_after(&self, after: Duration) {

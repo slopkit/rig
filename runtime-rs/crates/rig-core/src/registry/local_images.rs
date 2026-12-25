@@ -335,9 +335,10 @@ pub struct PulledImage {
 }
 
 pub fn list_local_inspect_images(db: &Connection) -> Result<Vec<LocalInspectImage>, RigError> {
-    let mut stmt = db.prepare(
-        "SELECT id, kind, name, tag, image, store_path, card_json FROM images ORDER BY name, tag",
-    )?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT id, kind, name, tag, image, store_path, card_json FROM images
+         WHERE kind <> 'agent' OR {NOT_RETIRED} ORDER BY name, tag"
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok(LocalInspectImage {
             id: r.get(0)?,
@@ -669,6 +670,23 @@ const NOT_RETIRED: &str = "NOT (image = repo || '/agents/' || name || '@' || tag
                  WHERE current.kind = 'agent' AND current.source = 'pull'
                    AND current.image =
                        images.repo || '/agents/' || images.name || '/tags/' || images.tag))";
+
+/// The current record's ref when `raw` is one [`NOT_RETIRED`] leaves out. An
+/// editor remembers the agent a user picked, and keeps sending the old spelling
+/// after the list stopped offering it.
+pub fn replacement_of_retired(db: &Connection, raw: &str) -> Result<Option<String>, RigError> {
+    Ok(db
+        .query_row(
+            "SELECT current.image FROM images AS old JOIN images AS current
+               ON current.image = old.repo || '/agents/' || old.name || '/tags/' || old.tag
+             WHERE old.image = ?
+               AND old.image = old.repo || '/agents/' || old.name || '@' || old.tag
+               AND old.kind = 'agent' AND current.kind = 'agent' AND current.source = 'pull'",
+            [raw.trim()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
 
 pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigError> {
     let trimmed = raw.trim();
@@ -1764,6 +1782,48 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn a_retired_record_is_listed_and_kept_only_until_its_replacement_exists() {
+        let tmp = TempDir::new("list-retired");
+        let mut db = open_rig_db(tmp.path()).unwrap();
+        let old = "https://repo.slopkit.dev/agents/agency-developer@latest";
+        record_retired(
+            &mut db,
+            "https://repo.slopkit.dev",
+            "agency-developer",
+            "/nix/store/old-home",
+        );
+        let listed = |db: &Connection| -> Vec<String> {
+            list_local_inspect_images(db)
+                .unwrap()
+                .into_iter()
+                .map(|image| image.image)
+                .collect()
+        };
+        assert_eq!(listed(&db), [old]);
+        assert_eq!(replacement_of_retired(&db, old).unwrap(), None);
+        let current = record_agent(
+            &mut db,
+            "agency-developer",
+            "latest",
+            &[],
+            vec![],
+            None,
+            Some("/nix/store/new-home"),
+        );
+        assert_eq!(listed(&db), std::slice::from_ref(&current));
+        assert_eq!(
+            replacement_of_retired(&db, old).unwrap(),
+            Some(current.clone())
+        );
+        assert_eq!(replacement_of_retired(&db, &current).unwrap(), None);
+        assert_eq!(
+            replacement_of_retired(&db, "https://evil.example/agents/agency-developer@latest")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
