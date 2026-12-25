@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
+use rig_core::session_wire::AttachInfo;
 use rig_runtime_core::schemas::parse_workdir_spec;
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
 use rig_runtime_core::tokens::{scope, Token};
@@ -348,16 +349,16 @@ fn socket_info_with(
         )
             .into_response();
     }
-    Json(json!({
-        "mode": "tty",
-        "status": session.status.as_str(),
-        "sessionId": session.id,
-        "name": session.name,
-        "websocketPath": websocket_path,
-        "live": matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
-        "note": note,
-        "tty": tty,
-    }))
+    Json(AttachInfo {
+        mode: "tty".to_string(),
+        status: session.status.as_str().to_string(),
+        session_id: session.id.clone(),
+        name: session.name.clone(),
+        websocket_path,
+        live: matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
+        note,
+        tty,
+    })
     .into_response()
 }
 
@@ -1278,5 +1279,167 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    fn edit_session(dir: &std::path::Path, id: &str, edit: impl FnOnce(&mut SessionRecord)) {
+        let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");
+        let mut record = store.get(id).expect("get").expect("record");
+        edit(&mut record);
+        store.upsert(&record).expect("upsert");
+    }
+
+    #[tokio::test]
+    async fn attach_and_shell_info_serialize_the_shared_body() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        edit_session(dir.path(), &id, |record| record.name = None);
+        std::fs::write(home.join("runtime.json"), r#"{"tty":{"command":["bash"]}}"#).unwrap();
+
+        let (status, attach) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/attach"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            attach,
+            json!({
+                "mode": "tty",
+                "status": "idle",
+                "sessionId": id,
+                "name": null,
+                "websocketPath": format!("/v1/sessions/{id}/attach/ws"),
+                "live": true,
+                "note": "no agent process",
+                "tty": format!("/v1/sessions/{id}/tty/ws"),
+            })
+        );
+
+        let (status, shell) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/shell"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shell,
+            json!({
+                "mode": "tty",
+                "status": "idle",
+                "sessionId": id,
+                "name": null,
+                "websocketPath": format!("/v1/sessions/{id}/shell/ws"),
+                "live": true,
+                "note": null,
+                "tty": null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_and_shell_info_keep_null_options_and_report_live_as_today() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        edit_session(dir.path(), &id, |record| record.name = None);
+
+        let (status, attach) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/attach"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(attach["tty"], json!(null));
+        assert_eq!(attach["name"], json!(null));
+        assert_eq!(attach["note"], json!("no agent process"));
+        assert_eq!(attach["live"], json!(true));
+
+        // Suspended is still attachable (is_live), but `live` is false because
+        // no agent process is running.
+        edit_session(dir.path(), &id, |record| {
+            record.status = SessionStatus::Suspended;
+        });
+        let (status, attach) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/attach"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(attach["status"], json!("suspended"));
+        assert_eq!(attach["live"], json!(false));
+        assert_eq!(attach["tty"], json!(null));
+
+        let (status, shell) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/shell"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shell,
+            json!({
+                "mode": "tty",
+                "status": "suspended",
+                "sessionId": id,
+                "name": null,
+                "websocketPath": format!("/v1/sessions/{id}/shell/ws"),
+                "live": false,
+                "note": null,
+                "tty": null,
+            })
+        );
+
+        // The body builder writes `null` for a live session with no note.
+        let record = state.registry.get(&id).unwrap().unwrap();
+        let response = socket_info_with(&record, "/v1/sessions/s/attach/ws".into(), None, None);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({
+                "mode": "tty",
+                "status": "suspended",
+                "sessionId": id,
+                "name": null,
+                "websocketPath": "/v1/sessions/s/attach/ws",
+                "live": false,
+                "note": null,
+                "tty": null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_and_shell_info_refuse_a_stopped_session_with_plain_text() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        edit_session(dir.path(), &id, |record| {
+            record.status = SessionStatus::Stopped;
+        });
+
+        for route in ["attach", "shell"] {
+            let (status, body) = call_raw(
+                state.clone(),
+                get(&format!("/v1/sessions/{id}/{route}"), Some("global-token")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{route}");
+            assert_eq!(body, format!("session {id} is stopped"), "{route}");
+        }
     }
 }
