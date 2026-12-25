@@ -273,7 +273,13 @@ impl SessionStore {
                     extra,
                 ],
             )
-            .map_err(|e| RigError::new(format!("cannot write session {}: {e}", record.id)))?;
+            .map_err(|e| match &record.name {
+                // Two creates can pass the name check before either writes.
+                Some(name) if name_is_taken(&e) => {
+                    RigError::new(format!("session name '{name}' already exists"))
+                }
+                _ => RigError::new(format!("cannot write session {}: {e}", record.id)),
+            })?;
         Ok(written > 0)
     }
 
@@ -745,6 +751,16 @@ impl SessionStore {
     }
 }
 
+/// Whether a write failed because another session has the name.
+fn name_is_taken(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, Some(message))
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && message.ends_with("sessions.name")
+    )
+}
+
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let status: String = row.get(4)?;
     let record_json: String = row.get(7)?;
@@ -1168,6 +1184,17 @@ mod tests {
             store.get_by_name("review-mr-42").unwrap().unwrap().id,
             "id-2"
         );
+    }
+
+    #[test]
+    fn a_name_taken_between_check_and_write_already_exists() {
+        // Clients that agree on a name look for "already exists" to find out
+        // that another one was first.
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "shared")).unwrap();
+        let error = store.upsert(&named("id-2", "shared")).unwrap_err();
+        assert_eq!(error.message, "session name 'shared' already exists");
+        assert_eq!(store.get_by_name("shared").unwrap().unwrap().id, "id-1");
     }
 
     #[test]
