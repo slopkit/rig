@@ -496,9 +496,9 @@ fn evaluate(data_dir: &Path, workdir: &Path, kind: Kind) -> Result<Vec<u8>, RigE
 fn run_eval(argv: &[String]) -> Result<Vec<u8>, RigError> {
     // `--clearenv` cleans only the evaluation; bwrap, PID 1 of its namespace,
     // would still hold the runtime's environment.
-    let output = std::process::Command::new(&argv[0])
+    // The environment goes in out of sight: `NIX_CONFIG` can hold access tokens.
+    let output = crate::bwrap::sandbox_command(argv)?
         .env_clear()
-        .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| RigError::new(format!("cannot start the eval sandbox ({}): {e}", argv[0])))?;

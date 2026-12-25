@@ -690,12 +690,7 @@ pub async fn default_spawn_harness(
     session_id: Option<&str>,
     logs: Option<SessionLogStore>,
 ) -> Result<HarnessRunResult, RigError> {
-    let mut command = tokio::process::Command::new(&argv[0]);
-    command.args(&argv[1..]);
-    // `argv` is a sandbox entry: nothing of the runtime's env goes with it.
-    if crate::bwrap::spawn_clears_env() {
-        command.env_clear();
-    }
+    let mut command = tokio::process::Command::from(crate::bwrap::sandbox_command(argv)?);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

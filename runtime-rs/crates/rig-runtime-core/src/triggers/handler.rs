@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use rig_core::core::error::RigError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use crate::bwrap::{bwrap_enter_args, BwrapOpts};
+use crate::bwrap::{bwrap_enter_args, sandbox_command, BwrapOpts};
 use crate::session_fs::SessionFs;
 use crate::session_logs::{LogAppend, LogCategory, ProcessChannel, SessionLogStore};
 
@@ -155,7 +155,8 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
     };
     // A handler gets the agent's secrets and a payload anyone can send: it
     // never runs outside a sandbox.
-    let (argv, _temp_home) = match sandbox {
+    let sandbox = sandbox.and_then(|(argv, temp)| Ok((sandbox_command(&argv)?, argv, temp)));
+    let (command, entry, _temp_home) = match sandbox {
         Ok(built) => built,
         Err(err) => {
             append_trigger(
@@ -168,11 +169,9 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
             };
         }
     };
-    let (program, args) = (argv[0].clone(), argv[1..].to_vec());
     let label = opts.argv.last().cloned().unwrap_or_default();
 
-    let mut command = tokio::process::Command::new(&program);
-    command.args(&args);
+    let mut command = tokio::process::Command::from(command);
     // The sandbox sets its own environment (`--clearenv`); the helper and bwrap
     // need none of the runtime's either.
     command.env_clear();
@@ -181,9 +180,6 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let entry: Vec<String> = std::iter::once(program.clone())
-        .chain(args.iter().cloned())
-        .collect();
     crate::bwrap::held_dirs::inherit_tokio(&mut command, &entry);
     let spawned = command.spawn();
     crate::bwrap::held_dirs::release(&entry);
