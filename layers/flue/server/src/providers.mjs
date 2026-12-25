@@ -26,13 +26,52 @@ export function loadProviderConfigs(home = process.env.HOME || "/home/agent") {
   }
 }
 
+const RATE_KEYS = ["input", "output", "cacheRead", "cacheWrite"];
+
+function rate(value, fallback = 0) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function minutes(hhmm) {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+/** Whether `at` falls in one of the peak's UTC ranges, on one of its days. */
+function inPeak(peak, at) {
+  const days = Array.isArray(peak.days) ? peak.days : [1, 2, 3, 4, 5];
+  if (!days.includes(at.getUTCDay())) return false;
+  const now = at.getUTCHours() * 60 + at.getUTCMinutes();
+  return (Array.isArray(peak.hours) ? peak.hours : []).some((range) => {
+    const match = /^(\d\d:\d\d)-(\d\d:\d\d)$/.exec(String(range));
+    return match ? minutes(match[1]) <= now && now < minutes(match[2]) : false;
+  });
+}
+
+/**
+ * The per-million-token rates in force at `at`, as Pi's `model.cost` takes
+ * them. A peak price applies inside the peak's hours; one left unset keeps
+ * the base price. No price at all is 0, which records no cost.
+ */
+export function ratesAt(cost, at = new Date()) {
+  const base = Object.fromEntries(RATE_KEYS.map((key) => [key, rate(cost?.[key])]));
+  const peak = cost?.peak;
+  if (!peak || typeof peak !== "object" || !inPeak(peak, at)) return base;
+  return Object.fromEntries(RATE_KEYS.map((key) => [key, rate(peak[key], base[key])]));
+}
+
 /**
  * A Pi model for an `openai-compatible` provider. The layer names ids, display
- * names and optionally the context window; other metadata Pi would read from a
- * catalog is unknown. A window of 0 means unknown: Flue cannot compact on a
- * threshold, and the chat's Context pane reports no usage for the model.
+ * names and optionally the context window and price; other metadata Pi would
+ * read from a catalog is unknown. A window of 0 means unknown: Flue cannot
+ * compact on a threshold, and the chat's Context pane reports no usage for the
+ * model.
+ *
+ * `cost` is a getter, so a provider whose price depends on the hour (DeepSeek's
+ * peak) is priced when the call starts: Pi copies the model per request and
+ * computes the call's cost from that copy.
  */
-export function modelFromConfig(providerId, id, displayName, baseUrl, contextWindow) {
+export function modelFromConfig(providerId, id, displayName, baseUrl, contextWindow, cost) {
   return {
     id,
     name: displayName || id,
@@ -41,7 +80,9 @@ export function modelFromConfig(providerId, id, displayName, baseUrl, contextWin
     baseUrl,
     reasoning: false,
     input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    get cost() {
+      return ratesAt(cost);
+    },
     contextWindow:
       Number.isInteger(contextWindow) && contextWindow > 0 ? contextWindow : 0,
     maxTokens: 0,
@@ -53,7 +94,7 @@ export function providerFromConfig(providerId, config, deps) {
   if (!config || config.kind !== "openai-compatible") return undefined;
   const baseUrl = typeof config.baseURL === "string" ? config.baseURL : "";
   const models = Object.entries(config.models ?? {}).map(([id, model]) =>
-    modelFromConfig(providerId, id, model?.name, baseUrl, model?.contextWindow),
+    modelFromConfig(providerId, id, model?.name, baseUrl, model?.contextWindow, model?.cost),
   );
   if (models.length === 0) return undefined;
   const envName = typeof config.apiKeyEnv === "string" ? config.apiKeyEnv : undefined;

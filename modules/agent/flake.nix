@@ -248,7 +248,16 @@
                 kind = "openai-compatible";
                 baseURL = "https://api.deepseek.com/v1";
                 apiKeyEnv = "DEEPSEEK_API_KEY";
-                models.deepseek-chat = { name = "DeepSeek Chat"; contextWindow = 128000; };
+                models.deepseek-chat = {
+                  name = "DeepSeek Chat";
+                  contextWindow = 128000;
+                  cost = {
+                    input = 0.15;
+                    output = 0.6;
+                    cacheRead = 0.003;
+                    peak = { hours = [ "01:00-04:00" "06:00-10:00" ]; input = 0.3; output = 1.2; };
+                  };
+                };
                 # No window of its own: model-windows.json supplies it.
                 models.deepseek-v4-flash = { name = "DeepSeek V4 Flash"; };
                 # Neither declared nor in the table: stays unknown.
@@ -676,6 +685,9 @@
               jq -e '.providers.deepseek.models["deepseek-chat"].contextWindow == 128000' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.models["deepseek-v4-flash"].contextWindow == 1000000' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.models["deepseek-unlisted"] | has("contextWindow") | not' "$mat/harness.json" >/dev/null
+              # A declared price reaches the service; unset peak prices and an unpriced model stay out.
+              jq -e '.providers.deepseek.models["deepseek-chat"].cost == {"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0,"peak":{"hours":["01:00-04:00","06:00-10:00"],"days":[1,2,3,4,5],"input":0.3,"output":1.2}}' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-v4-flash"] | has("cost") | not' "$mat/harness.json" >/dev/null
               touch "$out"
             '';
           flue-hooks = pkgs.runCommand "rig-flue-hooks"
