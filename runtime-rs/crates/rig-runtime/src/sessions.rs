@@ -1396,11 +1396,7 @@ mod wire_pins {
             assert_eq!(&body, expected, "single session response for {id}");
         }
 
-        let (status, body) = call(
-            state.clone(),
-            get("/v1/sessions", Some("global-token")),
-        )
-        .await;
+        let (status, body) = call(state.clone(), get("/v1/sessions", Some("global-token"))).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, json!({"sessions": [minimal, full]}));
     }
@@ -1659,7 +1655,10 @@ mod wire_pins {
         let state = test_state(dir.path());
         for (name, workdir) in [
             ("bad-kind", json!({"kind": "nope"})),
-            ("bad-field", json!({"kind": "host", "path": "/x", "extra": 1})),
+            (
+                "bad-field",
+                json!({"kind": "host", "path": "/x", "extra": 1}),
+            ),
         ] {
             let raw = json!({
                 "name": name,
@@ -1830,10 +1829,7 @@ mod wire_pins {
         for route in ["attach", "shell"] {
             let (status, body) = call_raw(
                 state.clone(),
-                get(
-                    &format!("/v1/sessions/{id}/{route}"),
-                    Some("global-token"),
-                ),
+                get(&format!("/v1/sessions/{id}/{route}"), Some("global-token")),
             )
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "{route}: {body:?}");
