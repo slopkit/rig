@@ -230,6 +230,8 @@ a.brand { color: inherit; }
 .ver-table a:hover { text-decoration: underline; }
 .ver-table .muted { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .ver-table code { color: var(--text); font-size: 0.85em; }
+.ver-table:not(.has-pulls) .pulls-col { display: none; }
+vk-stat[hidden] { display: none; }
 .layer-list { display: grid; gap: 1.25rem; }
 .layer-panel {
   padding: 1.35rem 1.5rem;
@@ -310,8 +312,12 @@ fn page(title: &str, body: &str, pulls: Pulls) -> String {
 const PULLS_URL: &str = "https://analytics.slopkit.dev/public/repo-pulls.json";
 
 /// Fills every `[data-pulls]` element from [`PULLS_URL`] (`__PULLS_URL__`): the sum of the rows
-/// matching its `data-kind`, `data-name` and `data-tag` (each optional). The
-/// placeholder dash stays when the fetch fails.
+/// matching its `data-kind`, `data-name` and `data-tag` (each optional).
+///
+/// A count shows from the first pull on; a zero never does. An image's counts
+/// start hidden and appear once theirs is known to be one or more, so a count
+/// that is zero, still loading or failed to load leaves nothing on the page. A
+/// version table shows its Pulls column when any of its tags has a count.
 const PULLS_SCRIPT: &str = r#"
 const nodes = document.querySelectorAll("[data-pulls]");
 if (nodes.length) {
@@ -328,9 +334,22 @@ if (nodes.length) {
           if ((kind && row.kind !== kind) || (name && row.name !== name) || (tag && row.tag !== tag)) continue;
           total += Number(row.pulls) || 0;
         }
+        const cell = node.localName === "td";
+        if (total < 1) {
+          // An empty cell keeps its row's rule; everything else goes.
+          if (!cell) node.hidden = true;
+          continue;
+        }
         const text = format.format(total);
-        if (node.localName === "vk-stat") node.setAttribute("value", text);
-        else node.textContent = text;
+        if (node.localName === "vk-stat") {
+          node.setAttribute("value", text);
+        } else if (cell) {
+          node.textContent = text;
+          node.closest("table").classList.add("has-pulls");
+        } else {
+          node.textContent = `${text} ${total === 1 ? "pull" : "pulls"}`;
+        }
+        node.hidden = false;
       }
     })
     .catch(() => {});
@@ -367,22 +386,35 @@ impl Pulls {
         out
     }
 
-    fn stat(self, kind: Option<&str>, name: Option<&str>) -> String {
+    /// The repository's total. It is there from the start, with a dash until
+    /// the counts load, so the page below it does not move.
+    fn total_stat(self) -> String {
         if !self.live {
             return String::new();
         }
         format!(
             "<vk-stat title=\"Pulls\" value=\"&ndash;\" variant=\"outlined\"{}></vk-stat>\n        ",
-            Self::attrs(kind, name, None)
+            Self::attrs(None, None, None)
         )
     }
 
+    fn image_stat(self, kind: &str, name: &str) -> String {
+        if !self.live {
+            return String::new();
+        }
+        format!(
+            "<vk-stat title=\"Pulls\" value=\"\" variant=\"outlined\"{} hidden></vk-stat>\n        ",
+            Self::attrs(Some(kind), Some(name), None)
+        )
+    }
+
+    /// A catalog row's count; the script writes the whole text, "1 pull".
     fn span(self, kind: &str, name: &str) -> String {
         if !self.live {
             return String::new();
         }
         format!(
-            "<span><span{}>&ndash;</span> pulls</span>\n        ",
+            "<span{} hidden></span>\n        ",
             Self::attrs(Some(kind), Some(name), None)
         )
     }
@@ -665,7 +697,7 @@ fn version_table(card: &ArtifactCard, pulls: Pulls) -> String {
         };
         let pulls_cell = if pulls.live {
             format!(
-                "\n        <td class=\"muted\"{}>&ndash;</td>",
+                "\n        <td class=\"muted pulls-col\"{}></td>",
                 Pulls::attrs(
                     Some(card.kind.as_str()),
                     Some(&card.name),
@@ -685,7 +717,11 @@ fn version_table(card: &ArtifactCard, pulls: Pulls) -> String {
             esc(&format_bytes(version.size_bytes)),
         );
     }
-    let pulls_head = if pulls.live { "<th>Pulls</th>" } else { "" };
+    let pulls_head = if pulls.live {
+        "<th class=\"pulls-col\">Pulls</th>"
+    } else {
+        ""
+    };
     format!(
         "<div class=\"table-wrap\">\n    <table class=\"ver-table\">\n      <thead>\n        <tr><th>Tag</th><th>Published</th><th>Size</th>{pulls_head}</tr>\n      </thead>\n      <tbody>{rows}</tbody>\n    </table>\n  </div>"
     )
@@ -808,7 +844,7 @@ pub fn render_artifact_card(card: &ArtifactCard) -> String {
         description = description,
         image = esc(&card.image),
         install = install_hero(card),
-        pulls = pulls.stat(Some(card.kind.as_str()), Some(&card.name)),
+        pulls = pulls.image_stat(card.kind.as_str(), &card.name),
         size_mib = card.size_mib,
         versions = card.versions.len(),
         published = esc(&format_day(&card.published_at)),
@@ -912,7 +948,7 @@ pub fn render_repo_home(catalog: &RepoCatalog) -> String {
     let body = format!(
         "\n    {header}\n    <main>\n      <div class=\"stats-row\">\n        {total_pulls}<vk-stat title=\"Size MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Agents\" value=\"{agents}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Layers\" value=\"{layers}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"agents\">\n        <p class=\"section-label\">Agents</p>\n        <div class=\"catalog-list\">{agent_rows}</div>\n      </section>\n      <section class=\"section\" id=\"layers\">\n        <p class=\"section-label\">Layers</p>\n        <div class=\"catalog-list\">{layer_rows}</div>\n      </section>\n      <section class=\"section\">\n        <p class=\"section-label\">Pull</p>\n        <pre>rig pull {repo}/agents/&lt;name&gt;\nrig pull {repo}/layers/&lt;name&gt;</pre>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
         header = site_header("Rig", None),
-        total_pulls = pulls.stat(None, None),
+        total_pulls = pulls.total_stat(),
         size_mib = size_mib,
         agents = catalog.agents.len(),
         layers = catalog.layers.len(),
@@ -1094,7 +1130,7 @@ mod tests {
             "<vk-stat title=\"Pulls\" value=\"&ndash;\" variant=\"outlined\" data-pulls></vk-stat>"
         ));
         assert!(html.contains(
-            "<span data-pulls data-kind=\"agent\" data-name=\"agency-tester\">&ndash;</span> pulls"
+            "<span data-pulls data-kind=\"agent\" data-name=\"agency-tester\" hidden></span>"
         ));
         assert!(html.contains("data-pulls data-kind=\"layer\" data-name=\"base\""));
         assert!(html.contains(&format!("fetch(\"{PULLS_URL}\")")));
@@ -1118,13 +1154,123 @@ mod tests {
         };
         let html = render_artifact_card(&card);
         assert!(html.contains(
-            "variant=\"outlined\" data-pulls data-kind=\"agent\" data-name=\"agency-tester\"></vk-stat>"
+            "variant=\"outlined\" data-pulls data-kind=\"agent\" data-name=\"agency-tester\" hidden></vk-stat>"
         ));
-        assert!(html.contains("<th>Pulls</th>"));
+        assert!(html.contains("<th class=\"pulls-col\">Pulls</th>"));
         assert!(html.contains(
-            "<td class=\"muted\" data-pulls data-kind=\"agent\" data-name=\"agency-tester\" data-tag=\"latest\">&ndash;</td>"
+            "<td class=\"muted pulls-col\" data-pulls data-kind=\"agent\" data-name=\"agency-tester\" data-tag=\"latest\"></td>"
         ));
         assert!(html.contains(PULLS_URL));
+    }
+
+    /// What a visitor sees of each pull count once the page's own script ran:
+    /// `<element> <name or "all">[:<tag>] = <text>`, hidden ones left out.
+    /// `counts` is the endpoint's body; `None` is a request that fails.
+    fn shown_pulls(html: &str, counts: Option<&str>) -> Vec<String> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("bun")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/shown-pulls.mjs"
+            ))
+            .args(counts)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the page script runs in bun; is it on PATH?");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(html.as_bytes())
+            .expect("write the page");
+        let output = child.wait_with_output().expect("bun");
+        assert!(output.status.success(), "the page script failed");
+        serde_json::from_slice(&output.stdout).expect("a JSON list")
+    }
+
+    const COUNTS: &str = r#"{"pulls":[
+        {"kind":"layer","name":"one","tag":"latest","pulls":1},
+        {"kind":"layer","name":"many","tag":"latest","pulls":1200},
+        {"kind":"layer","name":"many","tag":"v1","pulls":34},
+        {"kind":"agent","name":"zero","tag":"latest","pulls":5}
+    ]}"#;
+
+    #[test]
+    fn the_catalog_shows_a_count_from_the_first_pull_on() {
+        let catalog = RepoCatalog {
+            repo: "https://repo.slopkit.dev".to_string(),
+            layers: ["zero", "one", "many"]
+                .map(|name| entry(ImageKind::Layer, name))
+                .to_vec(),
+            ..RepoCatalog::default()
+        };
+        let html = render_repo_home(&catalog);
+        assert_eq!(
+            shown_pulls(&html, Some(COUNTS)),
+            [
+                "vk-stat all = 1,240",
+                "span one = 1 pull",
+                "span many = 1,234 pulls"
+            ]
+        );
+        // Not loaded: the total keeps its dash and no entry shows anything.
+        assert_eq!(shown_pulls(&html, None), ["vk-stat all = \u{2013}"]);
+        assert!(shown_pulls(&html, Some(r#"{"pulls":[]}"#)).is_empty());
+    }
+
+    #[test]
+    fn a_card_shows_a_count_from_the_first_pull_on() {
+        let page = |name: &str| {
+            render_artifact_card(&ArtifactCard {
+                kind: ImageKind::Layer,
+                name: name.to_string(),
+                tag: "latest".to_string(),
+                repo: "https://repo.slopkit.dev".to_string(),
+                versions: ["latest", "v1", "v0"]
+                    .map(|tag| crate::core::card::CardVersion {
+                        tag: tag.to_string(),
+                        published_at: "2026-10-02T00:00:00.000Z".to_string(),
+                        size_bytes: 1,
+                    })
+                    .to_vec(),
+                ..ArtifactCard::default()
+            })
+        };
+        // `shown_pulls` takes these two rules as given: `vk-stat` sets its own
+        // `display`, so `hidden` alone does not hide it.
+        for rule in [
+            "vk-stat[hidden] { display: none; }",
+            ".ver-table:not(.has-pulls) .pulls-col { display: none; }",
+        ] {
+            assert!(page("zero").contains(rule), "{rule}");
+        }
+        // No pulls at all: no stat, and no Pulls column either.
+        assert!(shown_pulls(&page("zero"), Some(COUNTS)).is_empty());
+        assert!(shown_pulls(&page("many"), None).is_empty());
+        // A tag without pulls leaves its cell empty.
+        assert_eq!(
+            shown_pulls(&page("one"), Some(COUNTS)),
+            [
+                "vk-stat one = 1",
+                "th = Pulls",
+                "td one:latest = 1",
+                "td one:v1 = ",
+                "td one:v0 = "
+            ]
+        );
+        assert_eq!(
+            shown_pulls(&page("many"), Some(COUNTS)),
+            [
+                "vk-stat many = 1,234",
+                "th = Pulls",
+                "td many:latest = 1,200",
+                "td many:v1 = 34",
+                "td many:v0 = "
+            ]
+        );
     }
 
     #[test]
@@ -1143,7 +1289,7 @@ mod tests {
         };
         let html = render_artifact_card(&card);
         assert!(!html.contains("data-pulls"));
-        assert!(!html.contains("<th>Pulls</th>"));
+        assert!(!html.contains(">Pulls</th>"));
         assert!(!html.contains(PULLS_URL));
     }
 }

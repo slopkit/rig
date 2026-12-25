@@ -15,6 +15,7 @@ use regex::Regex;
 use crate::core::async_rt::block_on;
 use crate::core::card::{
     ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
+    RepoCatalogEntry,
 };
 use crate::core::error::RigError;
 use crate::core::image_ref::{format_image_ref, parse_image_ref, ImageKind, ImageRef};
@@ -363,6 +364,56 @@ fn refresh_card_page(
     Ok(())
 }
 
+/// Refresh an unchanged image's pages: the tag being published, and the tag
+/// the repo home links to. `--all` moves `latest` and a commit tag, the home
+/// links the commit tag, and only `latest` is probed, so without the second one
+/// a visitor who clicks an unchanged image keeps landing on an old page.
+/// Once per run: every agent asks again for the layers it composes.
+///
+/// This run was not asked to publish the linked tag, and another publisher may
+/// own it: only its HTML page is written, never a card a pull reads, and a
+/// failure is logged instead of stopping the publish.
+fn refresh_unchanged(
+    client: &S3Client,
+    reference: &ImageRef,
+    card: &ArtifactCard,
+    catalog: &RepoCatalog,
+    synced: &SyncedCache,
+) -> Result<(), RigError> {
+    if !synced.first_refresh(&object_prefix(reference)) {
+        return Ok(());
+    }
+    refresh_card_page(client, reference, card)?;
+    let Some(linked) = linked_tag(catalog, reference) else {
+        return Ok(());
+    };
+    let page = object_prefix(&linked);
+    let refreshed = read_remote_card(client, &linked).and_then(|card| match card {
+        Some(card) => put_text(
+            client,
+            &page,
+            &render_artifact_card(&card),
+            "text/html; charset=utf-8",
+        ),
+        None => Ok(()),
+    });
+    if let Err(err) = refreshed {
+        log(&format!("page {page} not refreshed: {err}"));
+    }
+    Ok(())
+}
+
+/// The ref the repo home links for this image, when it is another tag.
+fn linked_tag(catalog: &RepoCatalog, reference: &ImageRef) -> Option<ImageRef> {
+    catalog_entry(catalog, reference.kind, &reference.name)
+        .filter(|entry| entry.latest != reference.tag)
+        .map(|entry| ImageRef {
+            tag: entry.latest.clone(),
+            digest: None,
+            ..reference.clone()
+        })
+}
+
 /// The tag's object prefix, then one per distinct digest in the card.
 pub(crate) fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<String> {
     let mut prefixes = vec![object_prefix(image_ref)];
@@ -582,14 +633,21 @@ fn publish_totals(layer_results: &[PublishedLayer]) -> PublishTotals {
     }
 }
 
-fn versions_for(catalog: &RepoCatalog, kind: ImageKind, name: &str) -> Vec<CardVersion> {
+fn catalog_entry<'a>(
+    catalog: &'a RepoCatalog,
+    kind: ImageKind,
+    name: &str,
+) -> Option<&'a RepoCatalogEntry> {
     let list = if kind == ImageKind::Agent {
         &catalog.agents
     } else {
         &catalog.layers
     };
-    list.iter()
-        .find(|entry| entry.name == name)
+    list.iter().find(|entry| entry.name == name)
+}
+
+fn versions_for(catalog: &RepoCatalog, kind: ImageKind, name: &str) -> Vec<CardVersion> {
+    catalog_entry(catalog, kind, name)
         .map(|entry| entry.versions.clone())
         .unwrap_or_default()
 }
@@ -648,7 +706,7 @@ fn publish_layer_image(
             }
         ));
         let card = remote_prev.expect("checked is_some");
-        refresh_card_page(client, &reference, &card)?;
+        refresh_unchanged(client, &reference, &card, catalog, synced)?;
         return Ok(PublishedLayer {
             reference: reference.clone(),
             store_path,
@@ -928,7 +986,7 @@ fn publish_image_with_client(
             reference.name
         ));
         if let Some(card) = remote_prev.as_ref() {
-            refresh_card_page(client, reference, card)?;
+            refresh_unchanged(client, reference, card, &catalog, synced)?;
         }
         let totals = publish_totals(&layer_results);
         log("writing catalog");
@@ -1418,11 +1476,11 @@ pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
+    use crate::core::card::CardSystemClosure;
     use std::collections::BTreeMap;
 
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
-    use crate::registry::test_support::TempTree;
+    use crate::registry::test_support::{StubS3, TempTree};
 
     fn layer(name: &str, compose: &[&str], publish: bool) -> LayerInfo {
         LayerInfo {
@@ -1449,6 +1507,73 @@ mod tests {
             .iter()
             .map(|skip| format!("{}:{}", skip.kind.as_str(), skip.name))
             .collect()
+    }
+
+    #[test]
+    fn an_unchanged_image_refreshes_the_page_the_home_links_to() {
+        let s3 = StubS3::start();
+        let reference = |tag: &str| ImageRef {
+            repo: "https://repo.slopkit.dev".to_string(),
+            kind: ImageKind::Layer,
+            name: "base".to_string(),
+            tag: tag.to_string(),
+            digest: None,
+        };
+        let card = |tag: &str| ArtifactCard {
+            kind: ImageKind::Layer,
+            name: "base".to_string(),
+            tag: tag.to_string(),
+            repo: "https://repo.slopkit.dev".to_string(),
+            ..ArtifactCard::default()
+        };
+        for tag in ["latest", "abc12345", "old00000"] {
+            // Compact, so a rewritten card (pretty-printed) would show.
+            let json = serde_json::to_string(&card(tag)).unwrap();
+            s3.put(&format!("layers/base/tags/{tag}/card.json"), &json);
+            s3.put(&format!("layers/base/tags/{tag}"), "an old page");
+        }
+        let catalog = RepoCatalog {
+            repo: "https://repo.slopkit.dev".to_string(),
+            layers: vec![RepoCatalogEntry {
+                kind: ImageKind::Layer,
+                name: "base".to_string(),
+                latest: "abc12345".to_string(),
+                ..RepoCatalogEntry::default()
+            }],
+            ..RepoCatalog::default()
+        };
+
+        let synced = SyncedCache::default();
+        let refresh = |synced: &SyncedCache| {
+            refresh_unchanged(
+                &s3.client,
+                &reference("latest"),
+                &card("latest"),
+                &catalog,
+                synced,
+            )
+            .unwrap();
+        };
+        refresh(&synced);
+        let page = |tag: &str| s3.get(&format!("layers/base/tags/{tag}")).unwrap();
+        assert_eq!(page("latest"), render_artifact_card(&card("latest")));
+        assert_eq!(page("abc12345"), render_artifact_card(&card("abc12345")));
+        assert_eq!(page("old00000"), "an old page");
+        // Only the page: the linked tag's card is not this run's to write.
+        assert_eq!(
+            page("abc12345/card.json"),
+            serde_json::to_string(&card("abc12345")).unwrap()
+        );
+
+        // The next agent composing this layer writes nothing again.
+        s3.put("layers/base/tags/abc12345", "untouched");
+        refresh(&synced);
+        assert_eq!(page("abc12345"), "untouched");
+
+        // A linked card this CLI cannot read does not stop the publish.
+        s3.put("layers/base/tags/abc12345/card.json", "not a card");
+        refresh(&SyncedCache::default());
+        assert_eq!(page("abc12345"), "untouched");
     }
 
     #[test]
