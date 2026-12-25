@@ -181,9 +181,13 @@ As built (`rig-runtime/src/workdir_authority.rs`):
   check is lexical: `H`'s processes change its tree at will, so the runtime
   never resolves the path. `home_mapping` and every bwrap entry open it by
   descriptor beneath the sessions directory with no link followed
-  (`beneath::Root::open_dir`), which is the existence and no-symlink check. `<rel>` may not start
-  with `workdir`, the link the client-path layout owns. The materialized-home
+  (`beneath::Root::open_dir`), which is the existence and no-symlink check. The materialized-home
   check runs once, when the session's home is prepared.
+- `~/workdir` in `H` is a mount of `H`'s persistent workdir, so
+  `/home/agent/workdir/<rel>` maps to `$RIG_DATA_DIR/workdirs/<name>/<rel>`,
+  opened the same way beneath `workdirs/`, and `/home/agent/workdir` itself to
+  `workdirs/<name>` in the default layout. (Until 2026-12-25 both looked in the
+  home on disk, where `workdir` is only the empty mount point.)
 - bwrap binds the home, then a tmpfs on `/home/agent/<first>`, the remaining
   ancestors inside it, and the worktree on the guest path, so nothing but the
   tmpfs mount point lands in the thread session's home on disk.

@@ -23,7 +23,8 @@ pub(crate) const HOME_AGENT: &str = rig_runtime_core::t3::AGENT;
 pub(crate) struct MappedWorkdir {
     /// The home session `H`.
     pub home_session: String,
-    /// `$RIG_DATA_DIR/sessions/<H>/home/<rel>`, canonical.
+    /// `$RIG_DATA_DIR/sessions/<H>/home/<rel>`, or for `workdir[/<rel>]` the
+    /// persistent workdir `H` has mounted there, `workdirs/<name>[/<rel>]`.
     pub host_path: String,
 }
 
@@ -32,9 +33,10 @@ pub(crate) struct MappedWorkdir {
 /// when one applies and the path is not usable.
 ///
 /// It applies when `cwd` is `/home/agent/<rel>` with `<rel>` not empty and
-/// `token` has a home ([`home_of`]). The workdir becomes `H`'s
-/// `home/<rel>`; it must exist and stay inside `H`'s home after resolving
-/// symlinks and `..`.
+/// `token` has a home ([`home_of`]). The workdir becomes the directory `H`
+/// sees at that path: `home/<rel>`, or below `~/workdir` a directory of `H`'s
+/// own workdir, which is a mount and not in the home on disk. It must exist
+/// and be reached without a symlink or `..`.
 pub(crate) fn home_mapping(
     token: &Token,
     registry: &SessionRegistry,
@@ -107,11 +109,24 @@ fn map_into(home: &SessionRecord, rel: &str, cwd: &str) -> Result<MappedWorkdir,
         .fs
         .as_ref()
         .ok_or_else(|| format!("home session {} has no filesystem", home.id))?;
+    // `~/workdir` in the home is the bind of its workdir; the directory of
+    // that name in the home on disk is only the empty mount point.
+    let (tree, below) = match rel.split_once('/') {
+        Some(("workdir", below)) => (&fs.workdir_host_path, below),
+        // The mount itself: a directory only the runtime creates and names.
+        None if rel == "workdir" => {
+            return Ok(MappedWorkdir {
+                home_session: home.id.clone(),
+                host_path: fs.workdir_host_path.clone(),
+            })
+        }
+        _ => (&fs.home_dir, rel),
+    };
     // The home's processes change its tree at will: walk it by descriptor,
     // refusing a link at any component, and never resolve the path.
-    let root = rig_runtime_core::beneath::Root::open(Path::new(&fs.home_dir))
-        .map_err(|err| format!("home session {} has no home: {err}", home.id))?;
-    root.open_dir(Path::new(rel))
+    let root = rig_runtime_core::beneath::Root::open(Path::new(tree))
+        .map_err(|err| format!("home session {} has no {tree}: {err}", home.id))?;
+    root.open_dir(Path::new(below))
         .map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => format!("cwd {cwd} does not exist in the home session"),
             _ => format!(
@@ -120,10 +135,7 @@ fn map_into(home: &SessionRecord, rel: &str, cwd: &str) -> Result<MappedWorkdir,
         })?;
     Ok(MappedWorkdir {
         home_session: home.id.clone(),
-        host_path: Path::new(&fs.home_dir)
-            .join(rel)
-            .to_string_lossy()
-            .into_owned(),
+        host_path: Path::new(tree).join(below).to_string_lossy().into_owned(),
     })
 }
 
@@ -200,6 +212,31 @@ mod tests {
             mapped.host_path,
             home.join(".t3/worktrees/p/t1").to_string_lossy()
         );
+    }
+
+    /// `~/workdir`, where an SSH login lands, is a mount of the home's
+    /// persistent workdir: a project there is not in the home on disk.
+    #[test]
+    fn a_cwd_below_the_homes_workdir_maps_onto_that_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("sessions/h1/home");
+        // The empty mount point the home has on disk.
+        std::fs::create_dir_all(home.join("workdir")).unwrap();
+        std::fs::create_dir_all(home.join("workdir-2")).unwrap();
+        let workdir = dir.path().join("workdirs/h1");
+        std::fs::create_dir_all(workdir.join("test")).unwrap();
+        std::os::unix::fs::symlink(&home, workdir.join("link")).unwrap();
+        let mut home_record = record("h1", HOME_AGENT, &home);
+        home_record.fs.as_mut().unwrap().workdir_host_path = workdir.to_string_lossy().into_owned();
+        let map = |rel: &str| map_into(&home_record, rel, &format!("/home/agent/{rel}"));
+        let host = |rel: &str| map(rel).expect(rel).host_path;
+        assert_eq!(host("workdir/test"), workdir.join("test").to_string_lossy());
+        assert_eq!(host("workdir"), workdir.to_string_lossy());
+        // Only the component `workdir` is the mount.
+        assert_eq!(host("workdir-2"), home.join("workdir-2").to_string_lossy());
+        for rel in ["workdir/missing", "workdir/link", "workdir/../.."] {
+            assert!(map(rel).is_err(), "{rel} must be refused");
+        }
     }
 
     #[test]
