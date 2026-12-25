@@ -313,6 +313,10 @@ config), and port 22 goes to the runtime:
 The switch keeps both sshd ports open until a login on 2200 is verified, then
 frees 22.
 
+As deployed on 2026-12-25, the runtime is on port 2222 for now: Traefik's `ssh`
+entry point listens on 2222, the host's sshd keeps 22, and
+`RIG_SSH_PUBLIC=ssh.slopkit.dev:2222`. Moving to 22 is the switch above.
+
 ## Holder setup
 
 ```

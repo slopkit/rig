@@ -150,10 +150,14 @@ in
             # (masked, protected), comma-separated. Empty: the runtime token only.
             RIG_TRANSCRIPT_TOKENS = variables.RIG_TRANSCRIPT_TOKENS or "";
             # The built-in SSH server, for T3 Code's `t3` login and
-            # `ssh <session>@ssh.slopkit.dev`. Port 22 on agentix reaches it
-            # through Traefik's `ssh` entry point (nix-configs
-            # kubenix/services/rig-ssh.nix). Review apps have no TCP route.
+            # `ssh -p 2222 <session>@ssh.slopkit.dev`. Port 2222 on agentix
+            # reaches it through Traefik's `ssh` entry point (nix-configs
+            # kubenix/services/rig-ssh.nix); the host's sshd keeps 22. Review
+            # apps have no TCP route.
             RIG_SSH_LISTEN = "0.0.0.0:2222";
+            # Advertised in /.well-known/rig. Without it the runtime names its
+            # public host, which Cloudflare proxies and SSH cannot cross.
+            RIG_SSH_PUBLIC = "ssh.slopkit.dev:2222";
             # The `hunt` layer's HUNT_TOKEN: the write token of the hosted Hunt
             # service (hunt-server.slopkit.dev, slopkit/hunt deploy/hunt-server), so
             # the agency tester's `hunt run` fetches Baselines and `hunt upload`
