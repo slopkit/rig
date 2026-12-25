@@ -1216,6 +1216,25 @@ enum ModelChange {
     Inner(Option<String>),
 }
 
+/// The pick with its agent replaced by the one the catalog offers in its place
+/// now ([`SessionRegistry::replacement_agent`]). An editor sends the value it
+/// remembered; one that is still offered stays as it is.
+fn current_value(
+    value: &str,
+    choices: &ModelChoices,
+    replacement: impl Fn(&str) -> Option<String>,
+) -> String {
+    let (agent, inner) = split_model_value(value);
+    if choices.options.iter().any(|(offered, _)| offered == agent) {
+        return value.to_string();
+    }
+    match (replacement(agent), inner) {
+        (Some(current), Some(model)) => composite(&current, model),
+        (Some(current), None) => current,
+        (None, _) => value.to_string(),
+    }
+}
+
 /// Decide what a picked `value` means for a session.
 ///
 /// | Session | `A` | `A · m` |
@@ -1286,7 +1305,8 @@ async fn apply_model(
 ) -> Result<SessionRecord, agent_client_protocol::Error> {
     let choices = session_choices(registry, &session, caller.as_ref());
     let locked = session.status != SessionStatus::Unbound && registry.has_run_a_turn(&session.id);
-    match plan_model_change(&session, locked, value, &choices)? {
+    let value = current_value(value, &choices, |agent| registry.replacement_agent(agent));
+    match plan_model_change(&session, locked, &value, &choices)? {
         ModelChange::Bind { agent, inner } => {
             if let Some(token) = &caller {
                 if !token.admits_agent(&agent) {
@@ -2679,6 +2699,26 @@ mod tests {
             state["availableModels"][1]["modelId"],
             json!("wito-opencode · deepseek-v4")
         );
+    }
+
+    #[test]
+    fn a_remembered_pick_follows_the_agent_that_replaced_it() {
+        let none = |_: &str| Vec::new();
+        let (old, new) = (
+            "https://r.test/agents/dev@latest",
+            "https://r.test/agents/dev/tags/latest",
+        );
+        let replacement = |agent: &str| (agent == old).then(|| new.to_string());
+        let choices = model_choices(&unbound_record(), &catalog(&[new]), &none);
+        let pick = |value: &str| current_value(value, &choices, replacement);
+        assert_eq!(pick(old), new);
+        assert_eq!(pick(&format!("{old} · m")), format!("{new} · m"));
+        assert_eq!(pick(new), new);
+        assert_eq!(pick("ghost"), "ghost");
+        // A thread that already runs the old ref keeps it.
+        let thread = bound_record(old, true, None);
+        let choices = model_choices(&thread, &catalog(&[new]), &none);
+        assert_eq!(current_value(old, &choices, replacement), old);
     }
 
     #[test]
