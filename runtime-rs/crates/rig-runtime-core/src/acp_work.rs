@@ -343,6 +343,7 @@ impl AcpWorkClient {
         // `streamed_updates` may only be true if a callback actually consumes
         // the updates live; otherwise the caller must record them at turn end.
         let streamed = on_update.is_some();
+        let on_breakdown = on_update.clone();
         *self.inner.updates.lock().expect("acp updates") = Some(UpdateSlot {
             updates: Vec::new(),
             on_update,
@@ -388,7 +389,7 @@ impl AcpWorkClient {
             }
         };
 
-        let updates = self.take_updates();
+        let mut updates = self.take_updates();
         self.inner.pending.lock().expect("acp pending").remove(&id);
         self.inner
             .permission_ids
@@ -399,6 +400,13 @@ impl AcpWorkClient {
         let Some(response) = response else {
             return AcpWorkResult::failed("ACP peer closed", updates, streamed);
         };
+        // Before the checks below: a refused or cut-off turn spent its tokens.
+        if let Some(update) = usage_breakdown_update(&response["result"]["usage"], &updates) {
+            if let Some(callback) = on_breakdown {
+                callback(&update);
+            }
+            updates.push(update);
+        }
         if response.get("error").is_some() {
             return AcpWorkResult::failed(
                 response["error"]["message"]
@@ -651,6 +659,29 @@ async fn write_raw(inner: &Arc<Inner>, message: &Value) {
     }
 }
 
+/// The turn's token breakdown as a `usage_update`, with the harness's own
+/// `usage` object (from its `session/prompt` answer) under `_meta.usage`.
+///
+/// It repeats the turn's last `usage_update`, so a client that reads only the
+/// context meter sees the same numbers twice. A harness that sent none gets
+/// `used` from the breakdown and a `size` of 0: the window is unknown.
+fn usage_breakdown_update(usage: &Value, updates: &[Value]) -> Option<Value> {
+    let fields = usage.as_object().filter(|fields| !fields.is_empty())?;
+    let mut update = updates
+        .iter()
+        .rfind(|update| update["sessionUpdate"] == "usage_update")
+        .cloned()
+        .unwrap_or_else(|| {
+            let used = fields.get("totalTokens").and_then(Value::as_u64);
+            json!({"sessionUpdate": "usage_update", "used": used.unwrap_or(0), "size": 0})
+        });
+    if !update["_meta"].is_object() {
+        update["_meta"] = json!({});
+    }
+    update["_meta"]["usage"] = usage.clone();
+    Some(update)
+}
+
 fn collect_message_text(updates: &[Value]) -> String {
     updates
         .iter()
@@ -834,6 +865,75 @@ done
         let (client, _child) = connect(AGENT_CANNOT_LOAD, None).await;
         assert!(client.models().is_none());
         assert!(client.set_model("x", 1_000).await.is_err());
+        client.close();
+    }
+
+    /// Answers a prompt the way OpenCode does: the context meter as a
+    /// `usage_update`, then the turn's breakdown in the response. A prompt
+    /// containing `no-meter` skips the first, `cut-off` ends on the token
+    /// limit, and `no-usage` reports nothing.
+    const AGENT_WITH_USAGE: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  meter='{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fresh","update":{"sessionUpdate":"usage_update","used":1063,"size":1000000,"cost":{"amount":0.5,"currency":"USD"}}}}'
+  usage='"usage":{"inputTokens":3,"outputTokens":60,"totalTokens":1063,"cachedReadTokens":900,"cachedWriteTokens":100}'
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+    *no-usage*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *no-meter*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn",%s}}\n' "$id" "$usage" ;;
+    *cut-off*) printf '%s\n{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"max_tokens",%s}}\n' "$meter" "$id" "$usage" ;;
+    *'"method":"session/prompt"'*) printf '%s\n{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn",%s}}\n' "$meter" "$id" "$usage" ;;
+  esac
+done
+"#;
+
+    fn breakdown() -> Value {
+        json!({
+            "inputTokens": 3, "outputTokens": 60, "totalTokens": 1063,
+            "cachedReadTokens": 900, "cachedWriteTokens": 100,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_turns_token_breakdown_follows_its_context_meter() {
+        let (client, _child) = connect(AGENT_WITH_USAGE, None).await;
+        let live: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let sink = live.clone();
+        let on_update: UpdateCallback =
+            Arc::new(move |update| sink.lock().unwrap().push(update.clone()));
+
+        let result = client.prompt("hi", Some(on_update), Some(5_000)).await;
+        assert_eq!(result.stop_reason, "end_turn");
+        let meter = json!({
+            "sessionUpdate": "usage_update", "used": 1063, "size": 1000000,
+            "cost": {"amount": 0.5, "currency": "USD"},
+        });
+        let mut detailed = meter.clone();
+        detailed["_meta"] = json!({"usage": breakdown()});
+        assert_eq!(result.updates, vec![meter, detailed]);
+        assert_eq!(*live.lock().unwrap(), result.updates, "streamed as well");
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn a_breakdown_reaches_the_client_without_a_meter_and_on_a_failed_turn() {
+        let (client, _child) = connect(AGENT_WITH_USAGE, None).await;
+        let bare = client.prompt("no-meter", None, Some(5_000)).await;
+        assert_eq!(
+            bare.updates,
+            vec![json!({
+                "sessionUpdate": "usage_update", "used": 1063, "size": 0,
+                "_meta": {"usage": breakdown()},
+            })]
+        );
+
+        let cut = client.prompt("cut-off", None, Some(5_000)).await;
+        assert_eq!(cut.stop_reason, "error");
+        assert_eq!(cut.updates[1]["_meta"]["usage"], breakdown());
+
+        let silent = client.prompt("no-usage", None, Some(5_000)).await;
+        assert!(silent.updates.is_empty(), "{:?}", silent.updates);
         client.close();
     }
 

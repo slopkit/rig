@@ -4,6 +4,7 @@
 //! data dir keeps working. A single connection behind a `Mutex` is enough for
 //! the current write volume; the server serializes access through it.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +45,12 @@ CREATE TABLE IF NOT EXISTS session_updates (
     update_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_updates_session ON session_updates (session_id);
+
+CREATE TABLE IF NOT EXISTS session_usage (
+    session_id TEXT PRIMARY KEY,
+    last_request_at TEXT NOT NULL,
+    usage_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS session_logs (
     session_id TEXT NOT NULL,
@@ -97,6 +104,17 @@ fn stored_updates(
         ))
     })?;
     rows.collect()
+}
+
+/// What a session last reported about its tokens, from its `usage_update`s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUsage {
+    /// `{ used, size, breakdown? }`: the context meter, and the last turn's
+    /// tokens in the harness's own field names.
+    pub usage: serde_json::Value,
+    /// When the model request behind that report went out. A provider's prompt
+    /// cache counts its lifetime from there.
+    pub last_request_at: String,
 }
 
 #[derive(Clone)]
@@ -300,6 +318,10 @@ impl SessionStore {
                 "DELETE FROM session_logs WHERE session_id = ?1",
                 params![id],
             );
+            let _ = conn.execute(
+                "DELETE FROM session_usage WHERE session_id = ?1",
+                params![id],
+            );
         }
         Ok(changed > 0)
     }
@@ -335,6 +357,11 @@ impl SessionStore {
         .map_err(err)?;
         tx.execute(
             "DELETE FROM session_logs WHERE session_id = ?1",
+            params![id],
+        )
+        .map_err(err)?;
+        tx.execute(
+            "DELETE FROM session_usage WHERE session_id = ?1",
             params![id],
         )
         .map_err(err)?;
@@ -480,6 +507,52 @@ impl SessionStore {
             )
             .map_err(|e| RigError::new(format!("cannot write session update: {e}")))?;
         Ok(())
+    }
+
+    /// Keep what `session_id` last reported about its tokens, replacing the
+    /// previous report. Refused for a deleted session, whose last update can
+    /// arrive after the delete.
+    pub fn record_session_usage(
+        &self,
+        session_id: &str,
+        usage: &SessionUsage,
+    ) -> Result<(), RigError> {
+        self.lock()
+            .execute(
+                "INSERT INTO session_usage (session_id, last_request_at, usage_json)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS
+                   (SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   last_request_at = excluded.last_request_at,
+                   usage_json = excluded.usage_json",
+                params![session_id, usage.last_request_at, usage.usage.to_string()],
+            )
+            .map_err(|e| RigError::new(format!("cannot write session usage: {e}")))?;
+        Ok(())
+    }
+
+    /// Every session's last report, by session id. Kept apart from the record,
+    /// which many writers replace whole, and from the transcript, which a list
+    /// must not read.
+    pub fn session_usage(&self) -> Result<HashMap<String, SessionUsage>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read session usage: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT session_id, last_request_at, usage_json FROM session_usage")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let usage: String = row.get(2)?;
+                Ok((
+                    row.get(0)?,
+                    SessionUsage {
+                        last_request_at: row.get(1)?,
+                        usage: serde_json::from_str(&usage).unwrap_or_default(),
+                    },
+                ))
+            })
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)
     }
 
     /// Whether a session's transcript has anything in it, without reading it.
@@ -827,6 +900,34 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_usage_keeps_the_last_report_and_goes_with_the_session() {
+        let (dir, store) = store();
+        let report = |used: u64, at: &str| SessionUsage {
+            usage: serde_json::json!({"used": used, "size": 1000}),
+            last_request_at: at.into(),
+        };
+        for id in ["removed", "kept"] {
+            store.upsert(&named(id, id)).unwrap();
+            store.record_session_usage(id, &report(1, "t1")).unwrap();
+            store.record_session_usage(id, &report(2, "t2")).unwrap();
+        }
+        drop(store);
+
+        let store = SessionStore::open(dir.path()).unwrap();
+        let usage = store.session_usage().unwrap();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage["kept"], report(2, "t2"), "it survives a restart");
+
+        store.delete("removed").unwrap();
+        store.tombstone("kept", "2026-12-09T10:00:00.000Z").unwrap();
+        // The last update of a turn that outlived its session.
+        for id in ["removed", "kept"] {
+            store.record_session_usage(id, &report(3, "t3")).unwrap();
+        }
+        assert!(store.session_usage().unwrap().is_empty());
     }
 
     /// The schema as rig 0.5.10 wrote it, before `deleted_at`.

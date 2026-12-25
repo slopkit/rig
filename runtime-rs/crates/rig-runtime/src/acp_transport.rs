@@ -60,6 +60,7 @@ use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
+use rig_runtime_core::store::SessionUsage;
 use rig_runtime_core::tokens::{scope, Token, TokenStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -979,8 +980,12 @@ fn build_agent(
                     .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
                     .filter(|record| caller.as_ref().is_none_or(|token| reaches(token, record)))
                     .collect();
+                let usage = list_registry
+                    .session_usage()
+                    .map_err(|err| internal_error(err.message))?;
                 responder.respond(ListSessionsResponse::new(list_infos(
                     sessions,
+                    &usage,
                     cwd.as_deref(),
                     rig.agent.as_deref(),
                 )))
@@ -1455,8 +1460,11 @@ fn new_session_spec(
 }
 
 /// The `session/list` view: live and settled sessions for one editor project.
+/// A session that reported its tokens carries them in `_meta.rig`: `usage`
+/// (`used`, `size` and the last turn's `breakdown`) and `lastRequestAt`.
 fn list_infos(
     sessions: Vec<SessionRecord>,
+    usage: &HashMap<String, SessionUsage>,
     cwd: Option<&str>,
     agent: Option<&str>,
 ) -> Vec<SessionInfo> {
@@ -1489,6 +1497,14 @@ fn list_infos(
                 .clone()
                 .unwrap_or_else(|| session.created_at.clone()),
         );
+        if let Some(report) = usage.get(&session.id) {
+            let mut meta = Meta::new();
+            meta.insert(
+                "rig".to_string(),
+                json!({"usage": report.usage, "lastRequestAt": report.last_request_at}),
+            );
+            info.meta = Some(meta);
+        }
         infos.push(info);
     }
     infos
@@ -1827,7 +1843,9 @@ async fn run_prompt_turn(
 mod tests {
     use super::*;
     use crate::router;
-    use crate::test_support::{acp_answer, acp_post, call, delete, mint_jwt, put, test_state};
+    use crate::test_support::{
+        acp_answer, acp_post, call, delete, mint_jwt, put, seed_session_as, test_state,
+    };
     use agent_client_protocol::{Channel, JsonRpcMessage, RawJsonRpcMessage, TransportFrame};
     use axum::body::Body;
     use axum::http::header;
@@ -2056,18 +2074,24 @@ mod tests {
             record("e", "deepwriter", "/home/dev/one", SessionStatus::Recycled),
         ];
 
-        let all = list_infos(sessions.clone(), None, None);
+        let none = HashMap::new();
+        let all = list_infos(sessions.clone(), &none, None, None);
         assert_eq!(all.len(), 4, "recycled sessions are hidden");
 
-        let project = list_infos(sessions.clone(), Some("/home/dev/one"), None);
+        let project = list_infos(sessions.clone(), &none, Some("/home/dev/one"), None);
         let ids: Vec<String> = project.iter().map(|i| i.session_id.to_string()).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
 
-        let mine = list_infos(sessions.clone(), Some("/home/dev/one"), Some("deepwriter"));
+        let mine = list_infos(
+            sessions.clone(),
+            &none,
+            Some("/home/dev/one"),
+            Some("deepwriter"),
+        );
         let ids: Vec<String> = mine.iter().map(|i| i.session_id.to_string()).collect();
         assert_eq!(ids, vec!["a", "b"], "the image ref matches the bare name");
 
-        let stopped = list_infos(sessions, None, Some("slack-agent"));
+        let stopped = list_infos(sessions, &none, None, Some("slack-agent"));
         assert_eq!(stopped.len(), 1);
         assert_eq!(stopped[0].title.as_deref(), Some("c"));
     }
@@ -2700,6 +2724,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn session_list_carries_the_last_usage_and_request_time() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let asked = seed_session_as(&state, "oracle", Some("asked"));
+        let fresh = seed_session_as(&state, "oracle", Some("fresh"));
+        let breakdown = json!({"inputTokens": 3, "outputTokens": 60, "cachedReadTokens": 900});
+        let bridge = state.registry.bridge();
+        bridge.push_update(&asked, json!({"sessionUpdate": "user_message_chunk"}));
+        let asked_at = bridge.transcript(&asked)[0].at.clone();
+        bridge.push_update(
+            &asked,
+            json!({
+                "sessionUpdate": "usage_update", "used": 963, "size": 1000000,
+                "_meta": {"usage": breakdown},
+            }),
+        );
+
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let listed = wire.call("session/list", json!({})).await;
+        let sessions = listed["result"]["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 2);
+        let meta = |id: &str| {
+            sessions
+                .iter()
+                .find(|session| session["sessionId"] == *id)
+                .expect("listed")["_meta"]
+                .clone()
+        };
+        assert_eq!(
+            meta(&asked),
+            json!({"rig": {
+                "usage": {"used": 963, "size": 1000000, "breakdown": breakdown},
+                "lastRequestAt": asked_at,
+            }})
+        );
+        assert_eq!(meta(&fresh), Value::Null, "nothing reported yet");
     }
 
     #[tokio::test]

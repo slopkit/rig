@@ -174,17 +174,19 @@ pub fn session_part_from_acp(update: &Value) -> SessionPart {
                 tool: Some(tool),
             }
         }
-        // Context-window usage, one per model call: a short line instead of the
-        // raw update JSON.
+        // Context-window usage: a short line instead of the raw update JSON. A
+        // `size` of 0 is an unknown window; the turn's breakdown follows when
+        // the harness gave one.
         "usage_update" => SessionPart {
             kind: SessionPartKind::Other,
             text: match (
                 rec.get("used").and_then(Value::as_u64),
                 rec.get("size").and_then(Value::as_u64),
             ) {
+                (Some(used), None | Some(0)) => format!("[usage] {used} tokens"),
                 (Some(used), Some(size)) => format!("[usage] {used} / {size} tokens"),
                 _ => "[usage]".to_string(),
-            },
+            } + &usage_breakdown(&update["_meta"]["usage"]),
             tool: None,
         },
         other => SessionPart {
@@ -193,6 +195,20 @@ pub fn session_part_from_acp(update: &Value) -> SessionPart {
             tool: None,
         },
     }
+}
+
+/// ` (inputTokens 3, outputTokens 60)`, or nothing without a breakdown.
+fn usage_breakdown(usage: &Value) -> String {
+    let counts: Vec<String> = usage
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(field, count)| Some(format!("{field} {}", count.as_u64()?)))
+        .collect();
+    if counts.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", counts.join(", "))
 }
 
 fn state_str(state: ToolState) -> &'static str {
@@ -279,5 +295,14 @@ mod tests {
 
         let part = session_part_from_acp(&json!({"sessionUpdate": "usage_update"}));
         assert_eq!(part.text, "[usage]");
+
+        let part = session_part_from_acp(&json!({
+            "sessionUpdate": "usage_update", "used": 63, "size": 0,
+            "_meta": {"turnId": "t1", "usage": {"inputTokens": 3, "outputTokens": 60}},
+        }));
+        assert_eq!(
+            part.text,
+            "[usage] 63 tokens (inputTokens 3, outputTokens 60)"
+        );
     }
 }

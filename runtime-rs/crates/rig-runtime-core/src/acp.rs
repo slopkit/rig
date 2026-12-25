@@ -15,6 +15,7 @@ use crate::harness_runner::HarnessRunResult;
 use crate::session::SessionRecord;
 use crate::session_logs::{session_log_store, LogAppend, LogStream, SessionLogStore};
 use crate::session_part::session_part_from_acp;
+use crate::store::SessionUsage;
 
 /// Normalize tool metadata that harnesses disagree about. ACP lets an agent
 /// omit `name` and send only a human `title`; the chat renders `name` as the
@@ -108,6 +109,9 @@ struct Inner {
     /// The turn currently running for a session, used to stamp `_meta.turnId`
     /// on every update it produces.
     active_turns: HashMap<String, String>,
+    /// When each session's running model request went out, as far as its
+    /// updates show (see [`precedes_model_request`]).
+    request_started: HashMap<String, String>,
     logs: SessionLogStore,
     store: Option<crate::store::SessionStore>,
 }
@@ -127,6 +131,7 @@ impl AcpBridge {
                 subscribers: HashMap::new(),
                 work_replayed: HashSet::new(),
                 active_turns: HashMap::new(),
+                request_started: HashMap::new(),
                 logs,
                 store: None,
             })),
@@ -175,7 +180,7 @@ impl AcpBridge {
         // Stamp the active turn so clients can associate every update with the
         // prompt that produced it. `_meta` is an ACP-reserved field, so an
         // existing `turnId` (e.g. replayed from the harness) is preserved.
-        let (sender, logs, store, item) = {
+        let (sender, logs, store, item, usage) = {
             let mut inner = self.inner.lock().expect("acp bridge");
             if inner.store.is_none() {
                 // Nothing to read back later, so the in-memory transcript is
@@ -190,6 +195,15 @@ impl AcpBridge {
                 update,
                 at: now_rfc3339_millis(),
             };
+            if precedes_model_request(&item.update) {
+                inner
+                    .request_started
+                    .insert(session_id.to_string(), item.at.clone());
+            }
+            let usage = session_usage(
+                &item.update,
+                inner.request_started.get(session_id).unwrap_or(&item.at),
+            );
             inner
                 .pending
                 .entry(session_id.to_string())
@@ -211,11 +225,15 @@ impl AcpBridge {
                 inner.logs.clone(),
                 inner.store.clone(),
                 item,
+                usage,
             )
         };
         // Persist the transcript update outside the bridge lock.
         if let Some(store) = &store {
             let _ = store.append_session_update(session_id, &item.at, &item.update);
+            if let Some(usage) = &usage {
+                let _ = store.record_session_usage(session_id, usage);
+            }
         }
         // Log outside the bridge lock.
         let part = session_part_from_acp(&item.update);
@@ -293,6 +311,7 @@ impl AcpBridge {
         inner.pending.remove(session_id);
         inner.subscribers.remove(session_id);
         inner.active_turns.remove(session_id);
+        inner.request_started.remove(session_id);
         inner.work_replayed.remove(session_id);
     }
 
@@ -346,6 +365,33 @@ static SHARED: OnceLock<AcpBridge> = OnceLock::new();
 
 pub fn acp_bridge() -> &'static AcpBridge {
     SHARED.get_or_init(|| AcpBridge::new(session_log_store().clone()))
+}
+
+/// Whether a harness calls its model right after this update: a turn's prompt,
+/// or a tool result it hands back.
+fn precedes_model_request(update: &Value) -> bool {
+    match update["sessionUpdate"].as_str() {
+        Some("user_message_chunk") => true,
+        Some("tool_call_update") => {
+            matches!(update["status"].as_str(), Some("completed" | "failed"))
+        }
+        _ => false,
+    }
+}
+
+/// What a `usage_update` says about the session, for `session/list`.
+fn session_usage(update: &Value, last_request_at: &str) -> Option<SessionUsage> {
+    if update["sessionUpdate"] != "usage_update" {
+        return None;
+    }
+    let mut usage = json!({"used": update["used"], "size": update["size"]});
+    if let Some(breakdown) = update["_meta"].get("usage") {
+        usage["breakdown"] = breakdown.clone();
+    }
+    Some(SessionUsage {
+        usage,
+        last_request_at: last_request_at.to_string(),
+    })
 }
 
 /// Merge `_meta.turnId` into an update, preserving any other `_meta` keys.
@@ -623,6 +669,54 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["one", "two", "three"]);
+    }
+
+    #[test]
+    fn a_usage_report_dates_the_model_request_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SessionStore::open(dir.path()).unwrap();
+        let record =
+            SessionRecord::new("s1".into(), None, "oracle".into(), "nix".into(), "t".into());
+        store.upsert(&record).unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store.clone());
+        // Each update gets its own millisecond, so the times tell them apart.
+        let push = |update: Value| {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            bridge.push_update("s1", update);
+            bridge.transcript("s1").last().unwrap().at.clone()
+        };
+        let meter = |used: u64| json!({"sessionUpdate": "usage_update", "used": used, "size": 100});
+
+        let asked = push(json!({"sessionUpdate": "user_message_chunk"}));
+        push(json!({"sessionUpdate": "agent_message_chunk"}));
+        push(meter(10));
+        let report = store.session_usage().unwrap()["s1"].clone();
+        assert_eq!(report.last_request_at, asked);
+        assert_eq!(report.usage, json!({"used": 10, "size": 100}));
+
+        // A tool result starts the next request; a running tool does not.
+        push(json!({"sessionUpdate": "user_message_chunk"}));
+        let answered = push(json!({"sessionUpdate": "tool_call_update", "status": "completed"}));
+        push(json!({"sessionUpdate": "tool_call_update", "status": "in_progress"}));
+        let mut detailed = meter(30);
+        detailed["_meta"] = json!({"usage": {"inputTokens": 3, "cachedReadTokens": 27}});
+        push(detailed);
+        let report = store.session_usage().unwrap()["s1"].clone();
+        assert_eq!(report.last_request_at, answered);
+        assert_eq!(
+            report.usage,
+            json!({
+                "used": 30, "size": 100,
+                "breakdown": {"inputTokens": 3, "cachedReadTokens": 27},
+            })
+        );
+
+        // The next turn's meter does not keep this turn's breakdown.
+        push(json!({"sessionUpdate": "user_message_chunk"}));
+        push(meter(40));
+        let report = store.session_usage().unwrap()["s1"].clone();
+        assert_eq!(report.usage, json!({"used": 40, "size": 100}));
     }
 
     #[test]
