@@ -450,27 +450,57 @@ pub fn identity_at(home_dir: &str, workdir_host_path: &str) -> Result<Option<Ide
 }
 
 /// The key a session's uid is stored under: the persistent workdir it shares
-/// with other sessions, or its own session dir.
-///
-/// A workdir inside another session's dir (a T3 thread's home mapping,
-/// `sessions/<H>/home/<rel>`) takes `H`'s key: the thread works on files `H`
-/// owns, as `H`'s user, and nothing of `H`'s tree changes owner.
+/// with other sessions, or its own session dir. A workdir inside another
+/// session's dir is [`mapped_owner`]'s case and has no key of its own.
 fn owner_key(data: &Path, home_dir: &Path, workdir: &Path) -> Option<String> {
     let session_dir = home_dir.parent()?;
-    let sessions = session_dir.parent()?;
-    let owner = if let Some(other) = workdir
-        .strip_prefix(sessions)
-        .ok()
-        .and_then(|rest| rest.components().next())
-        .filter(|_| sessions.starts_with(data) && !workdir.starts_with(session_dir))
-    {
-        sessions.join(other.as_os_str())
-    } else if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
-        workdir.to_path_buf()
+    let owner = if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
+        workdir
     } else {
-        session_dir.to_path_buf()
+        session_dir
     };
-    relative_key(data, &owner)
+    relative_key(data, owner)
+}
+
+/// The dir of the session `H` whose tree `workdir` is inside, when that is
+/// another session than the one at `home_dir` (a T3 thread's home mapping,
+/// `sessions/<H>/home/<rel>`).
+fn mapped_owner(data: &Path, home_dir: &Path, workdir: &Path) -> Option<PathBuf> {
+    let session_dir = home_dir.parent()?;
+    let sessions = session_dir.parent()?;
+    if !sessions.starts_with(data) || workdir.starts_with(session_dir) {
+        return None;
+    }
+    let other = workdir.strip_prefix(sessions).ok()?.components().next()?;
+    match other {
+        Component::Normal(name) => Some(sessions.join(name)),
+        _ => None,
+    }
+}
+
+/// The identity `H`'s own processes run as: what [`own_session_files_as`]
+/// recorded in `H`'s owner marker when `H` started. `H` is keyed by its
+/// persistent workdir or its session dir, and only `H`'s own start knows
+/// which, so the thread reads the record instead of guessing the key. The
+/// marker sits in `H`'s session dir, which only the runtime writes.
+fn mapped_identity(owner_dir: &Path, range: UidRange) -> Result<Identity, RigError> {
+    let marker = owner_dir.join(OWNER_MARKER);
+    let refused = |why: &str| {
+        RigError::new(format!(
+            "{}: {why}; the home session must start before a thread maps its tree",
+            owner_dir.display()
+        ))
+    };
+    let stamp = std::fs::read_to_string(&marker).map_err(|_| refused("no owner marker"))?;
+    let (uid, gid) = stamp
+        .trim()
+        .split_once(':')
+        .and_then(|(u, g)| Some((u.parse::<u32>().ok()?, g.parse::<u32>().ok()?)))
+        .ok_or_else(|| refused("unreadable owner marker"))?;
+    if uid != gid || uid < range.base || uid - range.base >= range.count {
+        return Err(refused("owner marker outside the session uid range"));
+    }
+    Ok(Identity { uid, gid })
 }
 
 fn relative_key(data: &Path, path: &Path) -> Option<String> {
@@ -525,7 +555,13 @@ fn allocate_identity(
     let home = Path::new(home_dir);
     let data = data_dir_of(home_dir)
         .ok_or_else(|| RigError::new(format!("{home_dir} is not a session home")))?;
-    let key = owner_key(&data, home, Path::new(workdir_host_path))
+    let workdir = Path::new(workdir_host_path);
+    // A thread on another session's tree runs as that session's user, so
+    // nothing in that tree changes owner.
+    if let Some(owner_dir) = mapped_owner(&data, home, workdir) {
+        return mapped_identity(&owner_dir, range);
+    }
+    let key = owner_key(&data, home, workdir)
         .ok_or_else(|| RigError::new(format!("{home_dir} is not a session home")))?;
     let _guard = uid_map_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = data.join(UID_MAP);
@@ -653,7 +689,8 @@ pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), Ri
             roots.push(PathBuf::from(dir));
         }
         let workdir = Path::new(&fs.workdir_host_path);
-        if workdir.starts_with(&data) {
+        // Another session's tree (a home mapping) keeps its owner.
+        if workdir.starts_with(&data) && mapped_owner(&data, home, workdir).is_none() {
             roots.push(workdir.to_path_buf());
         }
     }
@@ -1995,15 +2032,28 @@ mod tests {
             base: 20000,
             count: 4,
         };
-        let (h_home, h_work) = session(data, "h");
-        let h = allocate_identity(&h_home, &h_work, range).unwrap();
+        // A home runs on its persistent workdir, so its uid is keyed by
+        // `workdirs/h`, not by its session dir.
+        let (h_home, _) = session(data, "h");
+        let h_work = data.join("workdirs/h");
+        std::fs::create_dir_all(&h_work).unwrap();
+        let h = allocate_identity(&h_home, &h_work.to_string_lossy(), range).unwrap();
         let (t_home, _) = session(data, "t");
         let mapped = format!("{h_home}/.t3/worktrees/p/t1");
+        // Before the home has started (no owner marker) a thread is refused.
+        assert!(allocate_identity(&t_home, &mapped, range).is_err());
+        std::fs::write(
+            data.join("sessions/h").join(OWNER_MARKER),
+            format!("{}:{}", h.uid, h.gid),
+        )
+        .unwrap();
         assert_eq!(allocate_identity(&t_home, &mapped, range).unwrap(), h);
-        assert_eq!(
-            owner_key(data, Path::new(&t_home), Path::new(&mapped)).as_deref(),
-            Some("sessions/h")
-        );
+        // The thread allocated nothing of its own.
+        let map = read_uid_map(&data.join(UID_MAP)).unwrap();
+        assert_eq!(map.len(), 1, "{map:?}");
+        // A marker naming a uid outside the range is not trusted.
+        std::fs::write(data.join("sessions/h").join(OWNER_MARKER), "0:0").unwrap();
+        assert!(allocate_identity(&t_home, &mapped, range).is_err());
         // Its own workdir stays its own.
         let (u_home, u_work) = session(data, "u");
         assert_ne!(allocate_identity(&u_home, &u_work, range).unwrap(), h);
