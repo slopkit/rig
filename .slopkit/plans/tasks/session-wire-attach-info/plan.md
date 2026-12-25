@@ -6,6 +6,7 @@ parent: session-wire-schema
 spec: janitor-session-wire-schema
 source_mr_iid: 174
 split_from_mr_iid: 174
+mr_iid: 211
 ---
 # Task: Attach and shell info come from one shared AttachInfo
 
