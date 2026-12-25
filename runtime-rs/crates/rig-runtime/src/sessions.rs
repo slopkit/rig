@@ -1565,7 +1565,7 @@ mod wire_pins {
             assert_eq!(body.guest_workdir.as_deref(), Some("/home/dev/project"));
             assert_eq!(body.env.as_ref().unwrap()["GITLAB_TOKEN"], "glpat-secret");
             assert_eq!(body.workspace.as_deref(), Some("/home/dev/project"));
-            assert_eq!(serde_json::to_value(&body.pull).unwrap(), json!("always"));
+            assert_eq!(serde_json::to_value(body.pull).unwrap(), json!("always"));
         }
     }
 
