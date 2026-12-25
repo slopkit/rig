@@ -14,6 +14,17 @@ include:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
       environment_url: https://rig-runtime.slopkit.dev
+  # The docs and help the shared oracle answers from (layers/ask), packed and
+  # published with each release.
+  - component: $CI_SERVER_FQDN/slopkit/smartass/snapshot@main
+    inputs:
+      stage: release
+      corpus: rig
+      package: ".#rig"
+      help_of: rig
+      website_project: slopkit/rig-website
+      version_from: RIG_RELEASE_VERSION
+      needs: [set-version]
   - project: "slopkit/agency"
     ref: "main"
     file: "/templates/gitlab-ci/agentic.yml"
@@ -85,6 +96,12 @@ variables:
         - .dockerignore
         - .gitlab-ci.yml
         - VERSION
+
+# set-version's rule: a snapshot is made exactly when a version is.
+smartass:snapshot:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *rig_code_changes
 
 # Rust compilation cache: mr boxington (`mbx`) restores compiler outputs from the
 # cache server on omega (`mbx-cache.techtailors.net`, nix-configs

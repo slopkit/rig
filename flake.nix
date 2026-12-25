@@ -269,6 +269,34 @@
               test "${builtins.concatStringsSep "," workspace.rig.layers.memory.compose}" = "memory-services,flue"
               touch "$out"
             '';
+          # `ask` starts in every session: with no token it must come up and offer
+          # nothing, or an agent is shown a tool that cannot answer.
+          bundled-ask-layer = pkgs.runCommand "rig-bundled-ask-layer"
+            {
+              nativeBuildInputs = workspace.rig.layers.ask.packages ++ [ pkgs.curl pkgs.jq ];
+              env = workspace.rig.layers.ask.services.ask.env // {
+                SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+              };
+            }
+            ''
+              export HOME="$TMPDIR"
+              ask-service & service=$!
+              mcp() {
+                curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://$ASK_LISTEN/mcp" \
+                  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+                  -H 'mcp-protocol-version: 2025-06-18' \
+                  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+              }
+              mcp | jq -e '.result.tools == []' >/dev/null
+              kill "$service"
+              wait "$service"
+
+              SMARTASS_TOKEN=unused SMARTASS_RUNTIME_URL=http://127.0.0.1:1 ask-service & service=$!
+              sleep 1
+              mcp | jq -e '.result.tools[0].inputSchema.properties.corpus.description | endswith("mem, pot, rig.")' >/dev/null
+              kill "$service"
+              touch "$out"
+            '';
           # The oracle keeps one corpus in its conversation, so a setting that
           # rewrites the prefix, drops the cache early or adds a model call
           # costs money without failing. The offline turns check the requests.
