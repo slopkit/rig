@@ -15,7 +15,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::acp_work::{connect_acp_work, AcpWorkClient};
-use crate::bwrap::{bwrap_enter_args, format_bwrap_spawn_hint, BwrapOpts};
+use crate::bwrap::{bwrap_enter_args, format_bwrap_spawn_hint, sandbox_command, BwrapOpts};
 use crate::log::runtime_log;
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
@@ -580,12 +580,8 @@ async fn start_each(
             .category(LogCategory::Service),
         );
 
-        let mut command = Command::new(&argv[0]);
-        if crate::bwrap::spawn_clears_env() {
-            command.env_clear();
-        }
+        let mut command = Command::from(sandbox_command(&argv)?);
         command
-            .args(&argv[1..])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());

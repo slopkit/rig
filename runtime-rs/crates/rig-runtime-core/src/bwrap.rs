@@ -123,6 +123,119 @@ pub fn spawn_clears_env() -> bool {
     !bwrap_keep_host_env()
 }
 
+/// The command that runs `argv`, a sandbox entry ([`bwrap_enter_args`]), with
+/// nothing of the runtime's environment and with its `--setenv` options out of
+/// sight. Those hold the session's secrets, and every user of the host can
+/// read a process's arguments, so bwrap gets them from memory (`--args FD`)
+/// and closes it.
+pub fn sandbox_command(argv: &[String]) -> Result<std::process::Command, RigError> {
+    use std::io::{Seek as _, Write as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = std::process::Command::new(&argv[0]);
+    if spawn_clears_env() {
+        command.env_clear();
+    }
+    let env = setenv_run(argv);
+    if env.is_empty() {
+        command.args(&argv[1..]);
+        return Ok(command);
+    }
+    // The values are a client's, and a NUL would end one and start an option of
+    // the sandbox's own.
+    if argv[env.clone()].iter().any(|arg| arg.contains('\0')) {
+        return Err(RigError::new(
+            "a session's environment cannot hold a NUL character",
+        ));
+    }
+    let failed =
+        |e: std::io::Error| RigError::new(format!("cannot hand the sandbox its environment: {e}"));
+    // SAFETY: the name is a C string; the descriptor is new and owned here.
+    let mut memory = unsafe {
+        let fd = libc::memfd_create(c"rig-sandbox-env".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(failed(std::io::Error::last_os_error()));
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    for arg in &argv[env.clone()] {
+        memory.write_all(arg.as_bytes()).map_err(failed)?;
+        memory.write_all(&[0]).map_err(failed)?;
+    }
+    memory.rewind().map_err(failed)?;
+    command
+        .args(&argv[1..env.start])
+        .args(["--args".to_string(), memory.as_raw_fd().to_string()])
+        .args(&argv[env.end..]);
+    // Close-on-exec is lifted in this child alone, so no process started at
+    // the same moment inherits another session's secrets. The closure owns the
+    // memory: it lives as long as the command.
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        command.pre_exec(
+            move || match libc::fcntl(memory.as_raw_fd(), libc::F_SETFD, 0) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            },
+        );
+    }
+    Ok(command)
+}
+
+/// Make the terminal behind `master` (a PTY's master side) the standard streams
+/// and the controlling terminal of `command`, in a session of its own.
+pub fn on_terminal(
+    command: &mut std::process::Command,
+    master: std::os::fd::RawFd,
+) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // By descriptor, not by its /dev/pts name.
+    // SAFETY: the descriptor is new and owned here.
+    let terminal = unsafe {
+        let fd = libc::ioctl(
+            master,
+            libc::TIOCGPTPEER as _,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    command
+        .stdin(terminal.try_clone()?)
+        .stdout(terminal.try_clone()?)
+        .stderr(terminal);
+    // SAFETY: setsid and ioctl are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // Without a controlling terminal a resize signals nobody and
+            // Ctrl-C interrupts nothing.
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Where the `--setenv NAME VALUE` options of a sandbox entry are: the builders
+/// write them in one run, before the command.
+fn setenv_run(argv: &[String]) -> std::ops::Range<usize> {
+    let Some(start) = argv.iter().position(|arg| arg == "--setenv") else {
+        return 0..0;
+    };
+    let mut end = start;
+    while argv.get(end).is_some_and(|arg| arg == "--setenv") && end + 3 <= argv.len() {
+        end += 3;
+    }
+    start..end
+}
+
 /// `RIG_BWRAP_KEEP_ENV=1` on a root runtime: refused, since it would hand the
 /// runtime's environment to bwrap's PID 1, which the session can read.
 fn refuse_kept_env_as_root() -> Result<(), RigError> {
@@ -1563,8 +1676,7 @@ mod tests {
         std::fs::rename(&worktree, &moved).unwrap();
         std::os::unix::fs::symlink(&secret, &worktree).unwrap();
 
-        let mut command = std::process::Command::new(&argv[0]);
-        command.args(&argv[1..]);
+        let mut command = sandbox_command(&argv).expect("command");
         held_dirs::inherit(&mut command, &argv);
         let out = command.output().expect("run bwrap");
         held_dirs::release(&argv);
@@ -1704,6 +1816,55 @@ mod tests {
             },
         );
         assert!(!shared.iter().any(|a| a == "--unshare-net"));
+    }
+
+    #[test]
+    fn a_sandbox_gets_its_environment_from_memory_not_from_its_arguments() {
+        // `sh` stands in for bwrap: it prints its arguments, then what the
+        // descriptor after `--args` holds.
+        let script = r#"printf '%s\n' "$@"; cat "/proc/self/fd/$3" | tr '\0' '\n'"#;
+        let argv: Vec<String> = [
+            "sh",
+            "-c",
+            script,
+            "bwrap",
+            "--clearenv", // before the environment
+            "--setenv",
+            "PATH",
+            "/bin",
+            "--setenv",
+            "API_KEY",
+            "s3cret\nline",
+            "agent",
+            "--setenv",
+            "is",
+            "the agent's",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut command = sandbox_command(&argv).unwrap();
+        // For `cat` and `tr`: the command starts from an empty environment.
+        command.env("PATH", std::env::var_os("PATH").unwrap());
+        let output = command.output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let fd = printed.lines().nth(2).unwrap();
+        fd.parse::<i32>().unwrap();
+        assert_eq!(
+            printed,
+            format!(
+                "--clearenv\n--args\n{fd}\nagent\n--setenv\nis\nthe agent's\n\
+                 --setenv\nPATH\n/bin\n--setenv\nAPI_KEY\ns3cret\nline\n"
+            )
+        );
+    }
+
+    #[test]
+    fn an_environment_value_cannot_add_sandbox_options() {
+        for (key, value) in [("K", "v\0--bind\0/\0/host"), ("K\0v\0--share-net", "v")] {
+            let argv = ["bwrap", "--setenv", key, value, "agent"].map(String::from);
+            let error = sandbox_command(&argv).unwrap_err();
+            assert!(error.message.contains("NUL"), "{}", error.message);
+        }
     }
 
     #[test]

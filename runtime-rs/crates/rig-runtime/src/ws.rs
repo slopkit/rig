@@ -377,12 +377,9 @@ pub(crate) fn enter_session(
 pub(crate) fn spawn_piped(
     argv: &[String],
 ) -> Result<tokio::process::Child, rig_core::core::error::RigError> {
-    let mut command = tokio::process::Command::new(&argv[0]);
-    if rig_runtime_core::bwrap::spawn_clears_env() {
-        command.env_clear();
-    }
+    let mut command =
+        tokio::process::Command::from(rig_runtime_core::bwrap::sandbox_command(argv)?);
     command
-        .args(&argv[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -646,8 +643,8 @@ impl PtyProcess {
     /// Spawn `argv` under a new `cols`×`rows` terminal, from `cwd` when it
     /// exists on this host.
     pub(crate) fn spawn(argv: &[String], cwd: &str, cols: u16, rows: u16) -> Result<Self, String> {
-        // portable-pty closes every inherited descriptor in the child, so a
-        // home-mapped workdir (bound by descriptor) cannot be entered here.
+        // Terminals do not enter a home-mapped workdir, which is bound by
+        // descriptor.
         if !rig_runtime_core::bwrap::held_dirs::in_argv(argv).is_empty() {
             rig_runtime_core::bwrap::held_dirs::release(argv);
             return Err(
@@ -664,16 +661,22 @@ impl PtyProcess {
                 pixel_height: 0,
             })
             .map_err(|e| e.to_string())?;
-        let mut command = portable_pty::CommandBuilder::new(&argv[0]);
-        if rig_runtime_core::bwrap::spawn_clears_env() {
-            command.env_clear();
+        // Not `slave.spawn_command`: it closes inherited descriptors, and the
+        // sandbox's environment comes in one.
+        let mut command =
+            rig_runtime_core::bwrap::sandbox_command(argv).map_err(|e| e.message.clone())?;
+        if std::path::Path::new(cwd).is_dir() {
+            command.current_dir(cwd);
         }
-        command.args(&argv[1..]);
-        command.cwd(cwd);
-        let child = pty
-            .slave
-            .spawn_command(command)
-            .map_err(|e| e.to_string())?;
+        let master = pty
+            .master
+            .as_raw_fd()
+            .ok_or("the terminal has no descriptor")?;
+        rig_runtime_core::bwrap::on_terminal(&mut command, master).map_err(|e| e.to_string())?;
+        let child = Box::new(command.spawn().map_err(|e| e.to_string())?);
+        // Its copies of the terminal: the reader sees the end only once every
+        // one is closed.
+        drop(command);
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
@@ -903,6 +906,44 @@ mod tests {
         assert_eq!(code, Some(7));
         assert_eq!(String::from_utf8_lossy(&out), "/home/dev/project\nout");
         assert_eq!(String::from_utf8_lossy(&err), "err");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_gets_its_environment_from_memory_and_is_a_real_terminal() {
+        // `sh` stands in for bwrap: it prints its arguments, what the
+        // descriptor after `--args` holds, its terminal and that size.
+        let script = r#"printf '%s\n' "$@"; cat "/proc/self/fd/$2" | tr '\0' '\n'
+            tty; stty size < /dev/tty; exit 7"#;
+        let path = std::env::var("PATH").unwrap();
+        let script = format!("PATH='{path}'; {script}");
+        let shell = std::env::split_paths(&path)
+            .map(|dir| dir.join("sh"))
+            .find(|sh| sh.is_file())
+            .unwrap();
+        let argv = [
+            &shell.to_string_lossy(),
+            "-c",
+            &script,
+            "bwrap",
+            "--setenv",
+            "API_KEY",
+            "s3cret",
+            "agent",
+        ]
+        .map(String::from);
+        let mut pty = PtyProcess::spawn(&argv, "/no/such/dir", 93, 31).unwrap();
+        let mut printed = Vec::new();
+        while let Some(bytes) = pty.output.recv().await {
+            printed.extend(bytes);
+        }
+        let printed = String::from_utf8(printed).unwrap().replace('\r', "");
+        let lines: Vec<&str> = printed.lines().collect();
+        assert_eq!(lines[0], "--args", "{printed}");
+        lines[1].parse::<i32>().unwrap();
+        assert_eq!(lines[2..6], ["agent", "--setenv", "API_KEY", "s3cret"]);
+        assert!(lines[6].starts_with("/dev/pts/"), "{printed}");
+        assert_eq!(lines[7], "31 93");
+        assert_eq!(pty.wait().await, 7);
     }
 
     #[test]

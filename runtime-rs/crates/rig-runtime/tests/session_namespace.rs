@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use rig_runtime_core::bwrap::{bwrap_enter_args, resolve_bwrap, BwrapOpts};
+use rig_runtime_core::bwrap::{bwrap_enter_args, resolve_bwrap, sandbox_command, BwrapOpts};
 use rig_runtime_core::session_ns;
 
 fn store_path(marker: &str, relative: &str) -> Option<String> {
@@ -86,6 +86,11 @@ impl Fixture {
         let workdir = session_dir.join("workdir");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&workdir).unwrap();
+        // Under a root runtime the session has a uid of its own.
+        for dir in [&home, &workdir] {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
         let argv = bwrap_enter_args(&BwrapOpts {
             root_store_path: self.root.clone(),
             home_dir: home.to_string_lossy().into_owned(),
@@ -98,8 +103,8 @@ impl Fixture {
             ..Default::default()
         })
         .expect("argv");
-        let out = Command::new(&argv[0])
-            .args(&argv[1..])
+        let out = sandbox_command(&argv)
+            .expect("command")
             // What a spawn site would leak if the helper did not clear it.
             .env("RIG_RUNTIME_TOKEN", "the-administrative-secret")
             .output()

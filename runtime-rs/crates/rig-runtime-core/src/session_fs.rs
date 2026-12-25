@@ -643,9 +643,7 @@ fn prepare_workdir(
                     &git_args,
                     &auth,
                 )?;
-                let mut cmd = Command::new(&argv[0]);
-                cmd.args(&argv[1..]).env_clear();
-                cmd
+                crate::bwrap::sandbox_command(&argv)?
             } else {
                 let mut cmd = Command::new("git");
                 cmd.args(clone_protocol_args(false))
