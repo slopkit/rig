@@ -49,6 +49,25 @@ in
                 default = "{{body}}";
                 description = "Mustache template over headers, query, payload, and raw body.";
               };
+              timestamp = lib.mkOption {
+                type = lib.types.nullOr (
+                  lib.types.submodule {
+                    options = {
+                      header = lib.mkOption {
+                        type = lib.types.str;
+                        description = "Header with the time of signing in Unix seconds. `message` must sign it.";
+                      };
+                      toleranceSeconds = lib.mkOption {
+                        type = lib.types.ints.positive;
+                        default = 300;
+                        description = "Largest accepted difference from the runtime's clock, in either direction.";
+                      };
+                    };
+                  }
+                );
+                default = null;
+                description = "Refuse a request signed too long ago. Unset accepts a signature of any age.";
+              };
             };
           }
         );

@@ -102,6 +102,14 @@ let
         header = p.auth.header;
         hmac = if p.auth.hmac == null then null else {
           inherit (p.auth.hmac) header algorithm prefix message;
+        } // lib.optionalAttrs (p.auth.hmac.timestamp != null) {
+          # An unsigned timestamp proves nothing: whoever replays the request
+          # would write a fresh one.
+          timestamp =
+            if lib.hasInfix "{{headers.${p.auth.hmac.timestamp.header}}}" p.auth.hmac.message then
+              { inherit (p.auth.hmac.timestamp) header toleranceSeconds; }
+            else
+              throw "triggerProvider '${p.id}': auth.hmac.message must contain {{headers.${p.auth.hmac.timestamp.header}}}, the timestamp header it checks.";
         };
       };
       routes = map (r: { inherit (r) path; }) p.routes;

@@ -366,6 +366,7 @@ fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSe
                 "KIT_WEBHOOK_TOKEN",
                 "SLACK_SIGNING_SECRET",
                 "GITHUB_WEBHOOK_SECRET",
+                "HECKLE_WEBHOOK_SECRET",
             ]
             .into_iter()
             .map(str::to_string)
