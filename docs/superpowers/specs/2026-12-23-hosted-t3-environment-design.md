@@ -132,6 +132,12 @@ administrative owner lends its home token nothing of the runner: such a
 token reaches and owns only the sessions it creates, under its own `jti`, so
 they are never the operator's tenant.
 
+Such a thread therefore has no model key unless the runner's
+`RIG_AGENT_RUNTIME_SECRETS` names the home token: `jwt:<homeTokenJti>|<repo>=NAMES`
+(its label holds spaces, so a `label:` key cannot). The hosted runtime grants
+the administrator's home `DEEPSEEK_API_KEY` this way and nothing else. A home
+owned by a JWT needs no line: its threads get that token's bag.
+
 On a root runtime the home has a network of its own, and the pod's
 `127.0.0.1:<runtime port>` is not reachable from it. There `RIG_RUNTIME_URL`
 is a loopback port inside the home's network namespace that the runtime
