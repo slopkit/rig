@@ -26,7 +26,7 @@
 //! bag goes into every session it creates, and is resealed whenever the token
 //! loads, prompts or binds one of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
@@ -64,7 +64,7 @@ use rig_runtime_core::store::SessionUsage;
 use rig_runtime_core::tokens::{scope, Token, TokenStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tower::ServiceExt;
 
 use crate::workdir_authority::{home_mapping, MappedWorkdir};
@@ -611,7 +611,7 @@ fn build_agent(
     // Sessions this connection follows live after `session/load`. The relay is
     // the only sender for those sessions on this connection, so a prompt the
     // same client sends does not duplicate every update.
-    let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let live_sessions = LiveSessions::default();
     let load_live = live_sessions.clone();
     let prompt_live = live_sessions.clone();
     let cancel_scope = scope.clone();
@@ -945,18 +945,23 @@ fn build_agent(
                 // those go to the connection that sent the prompt. Follow the
                 // session until this connection closes so a reloaded page
                 // streams again.
+                let (barrier, barriers) = mpsc::unbounded_channel();
                 let first_attach = {
                     let mut live = load_live.lock().expect("acp live sessions");
-                    live.insert(id)
+                    let first = !live.contains_key(&id);
+                    if first {
+                        live.insert(id, RelayBarrier(barrier));
+                    }
+                    first
                 };
                 if first_attach {
                     let relay = cx.clone();
                     // The transcript keeps the client's own session id, which
                     // may be the name it pinned.
                     let session_id = requested;
-                    cx.spawn(
-                        async move { relay_session_updates(relay, session_id, updates).await },
-                    )?;
+                    cx.spawn(async move {
+                        relay_session_updates(relay, session_id, updates, barriers).await
+                    })?;
                 }
                 Ok(())
             },
@@ -1622,6 +1627,24 @@ fn notification_for(session_id: &SessionId, update: &Value) -> Option<SessionNot
     Some(notification)
 }
 
+/// The sessions a connection follows, each with the way to wait for its relay.
+type LiveSessions = Arc<Mutex<HashMap<String, RelayBarrier>>>;
+
+/// A relay forwards on its own task, so a turn's last updates could go out
+/// behind the prompt's answer, where a client no longer expects them.
+#[derive(Clone)]
+struct RelayBarrier(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+impl RelayBarrier {
+    /// Wait until the relay sent every update pushed before this call, or ended.
+    async fn caught_up(&self) {
+        let (done, wait) = oneshot::channel();
+        if self.0.send(done).is_ok() {
+            let _ = wait.await;
+        }
+    }
+}
+
 /// Forward every update for one session to a connection that attached to it.
 ///
 /// The prompt that is still running after a page reload sends its chunks to the
@@ -1631,20 +1654,35 @@ async fn relay_session_updates(
     cx: ConnectionTo<Client>,
     session_id: SessionId,
     mut updates: broadcast::Receiver<Value>,
+    mut barriers: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
 ) -> Result<(), agent_client_protocol::Error> {
+    let send = |update: &Value| match notification_for(&session_id, update) {
+        Some(notification) => cx.send_notification(notification),
+        None => Ok(()),
+    };
     loop {
         tokio::select! {
             _ = cx.incoming_closed() => break,
             received = updates.recv() => match received {
                 Ok(update) => {
-                    if let Some(notification) = notification_for(&session_id, &update) {
-                        if cx.send_notification(notification).is_err() {
-                            break;
-                        }
+                    if send(&update).is_err() {
+                        break;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
+            },
+            Some(done) = barriers.recv() => {
+                loop {
+                    match updates.try_recv() {
+                        Ok(update) => {
+                            let _ = send(&update);
+                        }
+                        Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = done.send(());
             }
         }
     }
@@ -1733,7 +1771,7 @@ async fn run_prompt_turn(
     turn_id: String,
     responder: Responder<PromptResponse>,
     cancellation: RequestCancellation,
-    live_sessions: Arc<Mutex<HashSet<String>>>,
+    live_sessions: LiveSessions,
 ) -> Result<(), agent_client_protocol::Error> {
     // The runtime keys turns, transcripts, and cancellations by the session's
     // id. Notifications carry whatever id the client speaks, which may be the
@@ -1742,10 +1780,11 @@ async fn run_prompt_turn(
     let bridge = registry.bridge().clone();
     // A connection that loaded this session already forwards every update
     // through its relay; sending here too would duplicate each chunk.
-    let relayed = live_sessions
+    let relay = live_sessions
         .lock()
         .expect("acp live sessions")
-        .contains(&session_id);
+        .get(&session_id)
+        .cloned();
     // Subscribe before the turn is admitted so no update is missed.
     let mut updates = bridge.subscribe(&session_id);
     // Drop any stale queued updates; this turn's arrive through the live
@@ -1757,7 +1796,7 @@ async fn run_prompt_turn(
 
     let notification_session = client_session;
     let send_update = |update: Value| {
-        if relayed {
+        if relay.is_some() {
             return;
         }
         if update_turn_id(&update) != Some(turn_id.as_str()) {
@@ -1816,6 +1855,9 @@ async fn run_prompt_turn(
             Err(broadcast::error::TryRecvError::Lagged(_)) => {}
             Err(_) => updates_open = false,
         }
+    }
+    if let Some(relay) = &relay {
+        relay.caught_up().await;
     }
     // Keep the queued-update buffer from growing across a session's turns.
     let _ = bridge.drain_updates(&session_id);
@@ -2199,7 +2241,8 @@ mod tests {
         assert_eq!(history.len(), 1);
 
         let relay = tokio::spawn(Agent.builder().connect_with(transport, async move |cx| {
-            relay_session_updates(cx, SessionId::from("s1"), updates).await
+            let (_barrier, barriers) = mpsc::unbounded_channel();
+            relay_session_updates(cx, SessionId::from("s1"), updates, barriers).await
         }));
 
         // The running turn keeps producing chunks after the reload.
@@ -2231,6 +2274,58 @@ mod tests {
 
         drop(peer);
         let _ = relay.await;
+    }
+
+    #[tokio::test]
+    async fn a_relayed_turns_last_updates_go_out_before_its_answer() {
+        let (transport, mut peer) = Channel::duplex();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        let updates = bridge.subscribe("s1");
+        let chunk = |text: String| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            })
+        };
+        let connection = tokio::spawn(Agent.builder().connect_with(transport, async move |cx| {
+            let (barrier, barriers) = mpsc::unbounded_channel();
+            let barrier = RelayBarrier(barrier);
+            let id = SessionId::from("s1");
+            let relay = relay_session_updates(cx.clone(), id.clone(), updates, barriers);
+            // What a turn does as it ends: its last updates, then the answer.
+            let turn = async {
+                for n in 0..3 {
+                    bridge.push_update("s1", chunk(format!("update {n}")));
+                }
+                barrier.caught_up().await;
+                let answer = notification_for(&id, &chunk("answer".into())).expect("an update");
+                cx.send_notification(answer)
+            };
+            let (_, sent) = tokio::join!(relay, turn);
+            sent
+        }));
+
+        let mut texts = Vec::new();
+        while texts.len() < 4 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), peer.rx.next())
+                .await
+                .expect("a frame in time")
+                .expect("a transport frame");
+            let TransportFrame::Single(message) = frame else {
+                panic!("expected one message, got {frame:?}");
+            };
+            let message = serde_json::to_value(&message).expect("json");
+            texts.push(frame_text(&message).expect("chunk text").to_string());
+        }
+        assert_eq!(texts, ["update 0", "update 1", "update 2", "answer"]);
+
+        drop(peer);
+        let _ = connection.await;
+
+        // A relay that ended with its connection holds up no turn.
+        let (barrier, barriers) = mpsc::unbounded_channel();
+        drop(barriers);
+        RelayBarrier(barrier).caught_up().await;
     }
 
     fn upgrade_headers() -> HeaderMap {
@@ -2732,17 +2827,23 @@ mod tests {
         let state = test_state(dir.path());
         let asked = seed_session_as(&state, "oracle", Some("asked"));
         let fresh = seed_session_as(&state, "oracle", Some("fresh"));
-        let breakdown = json!({"inputTokens": 3, "outputTokens": 60, "cachedReadTokens": 900});
-        let bridge = state.registry.bridge();
-        bridge.push_update(&asked, json!({"sessionUpdate": "user_message_chunk"}));
-        let asked_at = bridge.transcript(&asked)[0].at.clone();
-        bridge.push_update(
-            &asked,
-            json!({
-                "sessionUpdate": "usage_update", "used": 963, "size": 1000000,
-                "_meta": {"usage": breakdown},
-            }),
-        );
+        // Straight to this runtime's store: the tests share one bridge, whose
+        // store is the last registry's.
+        let usage = json!({
+            "used": 963, "size": 1000000,
+            "breakdown": {"inputTokens": 3, "outputTokens": 60, "cachedReadTokens": 900},
+        });
+        let asked_at = "2026-12-25T13:11:21.153Z";
+        SessionStore::open(dir.path())
+            .expect("store")
+            .record_session_usage(
+                &asked,
+                &SessionUsage {
+                    usage: usage.clone(),
+                    last_request_at: asked_at.into(),
+                },
+            )
+            .expect("recorded");
 
         let mut wire = Wire::connect(state.registry.clone());
         wire.call("initialize", json!({"protocolVersion": 1})).await;
@@ -2758,10 +2859,7 @@ mod tests {
         };
         assert_eq!(
             meta(&asked),
-            json!({"rig": {
-                "usage": {"used": 963, "size": 1000000, "breakdown": breakdown},
-                "lastRequestAt": asked_at,
-            }})
+            json!({"rig": {"usage": usage, "lastRequestAt": asked_at}})
         );
         assert_eq!(meta(&fresh), Value::Null, "nothing reported yet");
     }
