@@ -158,9 +158,13 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
 ## Publish skips work it has already done
 
 - `rig publish` reuses `$XDG_CACHE_HOME/rig/nix-cache` and skips `nix copy` when the closure
-  is already there. It skips the cache upload and card rewrite when the remote `card.json`
+  is already there. It skips the cache upload and the new card when the remote `card.json`
   for the tag being published already carries this `storePath` (package-less: when that card
   exists).
+- An unchanged image still gets its page re-rendered from its stored card, so a page follows
+  the current renderer: the tag being published and the tag the home page links to, once per
+  run. For the linked tag only the HTML page is written, never its `card.json`. Pages of older
+  tags, and of images this workspace does not publish, stay as they were written.
 - The cache sync covers only the closure of the paths this publish copied, never the whole
   local cache: that directory keeps every image built on the machine, and walking it re-PUT
   thousands of unrelated narinfos per publish.

@@ -206,9 +206,12 @@ fn cache_metadata_file(rel: &str) -> bool {
 /// same closure is asked for several times. Recording each key with the local
 /// size that was ensured skips the probe; a file rewritten in the meantime (a
 /// repair) changes size and is uploaded again.
+///
+/// The same goes for the pages of an unchanged image, kept apart in `pages`.
 #[derive(Debug, Default)]
 pub(crate) struct SyncedCache {
     keys: Mutex<HashMap<String, u64>>,
+    pages: Mutex<HashSet<String>>,
 }
 
 impl SyncedCache {
@@ -218,6 +221,15 @@ impl SyncedCache {
 
     fn remember(&self, key: &str, size: u64) {
         self.lock().insert(key.to_string(), size);
+    }
+
+    /// Whether this run has not refreshed the page at `prefix` yet; asking
+    /// marks it.
+    pub(crate) fn first_refresh(&self, prefix: &str) -> bool {
+        self.pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(prefix.to_string())
     }
 
     /// Layer publishes run on their own threads; a thread that panicked while
@@ -307,8 +319,8 @@ pub(crate) fn push_paths_to_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::s3::S3Credentials;
-    use crate::registry::test_support::TempTree;
+
+    use crate::registry::test_support::{StubS3, TempTree};
 
     #[test]
     fn cache_metadata_is_compared_not_trusted() {
@@ -399,45 +411,7 @@ mod tests {
     /// tests cannot.
     #[test]
     fn sync_uploads_the_closure_once_and_replaces_only_what_differs() {
-        use std::sync::Arc;
-
-        use axum::body::Body;
-        use axum::extract::State;
-        use axum::http::{Method, StatusCode, Uri};
-        use axum::response::{IntoResponse, Response};
-        use axum::Router;
-
-        type Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-
-        async fn serve(
-            State(objects): State<Objects>,
-            method: Method,
-            uri: Uri,
-            body: axum::body::Bytes,
-        ) -> Response {
-            let path = uri.path().to_string();
-            match method {
-                Method::HEAD => match objects.lock().unwrap().get(&path) {
-                    Some(bytes) => Response::new(Body::from(bytes.clone())),
-                    None => StatusCode::NOT_FOUND.into_response(),
-                },
-                Method::PUT => {
-                    objects.lock().unwrap().insert(path, body.to_vec());
-                    StatusCode::OK.into_response()
-                }
-                _ => StatusCode::NOT_IMPLEMENTED.into_response(),
-            }
-        }
-
-        let objects: Objects = Objects::default();
-        let (address, server) = block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let app = Router::new().fallback(serve).with_state(objects.clone());
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            (address, server)
-        });
-
+        let s3 = StubS3::start();
         let cache = TempTree::new("sync-s3");
         let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -459,23 +433,10 @@ mod tests {
         );
         cache.write("nar/unrelated.nar.xz", "x");
 
-        let client = S3Client::new(
-            S3Credentials {
-                access_key_id: "key".to_string(),
-                secret_access_key: "secret".to_string(),
-                session_token: None,
-                region: None,
-                endpoint: None,
-            },
-            "repo",
-            "garage",
-            Some(format!("http://{address}")),
-        )
-        .unwrap();
         let store_paths = vec![format!("/nix/store/{root}-root")];
         let sync = |synced: &SyncedCache| {
             sync_binary_cache_to_s3(
-                &client,
+                &s3.client,
                 "https://repo.test",
                 cache.path(),
                 &store_paths,
@@ -488,7 +449,7 @@ mod tests {
         // info. The unrelated image in the same dir stays out of it.
         let synced = SyncedCache::default();
         assert_eq!(sync(&synced), (5, 0));
-        let keys: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        let keys: Vec<String> = s3.objects().keys().cloned().collect();
         assert_eq!(keys.len(), 5);
         assert!(keys.iter().all(|key| !key.contains(unrelated)));
 
@@ -507,13 +468,9 @@ mod tests {
         assert_eq!(sync(&SyncedCache::default()), (1, 4));
 
         // A NAR lost from the remote comes back without a narinfo PUT.
-        objects
-            .lock()
-            .unwrap()
+        s3.objects()
             .retain(|key, _| !key.ends_with("nar/dep.nar.xz"));
         assert_eq!(sync(&SyncedCache::default()), (1, 4));
-
-        server.abort();
     }
 
     #[test]

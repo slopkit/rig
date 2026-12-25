@@ -51,7 +51,7 @@ source "$root/scripts/lib/rust-toolchain.sh"
 # The command is for the inner shell: nothing in it expands here.
 # shellcheck disable=SC2016
 # A subshell: rust_shell execs nix, which would drop the EXIT trap.
-(rust_shell "" "pkgs.gcc" bash -c '
+(rust_shell "" "pkgs.gcc pkgs.bun" bash -c '
   set -euo pipefail
   rustc -V
   cargo -V
