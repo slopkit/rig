@@ -73,7 +73,7 @@ let
           p.models;
       })
       m.providers;
-  };
+  } // lib.filterAttrs (_: v: v != null) { inherit (m) effort cacheLifetime; };
 
   # Export a trigger provider without secret values. `auth.env` is the
   # secretspec key NAME only — never a value — so it is safe to ship.
@@ -401,7 +401,7 @@ rec {
         services = collectServices layersExport compose cfg.services;
         skills = collectSkills layersExport compose;
         hooks = collectHooks layersExport compose;
-        models = collectModels layersExport compose;
+        models = collectModels layersExport compose (exportModels cfg.models);
         disableNativeTools =
           collectDisableNativeTools layersExport compose cfg.disableNativeTools;
         keepPaths = lib.unique (lib.concatMap
@@ -421,6 +421,7 @@ rec {
                 if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; links = { }; copies = { }; initCapture = [ ]; }
                 else generator {
                   inherit lib hooks models tools disableNativeTools;
+                  inherit (cfg) conversation;
                 };
               textFiles = lib.mapAttrsToList
                 (path: content: {
