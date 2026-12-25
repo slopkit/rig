@@ -1448,19 +1448,23 @@ mod tests {
         let link = home.join(".t3/link");
         assert_eq!(check("/home/agent/.t3/link", &link), None);
         assert!(held_dirs::open_mapped(&link.to_string_lossy(), &own).is_err());
-        let err = bwrap_enter_args(&BwrapOpts {
-            home_dir: own.clone(),
-            workdir_host_path: link.to_string_lossy().into_owned(),
-            guest_workdir: Some("/home/agent/.t3/link".into()),
-            command: vec!["/bin/true".into()],
-            ..Default::default()
-        })
-        .expect_err("a link in the mapping");
-        assert!(
-            err.message.contains("without following a link"),
-            "{}",
-            err.message
-        );
+        // Building the argv resolves bwrap first; without one (CI's test
+        // runner) it fails on that instead of on the link.
+        if resolve_bwrap().is_ok() {
+            let err = bwrap_enter_args(&BwrapOpts {
+                home_dir: own.clone(),
+                workdir_host_path: link.to_string_lossy().into_owned(),
+                guest_workdir: Some("/home/agent/.t3/link".into()),
+                command: vec!["/bin/true".into()],
+                ..Default::default()
+            })
+            .expect_err("a link in the mapping");
+            assert!(
+                err.message.contains("without following a link"),
+                "{}",
+                err.message
+            );
+        }
         // The default layout is unaffected.
         assert_eq!(guest_workdir_error_for(GUEST_WORKDIR, "/any", &own), None);
     }
