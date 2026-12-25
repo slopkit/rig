@@ -103,6 +103,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- A T3 thread on a project under the home's `~/workdir` starts. `~/workdir` is a mount of the home session's persistent workdir, but the home mapping looked for the project in the home on disk and answered `cwd /home/agent/workdir/<project> does not exist in the home session`; a thread on `~/workdir` itself worked in an empty directory nobody else sees. Both now bind the home's workdir, and the thread runs as the home's session user there too.
 - An ACP client that loaded a session gets a turn's last updates before the answer to its `session/prompt`, not after it.
 - Two clients that create a session of the same name at the same moment: the second one gets `session name '…' already exists` (HTTP 409), not the database's `UNIQUE constraint failed` (500).
 - A session's secrets no longer show in the arguments of its `bwrap` processes, which every user of the host can read. The runtime hands the sandbox its environment through memory (`--args`). This covers services, harness runs, MCP servers, trigger handlers, `exec`, terminals (`rig attach`, `rig shell`, SSH), workspace evaluation and a root runtime's `git clone`. A sandbox also inherits none of the runtime's other descriptors: an exec could get hold of the terminal of another session that was being opened at that moment.

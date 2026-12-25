@@ -454,12 +454,26 @@ pub fn identity_at(home_dir: &str, workdir_host_path: &str) -> Result<Option<Ide
 /// session's dir is [`mapped_owner`]'s case and has no key of its own.
 fn owner_key(data: &Path, home_dir: &Path, workdir: &Path) -> Option<String> {
     let session_dir = home_dir.parent()?;
-    let owner = if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
+    let shared = shared_workdir(data, workdir);
+    let owner = if let Some(shared) = &shared {
+        shared
+    } else if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
         workdir
     } else {
         session_dir
     };
     relative_key(data, owner)
+}
+
+/// The persistent workdir (`workdirs/<name>`) `workdir` is or lies in. A T3
+/// thread on a project below its home's `~/workdir` works inside the home's
+/// persistent workdir, so it shares the uid that workdir has.
+fn shared_workdir(data: &Path, workdir: &Path) -> Option<PathBuf> {
+    let root = data.join("workdirs");
+    match workdir.strip_prefix(&root).ok()?.components().next()? {
+        Component::Normal(name) => Some(root.join(name)),
+        _ => None,
+    }
 }
 
 /// The dir of the session `H` whose tree `workdir` is inside, when that is
@@ -689,8 +703,11 @@ pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), Ri
             roots.push(PathBuf::from(dir));
         }
         let workdir = Path::new(&fs.workdir_host_path);
-        // Another session's tree (a home mapping) keeps its owner.
-        if workdir.starts_with(&data) && mapped_owner(&data, home, workdir).is_none() {
+        // Another session's tree (a home mapping, in its home or below its
+        // persistent workdir) keeps its owner.
+        let foreign = mapped_owner(&data, home, workdir).is_some()
+            || shared_workdir(&data, workdir).is_some_and(|shared| shared != workdir);
+        if workdir.starts_with(&data) && !foreign {
             roots.push(workdir.to_path_buf());
         }
     }
@@ -2057,6 +2074,39 @@ mod tests {
         // Its own workdir stays its own.
         let (u_home, u_work) = session(data, "u");
         assert_ne!(allocate_identity(&u_home, &u_work, range).unwrap(), h);
+    }
+
+    /// A thread on a project below the home's `~/workdir` runs as the home's
+    /// user too: both are keyed by the persistent workdir.
+    #[test]
+    fn a_project_below_a_persistent_workdir_shares_its_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let range = UidRange {
+            base: 20000,
+            count: 4,
+        };
+        let (h_home, _) = session(data, "h");
+        let h_work = data.join("workdirs/h");
+        std::fs::create_dir_all(h_work.join("p/q")).unwrap();
+        let h = allocate_identity(&h_home, &h_work.to_string_lossy(), range).unwrap();
+        let (t_home, _) = session(data, "t");
+        for project in ["p", "p/q"] {
+            let project = h_work.join(project);
+            assert_eq!(
+                allocate_identity(&t_home, &project.to_string_lossy(), range).unwrap(),
+                h
+            );
+        }
+        let map = read_uid_map(&data.join(UID_MAP)).unwrap();
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["workdirs/h"]);
+        // Another persistent workdir is another user.
+        let other = data.join("workdirs/h2/p");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_ne!(
+            allocate_identity(&t_home, &other.to_string_lossy(), range).unwrap(),
+            h
+        );
     }
 
     #[test]

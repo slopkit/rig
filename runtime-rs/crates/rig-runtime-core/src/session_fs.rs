@@ -877,7 +877,8 @@ pub struct PrepareInput {
 /// `None`: it must be a home mapping ([`crate::bwrap::home_workdir_error`]),
 /// and its first component under `/home/agent` must not be an entry of the
 /// session's materialized home, so the mount never hides `.config`, `.claude`
-/// or another file the harness brought.
+/// or another file the harness brought. `workdir` is the exception: a mount
+/// covers it in every layout.
 pub fn home_mapping_error(guest: &str, workdir_host_path: &str, home: &Path) -> Option<String> {
     if let Some(reason) =
         crate::bwrap::home_workdir_error(guest, workdir_host_path, &home.to_string_lossy())
@@ -891,6 +892,9 @@ pub fn home_mapping_error(guest: &str, workdir_host_path: &str, home: &Path) -> 
     }
     let rel = guest.strip_prefix(&format!("{}/", crate::bwrap::GUEST_HOME))?;
     let first = rel.split('/').next().unwrap_or_default();
+    if first == "workdir" {
+        return None;
+    }
     // Anything there but a missing entry (a file, a directory, a link) is
     // the harness's and stays visible.
     let taken = match crate::beneath::Root::open(home) {
