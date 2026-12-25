@@ -9,6 +9,7 @@ import { test } from "node:test";
 import {
   loadProviderConfigs,
   modelFromConfig,
+  ratesAt,
   providerFromConfig,
   registerProviders,
 } from "../src/providers.mjs";
@@ -96,4 +97,29 @@ test("a declared context window reaches the Pi model; anything else is unknown",
   assert.equal(model(0), 0);
   assert.equal(model(-5), 0);
   assert.equal(model("128000"), 0);
+});
+
+test("a declared price reaches the Pi model; none records nothing", () => {
+  const priced = modelFromConfig("p", "m", "M", "u", 0, { input: 0.15, output: 0.6, cacheRead: 0.003 });
+  assert.deepEqual(priced.cost, { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0 });
+  assert.deepEqual(modelFromConfig("p", "m", "M", "u", 0).cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  // Pi spreads the model per request; the copy keeps the rates of that moment.
+  assert.deepEqual({ ...priced }.cost, priced.cost);
+});
+
+test("the peak price applies in its UTC hours on its days, and nowhere else", () => {
+  const deepseek = {
+    input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15,
+    peak: { hours: ["01:00-04:00", "06:00-10:00"], days: [1, 2, 3, 4, 5], input: 0.3, output: 1.2, cacheRead: 0.006 },
+  };
+  const at = (iso) => ratesAt(deepseek, new Date(iso));
+  // Friday 2026-12-25.
+  assert.deepEqual(at("2026-12-25T06:00:00Z"), { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0.15 });
+  assert.equal(at("2026-12-25T09:59:00Z").input, 0.3);
+  assert.equal(at("2026-12-25T10:00:00Z").input, 0.15);
+  assert.equal(at("2026-12-25T04:00:00Z").input, 0.15);
+  assert.equal(at("2026-12-25T02:30:00Z").output, 1.2);
+  // Saturday: off-peak all day.
+  assert.equal(at("2026-12-26T07:00:00Z").input, 0.15);
+  assert.equal(ratesAt({ input: -1, output: "x" }).input, 0);
 });

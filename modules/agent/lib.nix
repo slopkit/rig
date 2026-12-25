@@ -57,6 +57,14 @@ let
     (builtins.fromJSON (builtins.readFile ./model-windows.json))
     [ "_about" ];
 
+  # A model's price, as the Flue service reads it: nulls (an unset peak, or a
+  # peak price that keeps the base one) are left out.
+  exportCost = c:
+    lib.filterAttrs (_: v: v != null) (builtins.removeAttrs c [ "peak" ])
+    // lib.optionalAttrs (c.peak != null) {
+      peak = lib.filterAttrs (_: v: v != null) c.peak;
+    };
+
   exportModels = m: {
     default = m.default;
     providers = lib.mapAttrs
@@ -69,7 +77,8 @@ let
               window = if md.contextWindow != null then md.contextWindow else known;
             in
             { inherit (md) name; }
-            // lib.optionalAttrs (window != null) { contextWindow = window; })
+            // lib.optionalAttrs (window != null) { contextWindow = window; }
+            // lib.optionalAttrs (md.cost != null) { cost = exportCost md.cost; })
           p.models;
       })
       m.providers;
