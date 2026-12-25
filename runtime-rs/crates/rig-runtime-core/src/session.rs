@@ -132,6 +132,10 @@ pub struct SessionLifecycle {
     pub recycle_after_ms: u64,
     #[serde(default)]
     pub keep_paths: Vec<String>,
+    /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
+    /// home is the user's workspace, such as `t3-env`'s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent_home: bool,
 }
 
 /// How an ACP client picks a session's agent: the `model` config option.
@@ -210,6 +214,17 @@ pub struct SessionRecord {
     /// ([`crate::session_origin::session_tenants`]). Not a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_key: Option<String>,
+    /// A `t3-env` home session's home token: the JWT its exec and shell
+    /// entries get as `RIG_RUNTIME_TOKEN`. Like `env`, never serialized; the
+    /// store keeps it sealed to the runner key (`homeTokenSealed`).
+    #[serde(skip_serializing)]
+    pub home_token: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub home_token_sealed: Option<String>,
+    /// That token's `jti`: not a secret. The home token never enters this
+    /// session itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_token_jti: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,6 +607,7 @@ mod tests {
                 idle_timeout_ms: 900000,
                 recycle_after_ms: 82800000,
                 keep_paths: vec!["~/.local/share/opencode".into()],
+                persistent_home: false,
             }),
             ..Default::default()
         };

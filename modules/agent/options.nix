@@ -78,14 +78,19 @@ in
 
     lifecycle = {
       idleTimeoutMs = lib.mkOption {
-        type = lib.types.ints.positive;
+        type = lib.types.ints.unsigned;
         default = 900000;
-        description = "Archive an idle session after this many milliseconds without a turn.";
+        description = "Archive an idle session after this many milliseconds without a turn. 0 never archives it.";
       };
       recycleAfterMs = lib.mkOption {
-        type = lib.types.ints.positive;
+        type = lib.types.ints.unsigned;
         default = 82800000;
-        description = "Recycle an archived session after this many milliseconds parked.";
+        description = "Recycle an archived session after this many milliseconds parked. 0 never recycles it.";
+      };
+      persistentHome = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace, such as t3-env's.";
       };
       keepPaths = lib.mkOption {
         type = lib.types.listOf lib.types.str;

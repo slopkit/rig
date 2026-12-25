@@ -66,6 +66,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 use tower::ServiceExt;
 
+use crate::workdir_authority::{home_mapping, MappedWorkdir};
 use crate::AppState;
 
 /// WebSocket subprotocol carrying a session token: `rig.acp.token.<token>`.
@@ -681,8 +682,20 @@ fn build_agent(
                 }
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
-                let (workdir, cwd) = session_target(&req, &rig)?;
-                if matches!(workdir, Some(WorkdirSpec::Host { .. })) {
+                // A thread of a T3 home works on the home's worktree; an
+                // explicit `_meta.rig.workdir` keeps its own meaning.
+                let mapped = match (caller.as_ref(), rig.workdir.is_none()) {
+                    (Some(token), true) => {
+                        home_mapping(token, &registry, &req.cwd.to_string_lossy())
+                            .map_err(invalid_params)?
+                    }
+                    _ => None,
+                };
+                let (workdir, cwd) = session_target(&req, &rig, mapped.as_ref())?;
+                // The mapping is the runtime's own `host` workdir: a holder's
+                // home, which it already owns. Any other needs the authority
+                // main's rule asks for.
+                if mapped.is_none() && matches!(workdir, Some(WorkdirSpec::Host { .. })) {
                     let administrative = caller.as_ref().is_none_or(Token::is_administrative);
                     if let Some(reason) =
                         rig_runtime_core::session_ns::host_workdir_refusal(administrative)
@@ -1375,10 +1388,21 @@ async fn watch_session_fs(
 /// machine, or whatever `_meta.rig.workdir` names. Checked at `session/new`
 /// whether or not an agent comes with it, so a mistake fails there instead of
 /// at the first turn.
+///
+/// A home mapping (`mapped`, [`home_mapping`]) puts the files in the home
+/// session's worktree. Who may ask for any other `host` workdir is the
+/// caller's check (`session_ns::host_workdir_refusal`).
 fn session_target(
     req: &NewSessionRequest,
     rig: &RigMeta,
+    mapped: Option<&MappedWorkdir>,
 ) -> Result<(Option<WorkdirSpec>, String), agent_client_protocol::Error> {
+    if let Some(mapped) = mapped {
+        let workdir = WorkdirSpec::Host {
+            path: mapped.host_path.clone(),
+        };
+        return Ok((Some(workdir), req.cwd.to_string_lossy().into_owned()));
+    }
     if let Some(reason) = rig_runtime_core::bwrap::guest_workdir_error(&req.cwd.to_string_lossy()) {
         return Err(invalid_params(reason));
     }
@@ -1654,6 +1678,11 @@ fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
             "context": redact_secrets(&context),
         }),
     );
+    // Git runs on the workdir by path; a home mapping's is the home's to
+    // change, and T3 shows its own worktree's status.
+    if fs.is_home_mapped() {
+        return;
+    }
     let workdir = std::path::Path::new(&fs.workdir_host_path);
     let user = rig_runtime_core::session_ns::session_identity(fs)
         .ok()
@@ -1922,7 +1951,7 @@ mod tests {
     fn session_new_without_an_agent_still_checks_where_the_files_go() {
         // An unbound session starts nothing, but a cwd it could never bind
         // fails at `session/new`, not when the agent is picked.
-        let err = session_target(&new_request("/home/dev/missing"), &RigMeta::default())
+        let err = session_target(&new_request("/home/dev/missing"), &RigMeta::default(), None)
             .expect_err("missing cwd");
         assert!(format!("{err:?}").contains("_meta.rig.workdir"));
     }
@@ -1935,9 +1964,12 @@ mod tests {
         let cwd =
             std::path::Path::new(&home).join(format!("rig-acp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&cwd).expect("project dir");
-        let (workdir, guest) =
-            session_target(&new_request(&cwd.to_string_lossy()), &RigMeta::default())
-                .expect("target");
+        let (workdir, guest) = session_target(
+            &new_request(&cwd.to_string_lossy()),
+            &RigMeta::default(),
+            None,
+        )
+        .expect("target");
         let spec = new_session_spec(
             "deepwriter".to_string(),
             "nix".to_string(),
@@ -1968,16 +2000,45 @@ mod tests {
             name: None,
         };
         let (workdir, guest) =
-            session_target(&new_request("/home/dev/project"), &rig).expect("target");
+            session_target(&new_request("/home/dev/project"), &rig, None).expect("target");
         assert_eq!(guest, "/home/dev/project");
         assert!(matches!(workdir, Some(WorkdirSpec::Persistent { .. })));
     }
 
     #[test]
     fn session_new_refuses_a_guest_path_the_sandbox_needs() {
-        let err =
-            session_target(&new_request("/etc"), &RigMeta::default()).expect_err("reserved path");
+        let err = session_target(&new_request("/etc"), &RigMeta::default(), None)
+            .expect_err("reserved path");
         assert!(format!("{err:?}").contains("guest workdir"));
+    }
+
+    #[test]
+    fn a_home_mapping_binds_the_home_worktree_at_the_cwd() {
+        let mapped = MappedWorkdir {
+            home_session: "h1".to_string(),
+            host_path: "/data/sessions/h1/home/.t3/worktrees/p/t1".to_string(),
+        };
+        let (workdir, guest) = session_target(
+            &new_request("/home/agent/.t3/worktrees/p/t1"),
+            &RigMeta::default(),
+            Some(&mapped),
+        )
+        .expect("mapped");
+        assert_eq!(guest, "/home/agent/.t3/worktrees/p/t1");
+        assert_eq!(
+            workdir,
+            Some(WorkdirSpec::Host {
+                path: mapped.host_path.clone()
+            })
+        );
+        // Without the mapping the same cwd is the agent home, refused.
+        let err = session_target(
+            &new_request("/home/agent/.t3/worktrees/p/t1"),
+            &RigMeta::default(),
+            None,
+        )
+        .expect_err("inside the home");
+        assert!(format!("{err:?}").contains("agent home"), "{err:?}");
     }
 
     #[test]

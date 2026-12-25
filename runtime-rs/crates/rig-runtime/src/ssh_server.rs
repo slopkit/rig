@@ -14,8 +14,13 @@
 //!   id or name, else an agent the runner knows, which gets a session named
 //!   after it the way `rig run <agent>` does. `rig` (or no name) addresses the
 //!   runner itself and only answers with usage.
-//! - `direct-tcpip` connects to a loopback port. Sessions have no network
-//!   namespace yet, so that is the host's loopback.
+//! - `direct-tcpip` connects to a loopback port of the addressed session: its
+//!   own network's on a root runtime, and on a runtime that shares its
+//!   network with sessions only a port the session's processes listen on.
+//! - The username `t3` addresses the caller's `t3-env` home session
+//!   ([`rig_runtime_core::t3`]), created on the first login. An exec there
+//!   that carries T3's launcher script fills the runner's T3 server cache
+//!   first ([`rig_runtime_core::t3::cache`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -27,11 +32,13 @@ use axum::middleware::{self, Next};
 use axum::Router;
 use futures_util::future::BoxFuture;
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
+use rig_runtime_core::t3;
 use rig_runtime_core::tokens::{scope, Token};
 use russh::server::{Auth, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelWriteHalf};
 use tokio::sync::mpsc;
 
+use crate::session_listeners;
 use crate::ws::{self, PtyProcess};
 use crate::AppState;
 
@@ -40,6 +47,10 @@ pub(crate) const API_SUBSYSTEM: &str = "rig-api";
 
 /// Usernames that address the runner rather than a session.
 const RUNNER_USERS: [&str; 2] = ["", "rig"];
+
+/// How long a T3 server cache fill may hold an exec channel. The launcher
+/// allows 900 s for an archive launch.
+const T3_FILL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a channel waits for a `creating` session to settle.
 const SETTLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
@@ -59,6 +70,11 @@ pub(crate) struct Options {
     /// The shell inside the session root (`RIG_ATTACH_SHELL`, else `/bin/bash`).
     shell: String,
     agents: AgentLookup,
+    serves: ServesLookup,
+    /// The agent a `t3` login's home session runs: `RIG_T3_AGENT`, else
+    /// `t3-env`. Resolved by name, not through the ACP catalog, which leaves
+    /// it out of the editor's model picker.
+    home_agent: String,
 }
 
 impl Options {
@@ -66,9 +82,18 @@ impl Options {
         Self {
             shell: ws::session_shell(),
             agents: Arc::new(|state, name| Box::pin(async move { catalog_agent(&state, &name) })),
+            serves: Arc::new(session_listeners::session_serves),
+            home_agent: rig_core::core::env::var("RIG_T3_AGENT")
+                .ok()
+                .filter(|agent| !agent.is_empty())
+                .unwrap_or_else(|| t3::AGENT.to_string()),
         }
     }
 }
+
+/// Whether the session with this home listens for a loopback address and
+/// port ([`session_listeners::session_serves`]). Blocking: it reads `/proc`.
+type ServesLookup = Arc<dyn Fn(&str, IpAddr, u16) -> bool + Send + Sync>;
 
 /// The agent of the runner's ACP catalog (the agents an editor's model
 /// picker offers) that `name` names, by its name or its ref.
@@ -219,21 +244,63 @@ impl Connection {
         Ok(())
     }
 
-    /// A forward reaches what a command in the session could reach, so it
-    /// takes the same authority ([`ws::may_enter`]). Without a session in the
-    /// username only the administrative token forwards.
-    fn may_forward(&self, token: &Token) -> bool {
-        if token.is_administrative() {
-            return true;
-        }
+    /// A forward takes the authority of a command in the session
+    /// ([`ws::may_enter`]). Without a session in the username only the
+    /// administrative token forwards, to the runtime's own loopback.
+    fn may_forward(&self, token: &Token) -> Forward {
+        let admin = token.is_administrative();
+        let fallback = if admin {
+            Forward::Runtime
+        } else {
+            Forward::Refused
+        };
         if RUNNER_USERS.contains(&self.user.as_str()) {
-            return false;
+            return fallback;
         }
-        match addressed(&self.state, &self.user) {
-            Ok(Some(session)) => ws::may_enter(token, &session),
-            _ => false,
+        let Some(name) = target(&self.user, token) else {
+            return fallback;
+        };
+        match addressed(&self.state, &name) {
+            Ok(Some(session)) if admin => Forward::Session {
+                session: Box::new(session),
+                served_only: false,
+            },
+            Ok(Some(session)) if ws::may_enter(token, &session) => Forward::Session {
+                session: Box::new(session),
+                // A session with a network of its own has a loopback of its
+                // own; on a shared one the port must be this session's.
+                served_only: !rig_runtime_core::session_net::enabled(),
+            },
+            Ok(None) => fallback,
+            _ => Forward::Refused,
         }
     }
+}
+
+/// Where a forward may go.
+enum Forward {
+    /// The runtime's own loopback: the administrative token naming no session.
+    Runtime,
+    /// The loopback `session` sees. With `served_only` (sessions share the
+    /// runtime's network, a runtime that is not root), only the ports the
+    /// session's own processes listen on
+    /// ([`session_listeners::session_serves`]): another holder's server on the
+    /// shared loopback is not this session's.
+    Session {
+        session: Box<SessionRecord>,
+        served_only: bool,
+    },
+    Refused,
+}
+
+/// The session name `user` addresses for `token`: the user itself, or for
+/// `t3` the token's home ([`t3::home_name`]). `None` when a `t3` login has
+/// no home (a session-bound token).
+fn target(user: &str, token: &Token) -> Option<String> {
+    if user != t3::LOGIN_USER {
+        return Some(user.to_string());
+    }
+    token.owner_id().map(|owner| t3::home_name(&owner))
 }
 
 /// The session `user` names, by id or name. One that has no agent yet
@@ -419,20 +486,46 @@ impl Handler for Connection {
             );
             return Ok(false);
         };
-        if !self.may_forward(&token) {
-            tracing::info!(
-                "ssh: refused a forward to {host_to_connect}:{port_to_connect} as {}: not permitted",
-                self.user
-            );
-            return Ok(false);
-        }
+        let session = match self.may_forward(&token) {
+            Forward::Runtime => None,
+            Forward::Session {
+                session,
+                served_only,
+            } => {
+                if served_only {
+                    let serves = self.options.serves.clone();
+                    let home = session
+                        .fs
+                        .as_ref()
+                        .map(|fs| fs.home_dir.clone())
+                        .unwrap_or_default();
+                    let served = tokio::task::spawn_blocking(move || serves(&home, ip, port))
+                        .await
+                        .unwrap_or(false);
+                    if !served {
+                        // The client sees only "administratively prohibited":
+                        // russh sends its own reason when the handler declines.
+                        tracing::info!(
+                            "ssh: refused a forward to {host_to_connect}:{port_to_connect} as {}: \
+                             port {port} is not served by this session",
+                            self.user
+                        );
+                        return Ok(false);
+                    }
+                }
+                Some(*session)
+            }
+            Forward::Refused => {
+                tracing::info!(
+                    "ssh: refused a forward to {host_to_connect}:{port_to_connect} as {}: not permitted",
+                    self.user
+                );
+                return Ok(false);
+            }
+        };
         // The forward lands in the addressed session's network: its loopback
         // is the session's, not the runtime's. Only an operator token that
         // names no session reaches the runtime's own.
-        let session = addressed(&self.state, &self.user).ok().flatten();
-        if session.is_none() && !token.is_administrative() {
-            return Ok(false);
-        }
         let stream = rig_runtime_core::session_net::connect(
             session.as_ref().map(|session| session.id.as_str()),
             std::net::SocketAddr::new(ip, port),
@@ -598,6 +691,9 @@ impl Job {
         if RUNNER_USERS.contains(&self.user.as_str()) {
             return Err(Refusal::usage(None));
         }
+        if self.user == t3::LOGIN_USER {
+            return self.home(write).await;
+        }
         match addressed(&self.state, &self.user).map_err(Refusal::failed)? {
             Some(session) => {
                 self.authorize(&session)?;
@@ -618,6 +714,47 @@ impl Job {
             }
             None => {
                 let session = self.create(write).await?;
+                self.ready(session, write).await
+            }
+        }
+    }
+
+    /// The caller's `t3-env` home session (`t3-<owner>`), created as an
+    /// agent login creates its session when it does not exist yet.
+    async fn home(&self, write: &Writer) -> Result<SessionRecord, Refusal> {
+        let Some(owner) = self.token.owner_id() else {
+            return Err(Refusal::failed(
+                "permission denied: this key's token is bound to one session and cannot own \
+                 a T3 home; bind the key to a runner token (`rig runner add`)",
+            ));
+        };
+        let agent = self.options.home_agent.clone();
+        if !self.token.admits_agent(t3::AGENT) || !self.token.admits_agent(&agent) {
+            return Err(Refusal::failed(format!(
+                "permission denied: this token's `agents` claim does not name {}, so it \
+                 cannot open a T3 home",
+                t3::AGENT
+            )));
+        }
+        let name = t3::home_name(&owner);
+        match addressed(&self.state, &name).map_err(Refusal::failed)? {
+            Some(session) => {
+                self.authorize(&session)?;
+                if let Err(err) =
+                    self.state
+                        .registry
+                        .reseal_from(&self.state.tokens, &self.token, &session.id)
+                {
+                    tracing::warn!(
+                        "session {}: cannot reseal its token bag: {}",
+                        session.id,
+                        err.message
+                    );
+                }
+                self.ready(session, write).await
+            }
+            None => {
+                let session = self.create_as(write, agent, name).await?;
                 self.ready(session, write).await
             }
         }
@@ -648,6 +785,16 @@ impl Job {
         let Some(agent) = (self.options.agents)(self.state.clone(), self.user.clone()).await else {
             return Err(Refusal::usage(Some(&self.user)));
         };
+        self.create_as(write, agent, self.user.clone()).await
+    }
+
+    /// A session of `agent` named `name`, under the rules of [`Self::create`].
+    async fn create_as(
+        &self,
+        write: &Writer,
+        agent: String,
+        name: String,
+    ) -> Result<SessionRecord, Refusal> {
         let admin = self.token.is_administrative();
         let may_create = admin
             || (self.token.session_id.is_none()
@@ -656,7 +803,7 @@ impl Job {
         if !may_create {
             return Err(Refusal::failed(format!(
                 "permission denied: this key cannot start a session of {} (needs `session:create` and `acp`)",
-                self.user
+                if self.user == t3::LOGIN_USER { &agent } else { &self.user }
             )));
         }
         if !self.token.admits_agent(&agent) {
@@ -671,7 +818,7 @@ impl Job {
             .map_err(|err| Refusal::failed(err.message))?;
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
-            name: Some(self.user.clone()),
+            name: Some(name.clone()),
             agent: agent.clone(),
             backend: "nix".to_string(),
             work: None,
@@ -687,14 +834,14 @@ impl Job {
         };
         match self.state.registry.begin_create(&mut spec) {
             Ok(record) => {
-                self.progress(write, &format!("starting {agent} as {}", self.user))
+                self.progress(write, &format!("starting {agent} as {name}"))
                     .await;
                 let registry = self.state.registry.clone();
                 tokio::spawn(async move { registry.run_create(spec).await });
                 Ok(record)
             }
             // Another connection created it first.
-            Err(err) => match addressed(&self.state, &self.user) {
+            Err(err) => match addressed(&self.state, &name) {
                 Ok(Some(session)) => {
                     self.authorize(&session)?;
                     Ok(session)
@@ -787,6 +934,17 @@ impl Job {
             }
         }
         env.extend(self.env.iter().cloned());
+        env.extend(crate::t3_home::runtime_env(&self.state, session));
+        // T3's launcher script on stdin names the server version: put it in
+        // the shared cache before the entry binds what the cache holds.
+        let replay = match (&self.mode, &self.terminal) {
+            (Mode::Exec(_), None) if t3::is_t3_env(&session.agent) => {
+                let (replay, head) = peek_stdin(input).await;
+                self.fill_t3_cache(&head).await;
+                replay
+            }
+            _ => Vec::new(),
+        };
         let command = match (&self.mode, &self.terminal) {
             (Mode::Exec(line), _) => vec![shell, "-c".into(), line.clone()],
             (Mode::Shell, Some(_)) => {
@@ -796,8 +954,9 @@ impl Job {
                 vec![shell, "--noprofile".into(), "--norc".into(), "-s".into()]
             }
         };
+        let binds = crate::t3_home::entry_binds(&self.state, session);
         let (argv, guest_workdir) =
-            match ws::enter_session(session, command, env, self.terminal.is_some()) {
+            match ws::enter_session(session, command, env, self.terminal.is_some(), binds) {
                 Ok(entered) => entered,
                 Err(err) => {
                     self.stderr(write, &Refusal::failed(err.message).message)
@@ -807,7 +966,7 @@ impl Job {
             };
         let ran = match &self.terminal {
             Some(terminal) => run_pty(&argv, &guest_workdir, terminal, write, input).await,
-            None => run_piped(&argv, write, input).await,
+            None => run_piped(&argv, replay, write, input).await,
         };
         match ran {
             Ok(code) => code,
@@ -817,6 +976,68 @@ impl Job {
             }
         }
     }
+}
+
+impl Job {
+    /// Fill the runner's T3 server cache for the version the launcher script
+    /// in `head` names. Anything short of that leaves the launcher to
+    /// download into the session's own home, as on any host.
+    async fn fill_t3_cache(&self, head: &[u8]) {
+        let Some(launch) = t3::cache::parse_launcher(head) else {
+            return;
+        };
+        let cache = t3::cache::T3Cache::of(&self.state.data_dir);
+        let allowed = t3::cache::allowed_bases();
+        match tokio::time::timeout(T3_FILL_TIMEOUT, cache.ensure(&launch, &allowed)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(
+                "t3 cache: T3 {} not cached; the launcher downloads it itself: {}",
+                launch.version,
+                err.message
+            ),
+            Err(_) => tracing::warn!(
+                "t3 cache: filling T3 {} took too long; the launcher downloads it itself",
+                launch.version
+            ),
+        }
+    }
+}
+
+/// Read the start of an exec channel's stdin, up to
+/// [`t3::cache::SCAN_BYTES`]: until the launcher's version and base URL
+/// lines have arrived, the input ends, or it pauses. Answers what was read,
+/// to replay into the command unchanged, and its data bytes.
+async fn peek_stdin(input: &mut mpsc::UnboundedReceiver<Input>) -> (Vec<Input>, Vec<u8>) {
+    /// How long to wait for the first byte, and for more after a pause.
+    const FIRST: Duration = Duration::from_secs(2);
+    const PAUSE: Duration = Duration::from_millis(500);
+    let mut replay = Vec::new();
+    let mut head = Vec::new();
+    loop {
+        let wait = if head.is_empty() { FIRST } else { PAUSE };
+        match tokio::time::timeout(wait, input.recv()).await {
+            Ok(Some(Input::Data(data))) => {
+                head.extend_from_slice(&data);
+                replay.push(Input::Data(data));
+                let complete = head
+                    .iter()
+                    .rposition(|b| *b == b'\n')
+                    .map(|end| &head[..=end])
+                    .and_then(t3::cache::parse_launcher);
+                if complete.is_some() || head.len() >= t3::cache::SCAN_BYTES {
+                    break;
+                }
+            }
+            Ok(Some(Input::Eof)) => {
+                replay.push(Input::Eof);
+                break;
+            }
+            Ok(Some(other)) => replay.push(other),
+            // Gone or quiet: the command sees whatever came.
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (replay, head)
 }
 
 fn unusable(session: &SessionRecord, status: SessionStatus) -> Refusal {
@@ -836,6 +1057,7 @@ fn unusable(session: &SessionRecord, status: SessionStatus) -> Refusal {
 /// to stdin until its EOF. Answers the exit code (`128 + n` for a signal).
 async fn run_piped(
     argv: &[String],
+    replay: Vec<Input>,
     write: &Writer,
     input: &mut mpsc::UnboundedReceiver<Input>,
 ) -> Result<u32, String> {
@@ -846,6 +1068,18 @@ async fn run_piped(
     let mut stdin_tx = Some(stdin_tx);
     if let Some(stdin) = child.stdin.take() {
         tokio::spawn(feed(stdin, stdin_rx));
+    }
+    // What was read ahead (`peek_stdin`) goes in first, as it came.
+    for item in replay {
+        match item {
+            Input::Data(data) => {
+                if let Some(stdin) = &stdin_tx {
+                    let _ = stdin.send(data);
+                }
+            }
+            Input::Eof => stdin_tx = None,
+            Input::Resize(..) => {}
+        }
     }
     let (tx, mut output) = mpsc::channel::<(u32, Vec<u8>)>(64);
     if let Some(stdout) = child.stdout.take() {
@@ -1094,6 +1328,11 @@ mod tests {
     }
 
     /// A session named `name` in `status`, rooted at `root`.
+    /// Mark `port` as one the session `name` (seeded under `dir`) listens on.
+    fn serve(dir: &std::path::Path, name: &str, port: u32) {
+        std::fs::write(dir.join(format!("{name}-home/.serves-{port}")), "").unwrap();
+    }
+
     fn seed(
         state: &AppState,
         dir: &std::path::Path,
@@ -1158,6 +1397,14 @@ mod tests {
             agents: Arc::new(|_, name| {
                 Box::pin(async move { (name == "echo").then(|| "echo-agent".to_string()) })
             }),
+            // No test process is a sandboxed session: a session "listens" on
+            // the ports `serve` marks in its home.
+            serves: Arc::new(|home, _, port| {
+                std::path::Path::new(home)
+                    .join(format!(".serves-{port}"))
+                    .exists()
+            }),
+            home_agent: t3::AGENT.to_string(),
         };
         tokio::spawn(serve_on(
             listener,
@@ -1773,6 +2020,7 @@ mod tests {
             "/nix/store/none",
             SessionStatus::Idle,
         );
+        serve(runner.dir.path(), "box", port);
         let acp = runner.creator_key("acp", &[scope::ACP], &[&id]);
         let context = runner.scoped_key("context", &[scope::CONTEXT], None);
         // `acp` on a session another token created forwards nothing.
@@ -1798,6 +2046,46 @@ mod tests {
             .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_forward_reaches_only_the_ports_the_session_listens_on() {
+        let runner = runner().await;
+        let port = echo_server().await as u32;
+        let mine = seed(
+            &runner.state,
+            runner.dir.path(),
+            "mine",
+            "/nix/store/none",
+            SessionStatus::Idle,
+        );
+        let theirs = seed(
+            &runner.state,
+            runner.dir.path(),
+            "theirs",
+            "/nix/store/none",
+            SessionStatus::Idle,
+        );
+        // Another holder's server on the shared loopback.
+        serve(runner.dir.path(), "theirs", port);
+        let key = runner.creator_key("holder", &[scope::ACP], &[&mine]);
+        let handle = runner.connect("mine", &key).await;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+            .await
+            .is_err());
+        serve(runner.dir.path(), "mine", port);
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+            .await
+            .is_ok());
+        // The administrative token keeps reaching any loopback port.
+        let other = echo_server().await as u32;
+        let admin = runner.connect(&theirs, &runner.admin_key()).await;
+        assert!(admin
+            .channel_open_direct_tcpip("127.0.0.1", other, "127.0.0.1", 1)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -2083,6 +2371,7 @@ mod tests {
         let mut record = store.get(&mine).unwrap().unwrap();
         record.token_jti = Some(jti.clone());
         store.upsert(&record).unwrap();
+        serve(runner.dir.path(), "mine", port);
         let handle = runner.connect("mine", &key).await;
         assert!(handle
             .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
@@ -2195,6 +2484,206 @@ mod tests {
         let handle = runner.connect("echo", &key).await;
         let outcome = exec(&handle, "true", b"").await;
         assert!(!outcome.stderr.contains("no session"), "{outcome:?}");
+    }
+
+    /// `t3` lands in the key's own home, `t3-<owner>`, created on the first
+    /// login as an agent login creates its session; another token gets
+    /// another home.
+    #[tokio::test]
+    async fn a_t3_login_lands_in_a_home_per_token() {
+        let runner = runner().await;
+        let (first, first_key) = jwt_key(
+            &runner,
+            "laptop",
+            &[scope::ACP, scope::SESSION_CREATE],
+            None,
+        );
+        let (second, second_key) = jwt_key(
+            &runner,
+            "desktop",
+            &[scope::ACP, scope::SESSION_CREATE],
+            Some(&["t3-env", "claude-code"]),
+        );
+        for (jti, key) in [(&first, &first_key), (&second, &second_key)] {
+            let handle = runner.connect("t3", key).await;
+            let outcome = exec(&handle, "true", b"").await;
+            let name = t3::home_name(jti);
+            assert!(
+                outcome
+                    .stderr
+                    .contains(&format!("starting t3-env as {name}")),
+                "{outcome:?}"
+            );
+            let home = runner.state.registry.resolve(&name).unwrap().unwrap();
+            assert_eq!(home.agent, "t3-env");
+            assert_eq!(home.token_jti.as_deref(), Some(jti.as_str()));
+        }
+        assert_ne!(t3::home_name(&first), t3::home_name(&second));
+        // The next login finds the home instead of creating another.
+        let handle = runner.connect("t3", &first_key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert!(!outcome.stderr.contains("starting"), "{outcome:?}");
+        // Nobody reaches another's home by its name.
+        let handle = runner.connect(&t3::home_name(&second), &first_key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(2), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn t3_is_refused_without_a_home_to_own() {
+        let runner = runner().await;
+        let id = seed(
+            &runner.state,
+            runner.dir.path(),
+            "box",
+            "/nix/store/none",
+            SessionStatus::Idle,
+        );
+        let bound = runner.scoped_key("bound", &[scope::ACP, scope::SESSION_CREATE], Some(&id));
+        let handle = runner.connect("t3", &bound).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        assert!(
+            outcome.stderr.contains("bound to one session"),
+            "{outcome:?}"
+        );
+
+        let (_, narrow) = jwt_key(
+            &runner,
+            "narrow",
+            &[scope::ACP, scope::SESSION_CREATE],
+            Some(&["claude-code"]),
+        );
+        let handle = runner.connect("t3", &narrow).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        assert!(
+            outcome
+                .stderr
+                .contains("`agents` claim does not name t3-env"),
+            "{outcome:?}"
+        );
+
+        let (jti, reader) = jwt_key(&runner, "reader", &[scope::ACP], None);
+        let handle = runner.connect("t3", &reader).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        assert!(outcome.stderr.contains("session:create"), "{outcome:?}");
+        assert!(runner
+            .state
+            .registry
+            .resolve(&t3::home_name(&jti))
+            .unwrap()
+            .is_none());
+    }
+
+    /// A `t3-env` home `name` owned by the JWT `jti`, rooted at `root`.
+    fn seed_home(runner: &Runner, jti: &str, root: &str) -> String {
+        let name = t3::home_name(jti);
+        let id = seed(
+            &runner.state,
+            runner.dir.path(),
+            &name,
+            root,
+            SessionStatus::Idle,
+        );
+        let store = rig_runtime_core::store::SessionStore::open(runner.dir.path()).unwrap();
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.agent = "t3-env".into();
+        record.token_jti = Some(jti.to_string());
+        store.upsert(&record).unwrap();
+        id
+    }
+
+    /// Every entry into a home gets the home token: a delegate of the owner
+    /// that is minted once, reaches the owner's sessions, and never enters
+    /// the home itself. The T3 cache is bound at the launcher's path, and
+    /// the launcher script reaches the command byte for byte.
+    #[tokio::test]
+    async fn a_home_entry_gets_the_home_token_and_the_t3_cache() {
+        let Some(tools) = tools() else { return };
+        let runner = runner().await;
+        let root = fake_root(runner.dir.path(), &tools);
+        let (jti, key) = jwt_key(
+            &runner,
+            "laptop",
+            &[scope::ACP, scope::SESSION_CREATE],
+            None,
+        );
+        let id = seed_home(&runner, &jti, &root);
+        let cached = runner.dir.path().join("cache/t3/0.1.18");
+        std::fs::create_dir_all(&cached).unwrap();
+        std::fs::write(cached.join("t3"), "#!/bin/sh\n").unwrap();
+        std::fs::write(cached.join(".install-complete"), "0.1.18\n").unwrap();
+
+        let handle = runner.connect("t3", &key).await;
+        let outcome = exec(
+            &handle,
+            "printf '%s\\n' \"$RIG_RUNTIME_URL\" \"$RIG_RUNTIME_TOKEN\"",
+            b"",
+        )
+        .await;
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        let lines: Vec<&str> = outcome.stdout.lines().collect();
+        assert!(lines[0].starts_with("http://127.0.0.1:"), "{outcome:?}");
+        let home_token = lines[1].to_string();
+        let token = runner.state.tokens.validate(&home_token).expect("valid");
+        assert_eq!(token.delegate_of(), Some(jti.as_str()));
+        let home = runner.state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(home.home_token_jti, token.jti);
+        assert!(!ws::may_enter(&token, &home), "never into its own home");
+        assert!(token.reaches_session(&home));
+
+        let outcome = exec(&handle, "printf %s \"$RIG_RUNTIME_TOKEN\"", b"").await;
+        assert_eq!(outcome.stdout, home_token, "minted once");
+
+        let script = include_str!("../../rig-runtime-core/src/t3/fixtures/launch-0.1.18.sh");
+        let outcome = exec(
+            &handle,
+            "cat ~/.t3/runtime/versions/0.1.18/.install-complete; wc -c",
+            script.as_bytes(),
+        )
+        .await;
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        assert_eq!(
+            outcome.stdout.split_whitespace().collect::<Vec<_>>(),
+            ["0.1.18", &script.len().to_string()]
+        );
+        let outcome = exec(&handle, "touch ~/.t3/runtime/versions/0.1.18/t3", b"").await;
+        assert_ne!(outcome.code, Some(0), "the cache is read-only: {outcome:?}");
+
+        // Deleting the home revokes its token.
+        crate::t3_home::revoke_home_token(&runner.state, &home);
+        assert!(runner.state.tokens.validate(&home_token).is_none());
+    }
+
+    /// A forward as `t3` goes to the caller's home and only to what that
+    /// home serves: another holder's `t3` login does not reach it.
+    #[tokio::test]
+    async fn a_t3_forward_reaches_only_the_callers_home() {
+        let runner = runner().await;
+        let (jti, key) = jwt_key(&runner, "one", &[scope::ACP, scope::SESSION_CREATE], None);
+        let (other_jti, other_key) =
+            jwt_key(&runner, "two", &[scope::ACP, scope::SESSION_CREATE], None);
+        seed_home(&runner, &jti, "/nix/store/none");
+        seed_home(&runner, &other_jti, "/nix/store/none");
+        let port = echo_server().await;
+        let home = runner
+            .dir
+            .path()
+            .join(format!("{}-home", t3::home_name(&jti)));
+        std::fs::write(home.join(format!(".serves-{port}")), "").unwrap();
+
+        let handle = runner.connect("t3", &key).await;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 1)
+            .await
+            .is_ok());
+        let handle = runner.connect("t3", &other_key).await;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 1)
+            .await
+            .is_err());
     }
 
     #[test]

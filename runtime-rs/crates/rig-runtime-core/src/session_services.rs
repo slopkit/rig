@@ -584,13 +584,16 @@ async fn start_each(
         if crate::bwrap::spawn_clears_env() {
             command.env_clear();
         }
-        let mut child = command
+        command
             .args(&argv[1..])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| RigError::new(format!("service '{name}' failed to start: {e}")))?;
+            .stderr(std::process::Stdio::piped());
+        crate::bwrap::held_dirs::inherit_tokio(&mut command, &argv);
+        let spawned = command.spawn();
+        crate::bwrap::held_dirs::release(&argv);
+        let mut child =
+            spawned.map_err(|e| RigError::new(format!("service '{name}' failed to start: {e}")))?;
         let pid = child.id().unwrap_or(0);
         started.push(pid);
         if let Some(set) = pids().lock().expect("service pids").get_mut(&session.id) {

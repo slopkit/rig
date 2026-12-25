@@ -1,6 +1,6 @@
 # ADR: A rig runner doubles as a T3 Code remote environment
 
-**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket; then T3's scoped token)
+**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket; then T3's scoped token); amended 2026-12-23 (the hosted runtime becomes an environment too, rules 6 to 9)
 **Date:** 2026-12-19
 **Deciders:** SlopKit maintainers
 **Related:** [Agents as ACP models ADR](./2026-12-19-agents-as-acp-models-adr.md), [JWT tokens and secret bags ADR](./2026-12-19-jwt-tokens-secret-bags-adr.md), [Editor ACP proxy ADR](./2026-10-31-editor-acp-proxy-adr.md), specs: [rig box](../superpowers/specs/2026-12-19-rig-box-design.md), [agents as models](../superpowers/specs/2026-12-19-acp-agents-as-models-design.md), [T3 session lifecycle](../superpowers/specs/2026-12-19-t3-session-lifecycle-design.md), [Claude Code and Codex layers](../superpowers/specs/2026-12-19-claude-code-codex-layers-design.md), [token secret bags](../superpowers/specs/2026-12-19-token-secret-bags-design.md)
@@ -25,7 +25,7 @@ Goals, in order: a reproducible dev box whose toolchains come from rig layers,
 and remote compute on a laptop runner or a VPS. Isolation from agents with full
 access is a later goal; the runtime has no network namespace and `writeAllow` is
 advisory, so this ADR does not claim it. The hosted `rig-runtime.slopkit.dev` pod
-(single tenant, privileged) is out of scope.
+(single tenant, privileged) was out of scope until the 2026-12-23 amendment below.
 
 ## Decision
 
@@ -93,6 +93,23 @@ Supporting decisions:
    else it prints configuration.
 5. T3 changes are wishes, not dependencies: a per-provider terminal command and
    an "Add environment → Rig" source. Nothing in this design waits on them.
+6. *Amended 2026-12-23:* the hosted runtime is an environment as well
+   ([hosted T3 environment spec](../superpowers/specs/2026-12-23-hosted-t3-environment-design.md)).
+   T3 runs in the runtime pod, inside a sandboxed `t3-env` home session per
+   token holder, reached by T3 desktop's SSH launcher as user `t3` on port 22.
+   A home session is the token's own: its name derives from the owner id and
+   `Token::reaches_session` alone decides who enters it.
+7. On a shared runner a forward reaches only ports the addressed session
+   listens on, and a `host` workdir needs the administrative token or a
+   mapping from the caller's own home session. Rule 3's loopback promise holds
+   within a session, not across sessions.
+8. The runner keeps one T3 server per version, unpacked from T3's release
+   archive by the runtime after checking T3's `SHA256SUMS`, bound read-only
+   into home sessions, and fetched only when a launch needs a version the
+   cache lacks.
+9. Rig never runs T3 for a holder outside that holder's home session, and a
+   home's runtime credential delegates to its owner: it reaches only what the
+   owner reaches.
 
 ## Alternatives considered
 

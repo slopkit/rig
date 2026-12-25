@@ -18,6 +18,10 @@ pub struct GcReport {
     /// `POST /v1/gc` answers as before on a runtime that keeps none.
     #[serde(skip_serializing_if = "is_zero")]
     pub transcripts: usize,
+    /// T3 server versions dropped from `cache/t3` ([`crate::t3::cache`]).
+    /// Left out of the JSON when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub t3_versions: usize,
 }
 
 fn is_zero(n: &usize) -> bool {

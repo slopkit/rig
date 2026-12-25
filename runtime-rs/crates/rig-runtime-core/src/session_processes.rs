@@ -108,13 +108,16 @@ pub fn start_session_processes(
         if crate::bwrap::spawn_clears_env() {
             command.env_clear();
         }
-        let mut child = command
+        command
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| RigError::new(format!("cannot start MCP server '{name}': {e}")))?;
+            .stderr(Stdio::null());
+        crate::bwrap::held_dirs::inherit(&mut command, &argv);
+        let spawned = command.spawn();
+        crate::bwrap::held_dirs::release(&argv);
+        let mut child =
+            spawned.map_err(|e| RigError::new(format!("cannot start MCP server '{name}': {e}")))?;
         let pid = child.id();
         record_pid(&session.id, pid);
         let session_id = session.id.clone();

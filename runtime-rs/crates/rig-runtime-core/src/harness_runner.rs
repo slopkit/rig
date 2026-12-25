@@ -702,9 +702,10 @@ pub async fn default_spawn_harness(
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|e| RigError::new(format!("cannot spawn harness: {e}")))?;
+    crate::bwrap::held_dirs::inherit_tokio(&mut command, argv);
+    let spawned = command.spawn();
+    crate::bwrap::held_dirs::release(argv);
+    let mut child = spawned.map_err(|e| RigError::new(format!("cannot spawn harness: {e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let logs = logs.unwrap_or_else(|| session_log_store().clone());
@@ -1398,8 +1399,10 @@ pub async fn run_session_harness(
         new_session: true,
         ..BwrapOpts::for_session(fs, command)
     })?;
-    let spawned =
-        default_spawn_harness(&argv, Some(&fs.workdir_host_path), Some(&session.id), None).await?;
+    // A home mapping's path is another session's to change: the runtime
+    // never resolves it, not even as a working directory.
+    let cwd = (!fs.is_home_mapped()).then_some(fs.workdir_host_path.as_str());
+    let spawned = default_spawn_harness(&argv, cwd, Some(&session.id), None).await?;
     Ok(HarnessRunResult {
         code: spawned.code,
         stop_reason: if spawned.code == 0 {

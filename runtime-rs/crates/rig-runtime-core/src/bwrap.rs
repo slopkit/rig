@@ -223,6 +223,98 @@ pub fn guest_workdir_error(path: &str) -> Option<String> {
     None
 }
 
+/// Whether `path` lies inside the agent home without being the default
+/// workdir: the one place a guest workdir needs a home mapping.
+pub fn is_inside_guest_home(path: &str) -> bool {
+    path != GUEST_WORKDIR && path.starts_with(&format!("{GUEST_HOME}/"))
+}
+
+/// [`guest_workdir_error`] for a session whose host workdir is known: a guest
+/// path inside the agent home is allowed when it is a home mapping
+/// ([`home_workdir_error`]), and only then.
+pub fn guest_workdir_error_for(
+    path: &str,
+    workdir_host_path: &str,
+    home_dir: &str,
+) -> Option<String> {
+    if is_inside_guest_home(path) {
+        return home_workdir_error(path, workdir_host_path, home_dir);
+    }
+    guest_workdir_error(path)
+}
+
+/// Why a guest workdir inside the agent home is not a home mapping, or `None`
+/// when it is one.
+///
+/// A home mapping binds `$RIG_DATA_DIR/sessions/<H>/home/<rel>` of another
+/// session `H` at `/home/agent/<rel>` (a T3 worktree under `~/.t3`). This
+/// check is lexical: the host path must name exactly that place, with no `.`,
+/// `..` or empty component. It never looks at `H`'s files, which `H`'s own
+/// processes change at will: the bind itself is made from a descriptor that
+/// [`held_dirs::open_mapped`] opens without following any link, at every
+/// spawn. `<rel>` may not start with `workdir`, the link the client-path
+/// layout owns. Which other first components are free depends on the new
+/// session's materialized home, checked once when it is prepared
+/// (`session_fs`).
+pub fn home_workdir_error(path: &str, workdir_host_path: &str, home_dir: &str) -> Option<String> {
+    let refused = || {
+        Some(format!(
+            "guest workdir cannot be inside the agent home ({GUEST_HOME})"
+        ))
+    };
+    let Some(rel) = path.strip_prefix(&format!("{GUEST_HOME}/")) else {
+        return refused();
+    };
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return Some(format!("guest workdir must be a normalized path: {path}"));
+    }
+    if segments[0] == "workdir" {
+        return Some(format!(
+            "guest workdir cannot be inside {GUEST_WORKDIR}: the session owns that link"
+        ));
+    }
+    let Some((own, sessions)) = mapping_sessions_dir(home_dir) else {
+        return refused();
+    };
+    let Ok(below) = Path::new(workdir_host_path).strip_prefix(sessions) else {
+        return refused();
+    };
+    let mut parts = Vec::new();
+    for part in below.components() {
+        match part {
+            std::path::Component::Normal(name) => parts.push(name),
+            _ => return refused(),
+        }
+    }
+    let [owner, owner_home, rest @ ..] = parts.as_slice() else {
+        return refused();
+    };
+    if *owner == own
+        || *owner_home != "home"
+        || !rest
+            .iter()
+            .copied()
+            .eq(segments.iter().map(std::ffi::OsStr::new))
+    {
+        return refused();
+    }
+    None
+}
+
+/// `<data>/sessions/<id>/home` → (`<id>`, `<data>/sessions`), lexically.
+fn mapping_sessions_dir(home_dir: &str) -> Option<(&std::ffi::OsStr, &Path)> {
+    let home = Path::new(home_dir);
+    if home.file_name()? != "home" {
+        return None;
+    }
+    let session_dir = home.parent()?;
+    Some((session_dir.file_name()?, session_dir.parent()?))
+}
+
 /// Resolve the host bubblewrap binary (`RIG_BWRAP`/`KIT_BWRAP`, PATH, or
 /// nix-portable's static bwrap).
 pub fn resolve_bwrap() -> Result<String, RigError> {
@@ -327,6 +419,14 @@ pub struct BwrapOpts {
     pub net_session: Option<String>,
     /// `--unshare-net`: no network at all but its own loopback.
     pub unshare_net: bool,
+    /// `(host, guest)` read-only binds mounted after the home and workdir,
+    /// so they may sit inside the home (the T3 server cache of a `t3-env`
+    /// session).
+    pub ro_binds: Vec<(String, String)>,
+    /// A held directory ([`held_dirs`]) bwrap binds the workdir from with
+    /// `--bind-fd` instead of `workdir_host_path`. Set by
+    /// [`bwrap_enter_args`] for a home mapping.
+    pub workdir_fd: Option<i32>,
 }
 
 impl BwrapOpts {
@@ -349,7 +449,9 @@ impl BwrapOpts {
 pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
     let guest_workdir = opts.guest_workdir.as_deref();
     if let Some(guest) = guest_workdir {
-        if let Some(reason) = guest_workdir_error(guest) {
+        if let Some(reason) =
+            guest_workdir_error_for(guest, &opts.workdir_host_path, &opts.home_dir)
+        {
             return Err(RigError::new(reason));
         }
         // Every spawn needs `/home/agent/workdir` to point at the client path,
@@ -382,6 +484,24 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
             }
             _ => None,
         };
+    // A home mapping: the host path lies in another session's home, whose
+    // processes may swap a component for a symlink at any time. bwrap binds
+    // the directory opened here by descriptor, never the path.
+    let held;
+    let opts = if opts
+        .guest_workdir
+        .as_deref()
+        .is_some_and(is_inside_guest_home)
+    {
+        let fd = held_dirs::open_mapped(&opts.workdir_host_path, &opts.home_dir)?;
+        held = BwrapOpts {
+            workdir_fd: Some(fd),
+            ..opts.clone()
+        };
+        &held
+    } else {
+        opts
+    };
     let argv = if ns.is_some() {
         build_argv(&bwrap, bwrap_keep_host_env(), opts)
     } else {
@@ -400,7 +520,140 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
             },
         )
     };
-    crate::session_ns::wrap_net(argv, identity, ns, net)
+    let wrapped = crate::session_ns::wrap_net(argv.clone(), identity, ns, net);
+    if wrapped.is_err() {
+        held_dirs::release(&argv);
+    }
+    wrapped
+}
+
+/// Directories a bwrap argv binds by descriptor (`--bind-fd N`), opened by
+/// the runtime so no path is looked up twice.
+///
+/// The descriptors are close-on-exec in the runtime, so no other child
+/// inherits them. A spawn site lets its own bwrap child keep them
+/// ([`held_dirs::inherit`], which clears close-on-exec after the fork) and
+/// closes them once the child runs ([`held_dirs::release`]). A held
+/// directory nobody spawned is closed after [`held_dirs::MAX_HOLD`].
+pub mod held_dirs {
+    use std::collections::HashMap;
+    use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use rig_core::core::error::RigError;
+
+    /// How long an unreleased held directory stays open.
+    pub const MAX_HOLD: Duration = Duration::from_secs(300);
+
+    fn held() -> &'static Mutex<HashMap<RawFd, (OwnedFd, Instant)>> {
+        static HELD: std::sync::OnceLock<Mutex<HashMap<RawFd, (OwnedFd, Instant)>>> =
+            std::sync::OnceLock::new();
+        HELD.get_or_init(Default::default)
+    }
+
+    /// Open the home-mapped workdir `host` of the session whose home is
+    /// `home_dir` ([`super::home_workdir_error`] already passed): beneath the
+    /// sessions directory (`<data>/sessions`, which no session reaches) by
+    /// descriptor, with no symlink followed anywhere
+    /// ([`crate::beneath::Root::open_at`]), so a link `H` planted fails the
+    /// open instead of moving it. Answers the held descriptor.
+    pub fn open_mapped(host: &str, home_dir: &str) -> Result<RawFd, RigError> {
+        let fd = open_mapped_fd(host, home_dir)?;
+        let raw = fd.as_raw_fd();
+        let mut all = held().lock().expect("held dirs");
+        all.retain(|_, (_, at)| at.elapsed() < MAX_HOLD);
+        all.insert(raw, (fd, Instant::now()));
+        Ok(raw)
+    }
+
+    /// [`open_mapped`], owned by the caller instead of held for a spawn.
+    pub fn open_mapped_fd(host: &str, home_dir: &str) -> Result<OwnedFd, RigError> {
+        let (_, sessions) = super::mapping_sessions_dir(home_dir)
+            .ok_or_else(|| RigError::new("a home-mapped workdir needs a session home"))?;
+        let below = Path::new(host)
+            .strip_prefix(sessions)
+            .map_err(|_| RigError::new(format!("{host} is not inside another session's home")))?;
+        let refused = |e: std::io::Error| {
+            RigError::new(format!(
+                "cannot open the mapped workdir {host} without following a link: {e}"
+            ))
+        };
+        let root = crate::beneath::Root::open(sessions).map_err(refused)?;
+        root.open_dir(below).map_err(refused)
+    }
+
+    /// The held descriptors `argv` binds (`--bind-fd N`).
+    pub fn in_argv(argv: &[String]) -> Vec<RawFd> {
+        argv.windows(2)
+            .filter(|w| w[0] == "--bind-fd")
+            .filter_map(|w| w[1].parse().ok())
+            .collect()
+    }
+
+    /// Let the child `command` spawns keep the descriptors `argv` binds.
+    pub fn inherit(command: &mut std::process::Command, argv: &[String]) {
+        use std::os::unix::process::CommandExt as _;
+        let fds = in_argv(argv);
+        if fds.is_empty() {
+            return;
+        }
+        // SAFETY: only fcntl, which is async-signal-safe, runs in the child.
+        unsafe {
+            command.pre_exec(move || clear_cloexec(&fds));
+        }
+    }
+
+    /// [`inherit`] for a tokio command.
+    pub fn inherit_tokio(command: &mut tokio::process::Command, argv: &[String]) {
+        let fds = in_argv(argv);
+        if fds.is_empty() {
+            return;
+        }
+        // SAFETY: as in `inherit`.
+        unsafe {
+            command.pre_exec(move || clear_cloexec(&fds));
+        }
+    }
+
+    fn clear_cloexec(fds: &[RawFd]) -> std::io::Result<()> {
+        for fd in fds {
+            // SAFETY: fcntl on a descriptor number; failure is reported.
+            let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+            if flags < 0
+                || unsafe { libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the descriptors `argv` binds: its child has them, or it never
+    /// ran.
+    pub fn release(argv: &[String]) {
+        let mut all = held().lock().expect("held dirs");
+        for fd in in_argv(argv) {
+            all.remove(&fd);
+        }
+    }
+
+    /// Whether `fd` is held right now (tests).
+    pub fn is_held(fd: RawFd) -> bool {
+        held().lock().expect("held dirs").contains_key(&fd)
+    }
+}
+
+/// Start `session_id`'s holder (its user, PID, IPC and network namespaces)
+/// when it has none, as the first entry would. The runtime needs the
+/// session's network before the entry's argv is built when it serves
+/// something there (a T3 home's runtime API).
+pub fn ensure_session_namespace(fs: &SessionFs, session_id: &str) -> Result<(), RigError> {
+    let bwrap = resolve_bwrap()?;
+    let identity = crate::session_ns::identity_at(&fs.home_dir, &fs.workdir_host_path)?;
+    crate::session_ns::session_namespace(session_id, &bwrap, identity)?;
+    Ok(())
 }
 
 /// Point `$HOME/workdir` at the guest path for a session whose workdir is bound
@@ -576,6 +829,11 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         }
     }
     push_workdir_mounts(&mut argv, &guest_workdir, opts);
+    for (host, guest) in &opts.ro_binds {
+        argv.push("--ro-bind".to_string());
+        argv.push(host.clone());
+        argv.push(guest.clone());
+    }
     for value in ["/dev", "/proc"] {
         argv.push(if value == "/dev" { "--dev" } else { "--proc" }.to_string());
         argv.push(value.to_string());
@@ -684,6 +942,17 @@ fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &Bwrap
         dir(argv, "/home/agent");
     }
     mount(argv, "--bind", &opts.home_dir, GUEST_HOME);
+    // A home mapping (`/home/agent/.t3/…`): its first component is not an
+    // entry of this session's home, so a tmpfs there keeps the ancestors out
+    // of the home on disk and the bind lands over the home bind.
+    let home_top =
+        is_inside_guest_home(guest_workdir).then(|| format!("{GUEST_HOME}/{}", segments[2]));
+    if let Some(home_top) = &home_top {
+        if home_top != guest_workdir {
+            argv.push("--tmpfs".to_string());
+            argv.push(home_top.clone());
+        }
+    }
 
     // Create every ancestor of the workdir, then bind the host directory onto
     // the last segment.
@@ -692,12 +961,15 @@ fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &Bwrap
         current.push('/');
         current.push_str(segment);
         // Already created by the tmpfs and the home bind above.
-        if current == top || current == "/home/agent" {
+        if current == top || current == "/home/agent" || home_top.as_ref() == Some(&current) {
             continue;
         }
         dir(argv, &current);
     }
-    mount(argv, "--bind", &opts.workdir_host_path, guest_workdir);
+    match opts.workdir_fd {
+        Some(fd) => mount(argv, "--bind-fd", &fd.to_string(), guest_workdir),
+        None => mount(argv, "--bind", &opts.workdir_host_path, guest_workdir),
+    }
 }
 
 #[cfg(test)]
@@ -968,13 +1240,41 @@ mod tests {
             .any(|w| w[0] == "--chdir" && w[1] == "/home/agent/workdir"));
     }
 
+    /// Read-only binds land after the home bind, so one inside the home (the
+    /// T3 server cache) is not hidden by it.
+    #[test]
+    fn read_only_binds_follow_the_home() {
+        let mut opts = session();
+        opts.ro_binds = vec![(
+            "/data/cache/t3/0.1.18".into(),
+            "/home/agent/.t3/runtime/versions/0.1.18".into(),
+        )];
+        let argv = build_argv("/bwrap", false, &opts);
+        let home = argv
+            .windows(3)
+            .position(|w| w == ["--bind", "/data/sessions/s1/home", "/home/agent"])
+            .expect("home bind");
+        let cache = argv
+            .windows(3)
+            .position(|w| {
+                w == [
+                    "--ro-bind",
+                    "/data/cache/t3/0.1.18",
+                    "/home/agent/.t3/runtime/versions/0.1.18",
+                ]
+            })
+            .expect("cache bind");
+        assert!(cache > home);
+        assert!(!opts.ro_binds.is_empty() && opts.extra_args.is_empty());
+    }
+
     /// Whether this machine can create a bubblewrap namespace at all.
     fn bwrap_works() -> bool {
         let Ok(bwrap) = resolve_bwrap() else {
             return false;
         };
         std::process::Command::new(bwrap)
-            .args(["--ro-bind", "/", "/", "/bin/true"])
+            .args(["--ro-bind", "/", "/", "/bin/sh", "-c", "true"])
             .output()
             .map(|out| out.status.success())
             .unwrap_or(false)
@@ -1073,6 +1373,233 @@ mod tests {
             String::from_utf8_lossy(&again.stderr)
         );
         assert!(!root.join("home/dev").exists(), "the root is untouched");
+    }
+
+    /// `<dir>/sessions/{thread,h1}/home`, with `.t3/worktrees/p/t1` in the
+    /// home session's home: the layout a home mapping binds.
+    fn mapped_layout(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let sessions = std::fs::canonicalize(dir).unwrap().join("sessions");
+        let own = sessions.join("thread/home");
+        let home = sessions.join("h1/home");
+        let worktree = home.join(".t3/worktrees/p/t1");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        (own, home, worktree)
+    }
+
+    const MAPPED_GUEST: &str = "/home/agent/.t3/worktrees/p/t1";
+
+    /// The walk refuses a symlink at any component, also one that points
+    /// back inside the same home.
+    #[test]
+    fn a_held_directory_is_opened_without_following_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, home, worktree) = mapped_layout(dir.path());
+        let own = own.to_string_lossy().into_owned();
+        let fd = held_dirs::open_mapped(&worktree.to_string_lossy(), &own).expect("opens");
+        assert!(held_dirs::is_held(fd));
+        held_dirs::release(&["--bind-fd".to_string(), fd.to_string()]);
+        std::os::unix::fs::symlink(home.join(".t3/worktrees/p"), home.join("link")).unwrap();
+        let through = home.join("link/t1");
+        assert!(held_dirs::open_mapped(&through.to_string_lossy(), &own).is_err());
+        let outside = dir.path().join("elsewhere");
+        assert!(held_dirs::open_mapped(&outside.to_string_lossy(), &own).is_err());
+    }
+
+    #[test]
+    fn a_home_mapping_may_sit_inside_the_agent_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, home, worktree) = mapped_layout(dir.path());
+        let own = own.to_string_lossy().into_owned();
+        let check = |guest: &str, host: &Path| {
+            guest_workdir_error_for(guest, &host.to_string_lossy(), &own)
+        };
+        assert_eq!(check(MAPPED_GUEST, &worktree), None);
+        // Still refused without a mapping, and for a host path that is not the
+        // same place in another session's home.
+        assert!(guest_workdir_error(MAPPED_GUEST).is_some());
+        assert!(
+            check(MAPPED_GUEST, dir.path()).is_some(),
+            "outside any home"
+        );
+        assert!(
+            check("/home/agent/.t3/worktrees/p/t2", &worktree).is_some(),
+            "other rel"
+        );
+        std::fs::create_dir_all(Path::new(&own).join("x")).unwrap();
+        assert!(
+            check("/home/agent/x", &Path::new(&own).join("x")).is_some(),
+            "its own home"
+        );
+        assert!(
+            check("/home/agent/.t3/../x", &worktree).is_some(),
+            "dot-dot"
+        );
+        std::fs::create_dir_all(home.join("workdir/x")).unwrap();
+        assert!(
+            check("/home/agent/workdir/x", &home.join("workdir/x")).is_some(),
+            "the workdir link"
+        );
+        // The check never looks at the files: a symlink the home session put
+        // in the path passes it, and the descriptor walk every spawn makes
+        // refuses it, whatever it points at.
+        std::fs::create_dir_all(dir.path().join("secret")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), home.join(".t3/link")).unwrap();
+        let link = home.join(".t3/link");
+        assert_eq!(check("/home/agent/.t3/link", &link), None);
+        assert!(held_dirs::open_mapped(&link.to_string_lossy(), &own).is_err());
+        // Building the argv resolves bwrap first; without one (CI's test
+        // runner) it fails on that instead of on the link.
+        if resolve_bwrap().is_ok() {
+            let err = bwrap_enter_args(&BwrapOpts {
+                home_dir: own.clone(),
+                workdir_host_path: link.to_string_lossy().into_owned(),
+                guest_workdir: Some("/home/agent/.t3/link".into()),
+                command: vec!["/bin/true".into()],
+                ..Default::default()
+            })
+            .expect_err("a link in the mapping");
+            assert!(
+                err.message.contains("without following a link"),
+                "{}",
+                err.message
+            );
+        }
+        // The default layout is unaffected.
+        assert_eq!(guest_workdir_error_for(GUEST_WORKDIR, "/any", &own), None);
+    }
+
+    #[test]
+    fn a_home_mapping_mounts_over_the_home_bind() {
+        let opts = BwrapOpts {
+            guest_workdir: Some(MAPPED_GUEST.into()),
+            workdir_host_path: "/data/sessions/h/home/.t3/worktrees/p/t1".into(),
+            ..session()
+        };
+        let argv = build_argv("/bwrap", false, &opts);
+        let tail: Vec<String> = [
+            "--tmpfs",
+            "/home",
+            "--dir",
+            "/home/agent",
+            "--bind",
+            "/data/sessions/s1/home",
+            "/home/agent",
+            "--tmpfs",
+            "/home/agent/.t3",
+            "--dir",
+            "/home/agent/.t3/worktrees",
+            "--dir",
+            "/home/agent/.t3/worktrees/p",
+            "--bind",
+            "/data/sessions/h/home/.t3/worktrees/p/t1",
+            MAPPED_GUEST,
+            "--dev",
+            "/dev",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(
+            argv.windows(tail.len())
+                .any(|window| window == tail.as_slice()),
+            "{argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_home_mapping_is_mounted_without_touching_either_home() {
+        let Some(shell) = store_path("-bash-", "bin/bash") else {
+            return;
+        };
+        let Some(coreutils) = store_path("-coreutils-", "bin") else {
+            return;
+        };
+        if !bwrap_works() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in ["etc/resolv.conf", "etc/hosts"] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
+        let (own, _, worktree) = mapped_layout(dir.path());
+        std::fs::write(worktree.join("hello.txt"), "hi\n").unwrap();
+        std::fs::write(own.join(".profile"), "").unwrap();
+        let argv = bwrap_enter_args(&BwrapOpts {
+            root_store_path: root.to_string_lossy().into_owned(),
+            home_dir: own.to_string_lossy().into_owned(),
+            workdir_host_path: worktree.to_string_lossy().into_owned(),
+            guest_workdir: Some(MAPPED_GUEST.to_string()),
+            env: vec![("PATH".to_string(), format!("{coreutils}:/bin:/usr/bin"))],
+            command: vec![
+                shell,
+                "-c".to_string(),
+                "pwd; cat ./hello.txt; test -e \"$HOME/.profile\" && echo home-ok; \
+                 touch edited"
+                    .to_string(),
+            ],
+            ..Default::default()
+        })
+        .expect("argv");
+        let fds = held_dirs::in_argv(&argv);
+        assert_eq!(fds.len(), 1, "the mapping is bound by descriptor: {argv:?}");
+        assert!(!argv.iter().any(|arg| arg == &worktree.to_string_lossy()));
+        // A child that does not inherit the held directory cannot bind it.
+        let orphan = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("run bwrap");
+        assert!(!orphan.status.success());
+
+        // Swap the worktree for a link to another session's files after the
+        // check: the held directory is still the one checked.
+        let secret = dir.path().join("sessions/other/home");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("hello.txt"), "secret\n").unwrap();
+        let moved = worktree.with_file_name("t1-moved");
+        std::fs::rename(&worktree, &moved).unwrap();
+        std::os::unix::fs::symlink(&secret, &worktree).unwrap();
+
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        held_dirs::inherit(&mut command, &argv);
+        let out = command.output().expect("run bwrap");
+        held_dirs::release(&argv);
+        assert!(!held_dirs::is_held(fds[0]));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines, [MAPPED_GUEST, "hi", "home-ok"], "{stdout}");
+        assert!(
+            moved.join("edited").exists(),
+            "edits land in the checked directory"
+        );
+        assert!(!secret.join("edited").exists());
+        // The next entry looks again and refuses the link.
+        let again = bwrap_enter_args(&BwrapOpts {
+            root_store_path: root.to_string_lossy().into_owned(),
+            home_dir: own.to_string_lossy().into_owned(),
+            workdir_host_path: worktree.to_string_lossy().into_owned(),
+            guest_workdir: Some(MAPPED_GUEST.to_string()),
+            command: vec!["/bin/true".into()],
+            ..Default::default()
+        });
+        assert!(again.is_err());
+        std::fs::remove_file(&worktree).unwrap();
+        std::fs::rename(&moved, &worktree).unwrap();
+        assert!(
+            worktree.join("edited").exists(),
+            "edits land in the home session"
+        );
+        // Only the mount point of the tmpfs reaches the thread's home on disk.
+        assert!(!own.join(".t3/worktrees").exists());
     }
 
     /// The bug this guards: every consumer passes the resolved guest path to

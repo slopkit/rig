@@ -274,6 +274,7 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
         Ok(true) => {
             if let Some(session) = resolved {
                 state.tokens.revoke_session(&session.id);
+                crate::t3_home::revoke_home_token(&state, &session);
             }
             StatusCode::NO_CONTENT.into_response()
         }

@@ -208,7 +208,7 @@ pub async fn shell_ws(
         .get("raw_secrets")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
-    ws.on_upgrade(move |socket| shell_loop(socket, session, raw_secrets))
+    ws.on_upgrade(move |socket| shell_loop(socket, state, session, raw_secrets))
 }
 
 /// Whether `token` may run commands in `session`: a shell, an exec, or (over
@@ -218,7 +218,13 @@ pub async fn shell_ws(
 /// session ([`Token::reaches_session`]: its own session, or one it created):
 /// prompting an agent already runs arbitrary commands, so a shell is the same
 /// authority.
+///
+/// A `t3-env` home's own home token never enters that home: T3's `rig acp`
+/// holds it, and a `rig shell` from inside would loop.
 pub(crate) fn may_enter(token: &Token, session: &SessionRecord) -> bool {
+    if rig_runtime_core::t3::is_own_home_token(token, session) {
+        return false;
+    }
     token.is_administrative() || (token.reaches_session(session) && token.allows(scope::ACP))
 }
 
@@ -300,13 +306,14 @@ pub async fn exec_ws(
     ws: WebSocketUpgrade,
 ) -> Response {
     match enterable(&state, &id, &query, &headers) {
-        Ok(session) => ws.on_upgrade(move |socket| exec_loop(socket, session)),
+        Ok(session) => ws.on_upgrade(move |socket| exec_loop(socket, state, session)),
         Err(response) => *response,
     }
 }
 
 /// Spawn `command` inside the session root with pipes.
 fn spawn_exec(
+    state: &AppState,
     session: &SessionRecord,
     request: &ExecRequest,
 ) -> Result<tokio::process::Child, rig_core::core::error::RigError> {
@@ -316,15 +323,18 @@ fn spawn_exec(
     // `--clearenv`: exec sees the layout variables and the caller's env only.
     // Layer secrets are for the harness and the services, not for whatever the
     // ACP proxy decides to run.
+    let mut env: Vec<(String, String)> = request
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    env.extend(crate::t3_home::runtime_env(state, session));
     let (argv, _) = enter_session(
         session,
         request.command.clone(),
-        request
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        env,
         false,
+        crate::t3_home::entry_binds(state, session),
     )?;
     spawn_piped(&argv)
 }
@@ -335,11 +345,14 @@ fn spawn_exec(
 /// the session's user and in the session's PID namespace, so a process one
 /// entry leaves running is there for the next. `tty` keeps the PTY as the
 /// controlling terminal; without one the command gets a session of its own.
+/// `ro_binds` are `(host, guest)` read-only mounts on top
+/// ([`crate::t3_home::entry_binds`]).
 pub(crate) fn enter_session(
     session: &SessionRecord,
     command: Vec<String>,
     env: Vec<(String, String)>,
     tty: bool,
+    ro_binds: Vec<(String, String)>,
 ) -> Result<(Vec<String>, String), rig_core::core::error::RigError> {
     let fs = session
         .fs
@@ -354,6 +367,7 @@ pub(crate) fn enter_session(
         // The session's own store, as its services see it: what it (or the
         // fork it came from) installed lives in its overlay only.
         nix_store: fs.nix_store_mount(),
+        ro_binds,
         ..BwrapOpts::for_session(fs, command)
     })?;
     Ok((argv, guest_workdir))
@@ -371,9 +385,11 @@ pub(crate) fn spawn_piped(
         .args(&argv[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| rig_core::core::error::RigError::new(format!("cannot spawn exec: {e}")))
+        .stderr(std::process::Stdio::piped());
+    rig_runtime_core::bwrap::held_dirs::inherit_tokio(&mut command, argv);
+    let spawned = command.spawn();
+    rig_runtime_core::bwrap::held_dirs::release(argv);
+    spawned.map_err(|e| rig_core::core::error::RigError::new(format!("cannot spawn exec: {e}")))
 }
 
 /// The shell `rig shell` runs in a session: `RIG_ATTACH_SHELL`, else
@@ -424,7 +440,7 @@ where
     }
 }
 
-async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
+async fn exec_loop(mut socket: WebSocket, state: AppState, session: SessionRecord) {
     // First frame: the command.
     let request = loop {
         match socket.recv().await {
@@ -446,7 +462,7 @@ async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
         }
     };
 
-    let mut child = match spawn_exec(&session, &request) {
+    let mut child = match spawn_exec(&state, &session, &request) {
         Ok(child) => child,
         Err(err) => {
             let _ = socket
@@ -554,11 +570,18 @@ async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
         .await;
 }
 
-async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: bool) {
+async fn shell_loop(
+    socket: WebSocket,
+    state: AppState,
+    session: SessionRecord,
+    _raw_secrets: bool,
+) {
     let shell = session_shell();
-    let env = shell_env(&session, &shell);
+    let mut env = shell_env(&session, &shell);
+    env.extend(crate::t3_home::runtime_env(&state, &session));
     let command = vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()];
-    let Ok((argv, guest_workdir)) = enter_session(&session, command, env, true) else {
+    let binds = crate::t3_home::entry_binds(&state, &session);
+    let Ok((argv, guest_workdir)) = enter_session(&session, command, env, true, binds) else {
         return;
     };
     pty_loop(socket, argv, guest_workdir).await;
@@ -623,6 +646,16 @@ impl PtyProcess {
     /// Spawn `argv` under a new `cols`×`rows` terminal, from `cwd` when it
     /// exists on this host.
     pub(crate) fn spawn(argv: &[String], cwd: &str, cols: u16, rows: u16) -> Result<Self, String> {
+        // portable-pty closes every inherited descriptor in the child, so a
+        // home-mapped workdir (bound by descriptor) cannot be entered here.
+        if !rig_runtime_core::bwrap::held_dirs::in_argv(argv).is_empty() {
+            rig_runtime_core::bwrap::held_dirs::release(argv);
+            return Err(
+                "a terminal cannot enter a session whose workdir is a T3 home mapping; \
+                 use exec or the home session"
+                    .to_string(),
+            );
+        }
         let pty = portable_pty::native_pty_system()
             .openpty(portable_pty::PtySize {
                 rows,
@@ -828,6 +861,7 @@ mod tests {
         }
         let dir = crate::test_support::tempdir().unwrap();
         let session = test_session(dir.path());
+        let state = crate::test_support::test_state(dir.path());
 
         let request = ExecRequest {
             command: vec![
@@ -844,7 +878,7 @@ mod tests {
             .build()
             .expect("runtime");
         let (code, out, err) = runtime.block_on(async move {
-            let mut child = spawn_exec(&session, &request).expect("spawn");
+            let mut child = spawn_exec(&state, &session, &request).expect("spawn");
             let stdout = child.stdout.take().unwrap();
             let stderr = child.stderr.take().unwrap();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
@@ -875,10 +909,11 @@ mod tests {
     fn exec_refuses_an_empty_command() {
         let dir = crate::test_support::tempdir().unwrap();
         let session = test_session(dir.path());
+        let state = crate::test_support::test_state(dir.path());
         let request = ExecRequest {
             command: Vec::new(),
             env: BTreeMap::new(),
         };
-        assert!(spawn_exec(&session, &request).is_err());
+        assert!(spawn_exec(&state, &session, &request).is_err());
     }
 }

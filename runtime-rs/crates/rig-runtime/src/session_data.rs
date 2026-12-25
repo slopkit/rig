@@ -80,14 +80,18 @@ async fn session_files_route(
         .is_some_and(|value| value == "1" || value == "true");
     let files = if root {
         tokio::task::spawn_blocking(move || {
-            rig_runtime_core::session_files::root_files(
+            let workdir = rig_runtime_core::session_fs::held_workdir(&fs).ok()?;
+            Some(rig_runtime_core::session_files::root_files(
                 std::path::Path::new(&fs.home_dir),
-                std::path::Path::new(&fs.workdir_host_path),
+                workdir.path(),
                 fs.guest_workdir(),
                 limit,
-            )
+            ))
         })
         .await
+        .map(Option::unwrap_or_default)
+    } else if fs.is_home_mapped() {
+        return mapped_refusal();
     } else {
         let user = match rig_runtime_core::session_ns::session_identity(&fs) {
             Ok(user) => user,
@@ -182,9 +186,10 @@ async fn session_file_route(
         return bad_request("missing file path");
     }
     match tokio::task::spawn_blocking(move || {
+        let workdir = rig_runtime_core::session_fs::held_workdir(&fs)?;
         rig_runtime_core::session_files::read_file(
             std::path::Path::new(&fs.home_dir),
-            std::path::Path::new(&fs.workdir_host_path),
+            workdir.path(),
             fs.guest_workdir(),
             &query.path,
         )
@@ -205,6 +210,7 @@ async fn session_git_status_route(
     let (workdir, user) = match session_git_target(&state, &id) {
         Ok(Some(target)) => target,
         Ok(None) => return not_found("session", &id),
+        Err(err) if err.message == MAPPED_REFUSAL => return mapped_refusal(),
         Err(err) => return internal(err),
     };
     match tokio::task::spawn_blocking(move || {
@@ -233,6 +239,7 @@ async fn session_git_diff_route(
     let (workdir, user) = match session_git_target(&state, &id) {
         Ok(Some(target)) => target,
         Ok(None) => return not_found("session", &id),
+        Err(err) if err.message == MAPPED_REFUSAL => return mapped_refusal(),
         Err(err) => return internal(err),
     };
     let path = query.path.filter(|path| !path.trim().is_empty());
@@ -247,6 +254,16 @@ async fn session_git_diff_route(
     }
 }
 
+/// Why git does not run on a T3 thread session's workdir: it is the home
+/// session's worktree, which that session changes at will, and git runs on a
+/// workdir by path.
+const MAPPED_REFUSAL: &str =
+    "this session works on a T3 home's worktree; T3 shows its files and git state";
+
+fn mapped_refusal() -> Response {
+    (StatusCode::CONFLICT, format!("{MAPPED_REFUSAL}\n")).into_response()
+}
+
 /// The session's workdir and the user git runs as there.
 type GitTarget = (PathBuf, Option<rig_runtime_core::session_ns::Identity>);
 
@@ -254,6 +271,9 @@ fn session_git_target(state: &AppState, id: &str) -> Result<Option<GitTarget>, R
     let Some(fs) = session_fs(state, id) else {
         return Ok(None);
     };
+    if fs.is_home_mapped() {
+        return Err(RigError::new(MAPPED_REFUSAL));
+    }
     let user = rig_runtime_core::session_ns::session_identity(&fs)?;
     Ok(Some((PathBuf::from(fs.workdir_host_path), user)))
 }

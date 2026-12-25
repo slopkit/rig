@@ -64,6 +64,9 @@ pub struct Claims {
     /// The age X25519 identity that opens the bag: its 32 secret bytes,
     /// base64url.
     pub bag_identity: String,
+    /// A home token's owner id ([`crate::tokens::Token::delegate_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_of: Option<String>,
 }
 
 impl std::fmt::Debug for Claims {
@@ -242,6 +245,7 @@ mod tests {
             parent: Some(crate::token_bags::new_jti()),
             agents: Some(vec!["reviewer".into(), "coder".into()]),
             bag_identity: URL_SAFE_NO_PAD.encode([7u8; 32]),
+            delegate_of: None,
         }
     }
 

@@ -1171,7 +1171,9 @@ impl SessionRegistry {
         Ok(true)
     }
 
-    /// Preserve declared state, remove home + workdir, mark `recycled`.
+    /// Preserve declared state, remove home + workdir, mark `recycled`. A
+    /// `persistentHome` session keeps its home; processes and the Nix overlay
+    /// still go.
     pub async fn recycle_session(&self, id: &str, now: &str) -> Result<bool, RigError> {
         let lock = self.runtime_lock(id);
         let _guard = lock.lock().await;
@@ -1232,8 +1234,9 @@ impl SessionRegistry {
         // start; only `state/` survives.
         let session_dir = crate::session_fs::SessionFsLayout::new(&self.data_dir, id).session_dir;
         let protected = protected_workdir(&old);
+        let keep_home = keeps_home(&old);
         for (name, path) in crate::gc::list_dir(&session_dir) {
-            if name != "state" {
+            if name != "state" && !(keep_home && name == "home") {
                 remove_contained(&path, protected.as_deref());
             }
         }
@@ -1250,6 +1253,8 @@ impl SessionRegistry {
         record.avatar_url = old.avatar_url.clone();
         record.extra = old.extra.clone();
         record.handed_to = old.handed_to.clone();
+        record.home_token = old.home_token.clone();
+        record.home_token_jti = old.home_token_jti.clone();
         record.acp = old.acp.clone().map(|mut acp| {
             if acp.guest_workdir.is_none() {
                 acp.guest_workdir = spec.guest_workdir.clone();
@@ -1261,8 +1266,13 @@ impl SessionRegistry {
         record.own_as(&spec);
         self.db.upsert(&record)?;
         runtime_log(format!(
-            "session {} was recycled; starting it over in a fresh home",
-            record.address()
+            "session {} was recycled; starting it over in {}",
+            record.address(),
+            if keep_home {
+                "its kept home"
+            } else {
+                "a fresh home"
+            }
         ));
         crate::analytics::begin_session(&record);
         Ok((record, spec))
@@ -1513,6 +1523,19 @@ impl SessionRegistry {
             }
         }
 
+        // T3 server versions (`t3::cache`): the newest two and any a live
+        // `t3-env` process maps stay.
+        let cache = crate::t3::cache::T3Cache::of(&self.data_dir);
+        let in_use = crate::t3::cache::versions_in_use();
+        let removed = cache.gc(&in_use, grace);
+        if !removed.is_empty() {
+            runtime_log(format!(
+                "gc: removed T3 {} from the cache",
+                removed.join(", ")
+            ));
+        }
+        report.t3_versions += removed.len();
+
         if !retention.is_zero() {
             let old: Vec<String> = records
                 .iter()
@@ -1685,6 +1708,9 @@ impl SessionRegistry {
                 "meta.json",
                 "secretGuard.sock",
             ] {
+                if name == "home" && keeps_home(record) {
+                    continue;
+                }
                 remove_contained(&session_dir.join(name), protected.as_deref());
             }
             // The per-session Nix overlay (`nix/`) is left to the GC pass: it
@@ -2236,6 +2262,14 @@ fn remove_dir_on_device(dir: &Path, dev: u64, protected: Option<&Path>) {
     let _ = std::fs::remove_dir(dir);
 }
 
+/// Whether recycle keeps `record`'s home (`lifecycle.persistentHome`).
+fn keeps_home(record: &SessionRecord) -> bool {
+    record
+        .lifecycle
+        .as_ref()
+        .is_some_and(|lifecycle| lifecycle.persistent_home)
+}
+
 /// Resolve a session's lifecycle policy from the materialized agent manifest,
 /// falling back to the runtime's configured defaults.
 pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecycle {
@@ -2243,6 +2277,7 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
         idle_timeout_ms: defaults.idle_timeout_ms,
         recycle_after_ms: defaults.recycle_after_ms,
         keep_paths: Vec::new(),
+        persistent_home: false,
     };
     let Ok(text) = crate::beneath::read_home_text(home, "runtime.json") else {
         return lc;
@@ -2258,6 +2293,9 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
     }
     if let Some(n) = lifecycle.get("recycleAfterMs").and_then(Value::as_u64) {
         lc.recycle_after_ms = n;
+    }
+    if let Some(keep) = lifecycle.get("persistentHome").and_then(Value::as_bool) {
+        lc.persistent_home = keep;
     }
     if let Some(arr) = lifecycle.get("keepPaths").and_then(Value::as_array) {
         lc.keep_paths = arr
@@ -3798,6 +3836,7 @@ mod tests {
             idle_timeout_ms: 1,
             recycle_after_ms: 1,
             keep_paths: keep,
+            persistent_home: false,
         });
         store.upsert(&record).unwrap();
     }
@@ -3822,7 +3861,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("runtime.json"),
-            r#"{"path":"/p","lifecycle":{"idleTimeoutMs":11,"recycleAfterMs":22,"keepPaths":["a","b"]}}"#,
+            r#"{"path":"/p","lifecycle":{"idleTimeoutMs":11,"recycleAfterMs":22,"keepPaths":["a","b"],"persistentHome":true}}"#,
         )
         .unwrap();
         let lc = read_lifecycle(
@@ -3835,6 +3874,7 @@ mod tests {
         assert_eq!(lc.idle_timeout_ms, 11);
         assert_eq!(lc.recycle_after_ms, 22);
         assert_eq!(lc.keep_paths, vec!["a".to_string(), "b".to_string()]);
+        assert!(lc.persistent_home);
     }
 
     #[test]
@@ -3952,6 +3992,43 @@ mod tests {
             .exists());
     }
 
+    /// `lifecycle.persistentHome`: recycle and the start-over keep the home
+    /// (a `t3-env` user's worktrees); the rest of recycle still runs.
+    #[tokio::test]
+    async fn a_persistent_home_survives_recycle_and_the_start_over() {
+        let (dir, store) = store();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(home.join(".t3/worktrees/p")).unwrap();
+        std::fs::write(home.join(".t3/worktrees/p/f.txt"), "mine").unwrap();
+        std::fs::create_dir_all(dir.path().join("sessions/s1/nix/upper")).unwrap();
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        let mut record = store.get("s1").unwrap().unwrap();
+        record.lifecycle.as_mut().unwrap().persistent_home = true;
+        store.upsert(&record).unwrap();
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(registry
+            .recycle_session("s1", "2026-10-05T00:00:00.000Z")
+            .await
+            .unwrap());
+        assert_eq!(status(&store), SessionStatus::Recycled);
+        assert!(home.join(".t3/worktrees/p/f.txt").exists());
+
+        registry.renew_recycled("s1").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join(".t3/worktrees/p/f.txt")).unwrap(),
+            "mine"
+        );
+        assert!(!dir.path().join("sessions/s1/nix").exists());
+    }
+
     #[tokio::test]
     async fn archive_errors_without_transitioning_when_backend_cannot_park() {
         let (dir, store) = store();
@@ -4003,6 +4080,7 @@ mod tests {
                 idle_timeout_ms: 60000,
                 recycle_after_ms: 1,
                 keep_paths: vec![],
+                persistent_home: false,
             });
             store.upsert(&record).unwrap();
         }
