@@ -62,11 +62,30 @@ Sessions share the pod network namespace, so every holder's T3 server listens
 on the same loopback. A forward today reaches any loopback port. From now on,
 for a token that is not administrative, a forward to `127.0.0.1:<port>` (or
 `::1`, `localhost`) is accepted only when a process of the addressed session
-holds a listening socket on that port: the runtime reads the session's PIDs
-(its process tree under the session's bwrap) and matches their socket inodes
-against `/proc/net/tcp{,6}` LISTEN rows. Anything else is refused with
-"port <n> is not served by this session". The administrative token keeps
-today's rule.
+holds a listening socket on that port. The runtime takes the `/proc/net/tcp{,6}`
+LISTEN rows that accept the destination (bound to it or to its family's
+wildcard; `::` counts for IPv4 too), finds the processes holding each socket
+inode in `/proc/<pid>/fd`, and requires every such socket to have a holder in
+the session (`rig-runtime/src/session_listeners.rs`). A process is in the
+session when its `/home/agent` mount (`/proc/<pid>/mountinfo`) is the
+session's home, `…/sessions/<id>/home`. The process tree would not do: the
+launcher's `nohup … serve &` outlives its exec shell and is reparented away
+from it. Anything else is refused and logged as "port <n> is not served by
+this session"; the client sees russh's fixed "administratively prohibited",
+because a declining handler cannot pick the reason. The administrative token
+keeps today's rule.
+
+As built, a forward as user `t3` composes with section 1: the server resolves
+the caller's home (`ssh_server::target`, the same name exec and shell use)
+and filters on that session, so holder 2 forwarding to holder 1's T3 port is
+refused even though both servers share the loopback.
+
+Since rig 0.5.41 a root runtime (the hosted pod) gives every session a
+network namespace of its own and connects a forward inside it
+(`session_net::connect`), so a session's loopback is its own and the forward
+cannot reach another holder's server at all. The listener filter above now
+applies only where sessions still share the runtime's network: a runtime that
+is not root (`ssh_server::Forward::Session { served_only }`).
 
 ## 3. A persistent home
 
@@ -79,6 +98,10 @@ with the other `lifecycle` keys):
   T3's server runs between logins, and a stop would kill it.
 - `recover()` after a pod restart relaunches the session as usual; T3's server
   starts again at the next launch, which the launcher does on its own.
+
+As built, `0` is skipped in the reaper's `due_actions`, and the Nix options
+are `ints.unsigned` plus `lifecycle.persistentHome` (bool), carried into
+`runtime.json`.
 
 ## 4. The home session's runtime credential
 
@@ -99,6 +122,25 @@ owner's bag is not copied into it: sessions it creates get the owner's bag the
 way an owner-created session does (`creation_bag` resolves through
 `delegateOf`).
 
+As built (`rig-runtime/src/t3_home.rs`, `TokenBags::mint_delegate`): the
+token is kept sealed on the home's record (`homeTokenSealed`, `homeTokenJti`)
+and re-minted when it stops validating (the old one is revoked); a JWT owner
+is its parent, so revoking the owner revokes it, and an opaque owner is
+checked at `validate`. `ws::may_enter` refuses it on its own home
+(`t3::is_own_home_token`), and deleting the home revokes it. The
+administrative owner lends its home token nothing of the runner: such a
+token reaches and owns only the sessions it creates, under its own `jti`, so
+they are never the operator's tenant.
+
+On a root runtime the home has a network of its own, and the pod's
+`127.0.0.1:<runtime port>` is not reachable from it. There `RIG_RUNTIME_URL`
+is a loopback port inside the home's network namespace that the runtime
+listens on itself (`t3_home::session_url`, `session_net::listen_in`: a thread
+enters the namespace, binds, and ends). It is the runtime's port number when
+the home has not taken it, else any free one; the whole router serves it, so
+every route still asks for a token. The listener goes once that namespace is
+not the holder's any more, and the next entry makes one in the new one.
+
 ## 5. Thread sessions work on the home's worktree
 
 T3 puts worktrees under `$HOME/.t3/worktrees/…` (`DEFAULT_SERVER_HOME` is
@@ -106,7 +148,10 @@ hard-coded to `$HOME/.t3`), so a thread's ACP `cwd` is a path inside the home
 session's `/home/agent`. `session/new` gains a **home mapping** before the
 existing cwd checks:
 
-- When the caller is a home token of session `H` (or `H`'s owner) and `cwd`
+- When the caller is a home token of session `H` (or `H`'s owner, where a
+  home token delegating to that owner counts as the owner:
+  `t3::owns_home(token, H)`, which compares `Token::owner_id()` with
+  `t3::home_owner(H)`) and `cwd`
   lies inside `H`'s guest home (`/home/agent/<rel>`, `<rel>` not empty), the
   workdir becomes `Host { path: $RIG_DATA_DIR/sessions/<H>/home/<rel> }` and the
   guest workdir stays `cwd`.
@@ -116,6 +161,59 @@ existing cwd checks:
   workdir only, and only when its first component under `/home/agent` is not
   an entry of the new session's materialized home (so `.config`, `.claude`, the
   harness's own files are never shadowed). `.t3` and any user directory pass.
+
+As built (`rig-runtime/src/workdir_authority.rs`):
+
+- The mapping applies when `session/new` carries no `_meta.rig.workdir` (an
+  explicit workdir keeps its meaning) and the caller is a token bound to no
+  session. `home_mapping(token, registry, cwd) -> Result<Option<MappedWorkdir>,
+  String>` answers `Ok(None)` when no mapping applies (the usual cwd rules
+  decide) and an error when one applies and the path is unusable. `H` is
+  `home_of(token, registry)`: the one live `t3-env` session the token reaches
+  (`Token::reaches_session`); none means no mapping, several are refused as
+  ambiguous. A home token (`delegateOf` set) maps into its own home first
+  (`t3::is_own_home_token`); any other token's candidates are the homes it
+  owns (`t3::owns_home`), so a caller that merely reaches someone else's home
+  gets no mapping.
+- "Mapped" is not stored: a guest path inside `/home/agent` is legal exactly
+  when the host workdir is the same `<rel>` inside another session's home
+  under the same `sessions/` directory (`bwrap::home_workdir_error`). That
+  check is lexical: `H`'s processes change its tree at will, so the runtime
+  never resolves the path. `home_mapping` and every bwrap entry open it by
+  descriptor beneath the sessions directory with no link followed
+  (`beneath::Root::open_dir`), which is the existence and no-symlink check. `<rel>` may not start
+  with `workdir`, the link the client-path layout owns. The materialized-home
+  check runs once, when the session's home is prepared.
+- bwrap binds the home, then a tmpfs on `/home/agent/<first>`, the remaining
+  ancestors inside it, and the worktree on the guest path, so nothing but the
+  tmpfs mount point lands in the thread session's home on disk.
+- The bind is by descriptor, so `H` cannot swap a component of `<rel>` for a
+  symlink between that check and the mount: at each entry the runtime opens
+  `<rel>` beneath the sessions directory with `openat2(RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS)` (or one `O_NOFOLLOW` component at a time without
+  `openat2`; `bwrap::held_dirs::open_mapped`) and passes the result as
+  `--bind-fd <n> <guest path>`. Every spawn site of a bwrap argv
+  (`session_processes`, `session_services`, `harness_runner`, triggers,
+  `ws::spawn_piped`) keeps that fd across exec (`held_dirs::inherit`) and
+  closes it after the spawn (`held_dirs::release`); an fd no one spawned is
+  closed after 300 s. A spawn that forgets `inherit` fails closed: bwrap cannot
+  find `/proc/self/fd/<n>`.
+- The PTY entry (`rig shell` with a terminal, `/shell/ws`) runs through
+  portable-pty, which closes inherited descriptors, so it refuses an argv with
+  `--bind-fd`: a mapped thread session has no interactive terminal. Exec
+  without a PTY and the harness work as usual.
+- On a root runtime the thread session runs as `H`'s session user:
+  `session_ns::owner_key` keys a workdir inside `sessions/<H>/` by
+  `sessions/<H>`, so the thread writes `H`'s files as their owner and
+  `own_session_files` changes no owner in `H`'s tree.
+- The runtime runs nothing on a mapped workdir by path
+  (`SessionFs::is_home_mapped`). The file routes read it through
+  `session_fs::held_workdir` (`/proc/self/fd/<n>` of a descriptor opened as
+  above). Git (`/files` without `root`, `/git/status`, `/git/diff`, ACP's
+  `_rig/git_status` and `_rig/file_diff`) runs in a sandbox that binds the
+  workdir by path, so it answers 409 or is skipped there; so are the dev-env
+  evaluation and overlay export. T3 shows the worktree's files and git state
+  itself.
 
 ## 6. `host` workdirs need authority
 
@@ -127,13 +225,28 @@ needs the administrative token; use persistent:NAME or clone:URL". `rig acp`
 against a remote runtime already sends `persistent:t3-…`, and boxes use the
 administrative token or a mapping, so no current client breaks.
 
+As built, this is rig 0.5.41's rule (`session_ns::host_workdir_refusal`):
+on a root runtime only the administrative caller may use a `host` workdir, on
+`POST /v1/sessions` (403), ACP `session/new` and a trigger's `workdirHost`. A
+runtime that is not root (a box, `rig runtime start`) has one owner who holds
+every token and keeps allowing it. The home mapping is the one exception: the
+runtime computes that workdir itself and never takes it from the client. The
+branch's own `RIG_SHARED_RUNNER=1` switch was dropped when it was ported onto
+0.5.41: the shared runner is the root pod, where the rule already holds.
+
 ## 7. One T3 server cache for the runner, pulled only when needed
 
 The release archive unpacks to about 520 MB, and production storage is 20 GiB
 and cannot grow, so the runner keeps one copy per T3 version:
 
 - Cache: `$RIG_DATA_DIR/cache/t3/<version>/` holding the unpacked archive and
-  `.install-complete` (the launcher's own marker). Only the runtime writes it.
+  `.install-complete` (the launcher's own marker). Only the runtime writes it,
+  in its own directory, never on a session path. It unpacks as itself, so it
+  takes only directories, regular files and symlinks (a hard link could name
+  any file of the runtime's filesystem), masks set-id, sticky and group/other
+  write bits, keeps no owner, and grants the session user search down to the
+  entry (`session_ns::grant_search`): a session reads the cache through a
+  read-only bind and cannot change it.
 - Fill: when an exec channel into a `t3-env` session receives the launcher's
   runner script on stdin, the server reads its `T3_ARCHIVE_VERSION=…` line
   (first 64 KiB, the launcher's own placeholder format). For a version the
@@ -152,6 +265,15 @@ and cannot grow, so the runner keeps one copy per T3 version:
   holder the space.
 - GC: a cache version that no running `t3-env` process maps and that is older
   than the newest two is removed by the GC pass.
+
+As built (`rig-runtime-core/src/t3/cache.rs`): the SSH server reads stdin
+ahead only for an exec without a PTY (`peek_stdin`, at most 64 KiB, replayed
+unchanged to the shell); the allow-list is `RIG_T3_RELEASE_BASES`
+(comma-separated), default `https://github.com/pingdotgg/t3code/releases/download`;
+"mapped" is read from `/proc/*/mountinfo`. Verified by hand against
+`0.1.18-nightly.20261223.6656`: the first holder's launch downloaded and
+unpacked once (517 MB) and took 12 s, the second holder's took 2.4 s with no
+download, and `t3 serve` ran from the read-only bind.
 
 ## 8. The `t3-env` agent
 
@@ -223,6 +345,6 @@ T3 desktop → Add environment → SSH → `slopkit-t3`.
 
 ## Out of scope
 
-- Network namespaces per session (forward filtering is the stopgap).
+- Network namespaces per session: rig 0.5.41 added them (section 2).
 - Previews: T3's headless Chromium inside `t3-env`.
 - T3 Connect and the web or mobile clients for the hosted environment.
