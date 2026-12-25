@@ -5,16 +5,16 @@
   collectHooks =
     layers: compose: lib.concatMap (n: map (h: h // { layer = n; }) layers.${n}.hooks) compose;
 
+  # The agent's own models come last. `effort` and `cacheLifetime` are present
+  # only when set.
   collectModels =
-    layers: compose:
+    layers: compose: agentModels:
     lib.foldl'
       (
-        acc: n:
-        let
-          m = layers.${n}.models;
-        in
-        {
-          default = if m.default != null then m.default else acc.default;
+        acc: m:
+        acc
+        // lib.filterAttrs (_: v: v != null) (builtins.removeAttrs m [ "providers" ])
+        // {
           providers = acc.providers // m.providers;
         }
       )
@@ -22,7 +22,7 @@
         default = null;
         providers = { };
       }
-      compose;
+      (map (n: layers.${n}.models) compose ++ [ agentModels ]);
 
   # Later compose entries win on the same tool name (same rule as skills).
   # Names must be OpenAI/DeepSeek function names: letters, digits, `_`, `-`.

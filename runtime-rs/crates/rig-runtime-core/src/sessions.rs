@@ -27,7 +27,7 @@ use crate::session::{
 };
 use crate::session_names::allocate_session_name;
 use crate::session_turn::enqueue_session_turn_recording;
-use crate::store::SessionStore;
+use crate::store::{SessionStore, SessionUsage};
 
 /// How long an inline turn waits for a session that is still `creating` to
 /// settle before giving up. Kept below the agent chat's readiness timeout.
@@ -222,6 +222,11 @@ impl SessionRegistry {
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<SessionRecord>, RigError> {
         self.db.get_by_name(name)
+    }
+
+    /// What each session last reported about its tokens, by session id.
+    pub fn session_usage(&self) -> Result<HashMap<String, SessionUsage>, RigError> {
+        self.db.session_usage()
     }
 
     pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {

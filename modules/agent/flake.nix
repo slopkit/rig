@@ -143,6 +143,25 @@
               agent.compose = [ layers.behavior layers.opencode layers.deepseek ];
             };
           };
+          # Model settings a layer sets and the agent overrides, on a provider
+          # with a configurable cache next to one without.
+          opencodeModelsMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              opencode = opencodeLayer;
+              deepseek = deepseekLayer;
+              anthropic = import ../../layers/anthropic/default.nix;
+              tuned.models = { effort = "high"; cacheLifetime = "5m"; };
+            };
+            agentModule = { layers, ... }: {
+              agent = {
+                name = "opencode-models-smoke";
+                compose = [ layers.opencode layers.anthropic layers.deepseek layers.tuned ];
+                models = { default = "anthropic/claude-sonnet-5-5"; effort = "low"; };
+                conversation = { autoCompact = false; generateTitle = false; };
+              };
+            };
+          };
           worktrunkMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -484,7 +503,7 @@
               touch "$out"
             '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
-            { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
+            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
             ''
               test -f "$mat/opencode.json"
               test -f "$mat/.opencode/plugins/kit-hooks.js"
@@ -495,7 +514,16 @@
               jq -e '.providers.deepseek.env == ["DEEPSEEK_API_KEY"]' "$mat/opencode.json" >/dev/null
               jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"},{"action":"echo","resource":"*","effect":"allow"}]' "$mat/opencode.json" >/dev/null
               jq -e 'has("plugin") or has("provider") or has("permission") | not' "$mat/opencode.json" >/dev/null
+              jq -e 'has("agents") or has("compaction") | not' "$mat/opencode.json" >/dev/null
               jq -e '.disabled == true' "$mat/.config/opencode/service.json" >/dev/null
+
+              jq -e '.model == "anthropic/claude-sonnet-5-5"' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.agents == {"build":{"model":"anthropic/claude-sonnet-5-5#low"},"title":{"disabled":true}}' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.compaction == {"auto":false}' "$modelsMat/opencode.json" >/dev/null
+              # No package: OpenCode's built-in Anthropic provider applies.
+              jq -e '.providers.anthropic | has("package") or has("kind") | not' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.providers.anthropic | .env == ["ANTHROPIC_API_KEY"] and .settings == {"cache":{"ttl":"5m"}}' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.providers.deepseek.settings == {"baseURL":"https://api.deepseek.com/v1"}' "$modelsMat/opencode.json" >/dev/null
               grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
