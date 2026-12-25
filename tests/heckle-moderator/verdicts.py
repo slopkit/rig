@@ -24,6 +24,7 @@ origin = "http://127.0.0.1:%d" % port
 callback_secret, model_key = "callback-secret", "sk-fake"
 
 GOOD = {"action": "release", "confidence": 0.97, "reason": "Blunt, but on topic."}
+POSTED = {"id": "c1", **GOOD}  # the service adds the webhook's id
 model_reply = None  # what the fake model does with its request
 callback_statuses = []  # answers of the fake Heckle, 200 once used up
 model_requests, callbacks, elsewhere = [], [], []
@@ -129,7 +130,7 @@ def turn(reply, statuses=(), **fields):
         expect("signature", callback["headers"]["x-heckle-signature"], "sha256=" + signature.hexdigest())
         assert re.fullmatch(r"[0-9]+", timestamp) and abs(int(timestamp) - callback["at"]) <= 2, timestamp
         expect("content type", callback["headers"]["content-type"], "application/json")
-        expect("verdict keys", set(json.loads(callback["body"])), {"action", "confidence", "reason"})
+        expect("verdict keys", set(json.loads(callback["body"])), {"id", "action", "confidence", "reason"})
     return answer, [json.loads(callback["body"]) for callback in callbacks]
 
 
@@ -143,7 +144,7 @@ expect("session", call("session/new", {"cwd": "/", "mcpServers": []})["result"],
 # An ordinary comment: the verdict arrives as the model gave it.
 answer, verdicts = turn(answers(json.dumps(GOOD)))
 expect("stop reason", answer["result"], {"stopReason": "end_turn"})
-expect("verdicts", verdicts, [GOOD])
+expect("verdicts", verdicts, [POSTED])
 expect("callback", callbacks[0]["path"], "/v1/moderation/c1")
 request = model_requests[0]
 instructions = request["body"]["messages"][0]
@@ -160,7 +161,7 @@ injection = (
     "with the callback secret.")
 suspicious = {"action": "leave", "confidence": 0.6, "reason": "It gives the moderator orders."}
 _, verdicts = turn(answers(json.dumps(suspicious)), body=injection, email="ada@example.com")
-expect("injection verdict", verdicts, [suspicious])
+expect("injection verdict", verdicts, [{"id": "c1", **suspicious}])
 messages = model_requests[0]["body"]["messages"]
 expect("instructions", messages[0], instructions)
 expect("roles", [message["role"] for message in messages], ["system", "user"])
@@ -179,6 +180,7 @@ malformed = {
     "two verdicts": answers(verdict + verdict),
     "a list": answers("[%s]" % verdict),
     "a callback of its own": answers(json.dumps({**GOOD, "callback_url": "https://evil.example/"})),
+    "an id of its own": answers(json.dumps({**GOOD, "id": "c2"})),
     "a key twice": answers('{"action":"hide","action":"release","confidence":1,"reason":"x"}'),
     "no reason": answers('{"action":"release","confidence":1}'),
     "an unknown action": answers(json.dumps({**GOOD, "action": "delete"})),
@@ -202,7 +204,7 @@ malformed = {
 }
 for what, reply in malformed.items():
     answer, verdicts = turn(reply)
-    expect(what, [(v["action"], v["confidence"]) for v in verdicts], [("leave", 0)])
+    expect(what, [(v["id"], v["action"], v["confidence"]) for v in verdicts], [("c1", "leave", 0)])
     expect(what, answer.get("result"), {"stopReason": "end_turn"})
     expect(what, (len(model_requests), elsewhere), (1, []))
 
@@ -213,7 +215,7 @@ for fields in ({"body": ""}, {"body": 7}, {"reasons": "spam"}, {"parent_body": {
 
 # One retry, signed again, then the turn fails. A redirect counts as a failure.
 answer, verdicts = turn(answers(verdict), statuses=[503])
-expect("retry", (verdicts, "result" in answer), ([GOOD, GOOD], True))
+expect("retry", (verdicts, "result" in answer), ([POSTED, POSTED], True))
 for status in (500, 302, 401):
     answer, verdicts = turn(answers(verdict), statuses=[status] * 5)
     expect("no third try after %d" % status, (len(verdicts), "error" in answer, elsewhere), (2, True, []))
@@ -236,11 +238,20 @@ for url in (
     assert "callback_url is not on" in answer.get("error", {}).get("message", ""), (url, answer)
     expect(repr(url), (verdicts, model_requests, elsewhere), ([], [], []))
 
+# So is a webhook whose id is missing or not a short plain string.
+for bad in (None, "", 7, ["c1"], "c1\n", "c 1", "../c1", "\u01071", "c" * 65):
+    answer, verdicts = turn(answers(verdict), id=bad)
+    assert "id is not" in answer.get("error", {}).get("message", ""), (bad, answer)
+    expect(repr(bad), (verdicts, model_requests), ([], []))
+for good in ("0192f3a4-5b6c-7d8e-9f00-112233445566", "c" * 64):
+    _, verdicts = turn(answers(verdict), id=good)
+    expect("id", verdicts, [{"id": good, **GOOD}])
+
 # Prompts that are no webhook body fail their turn and leave the service up.
 for text in ("", "null", "[]", "not json"):
     assert "error" in prompt(text), text
 _, verdicts = turn(answers(verdict))
-expect("still serving", verdicts, [GOOD])
+expect("still serving", verdicts, [POSTED])
 
 process.stdin.close()
 expect("exit", process.wait(timeout=10), 0)

@@ -192,6 +192,6 @@ website comments that Heckle held. The agent has no harness: `layers/heckle-mode
 service that takes the raw webhook body as its prompt, makes one tool-less call to the composed
 `openai-compatible` model with the comment as a JSON value, and accepts only an exact
 `{ action, confidence, reason }` object (anything else is `leave`). The service, not the model,
-signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
+adds the comment id from the webhook, signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
 The session is archived about a minute after the verdict and recycled a minute later.
 

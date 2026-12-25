@@ -70,6 +70,13 @@ def text_field(payload, name):
     return value
 
 
+def comment_id(payload):
+    value = payload.get("id")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise ValueError("id is not a short plain string")
+    return value
+
+
 def callback_url(payload):
     url = payload.get("callback_url")
     # The slash ends the authority, so nothing can extend or replace the host.
@@ -202,8 +209,10 @@ def moderate(text):
     if not isinstance(payload, dict):
         raise ValueError("the webhook body is not an object")
     # Before the model call: a verdict nobody may receive is not worth one.
-    url = callback_url(payload)
-    verdict = judge(payload)
+    comment, url = comment_id(payload), callback_url(payload)
+    # The signed id ties the verdict to its comment. It is the webhook's, so
+    # the model can neither pick nor change it.
+    verdict = {"id": comment, **judge(payload)}
     post_verdict(url, verdict)
     send({"method": "session/update", "params": {"sessionId": SESSION, "update": {
         "sessionUpdate": "agent_message_chunk",
