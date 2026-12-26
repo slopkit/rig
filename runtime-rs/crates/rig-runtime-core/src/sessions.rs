@@ -136,12 +136,12 @@ impl SessionRegistry {
     /// default one named after the session. Other kinds claim nothing.
     pub fn claim_workdir(
         &self,
-        workdir: Option<&crate::schemas::WorkdirSpec>,
+        workdir: Option<&rig_core::session_wire::WorkdirSpec>,
         id: &str,
         claimant: Option<&str>,
     ) -> Result<(), RigError> {
         let name = match workdir {
-            Some(crate::schemas::WorkdirSpec::Persistent { name }) => name.as_str(),
+            Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) => name.as_str(),
             None => id,
             Some(_) => return Ok(()),
         };

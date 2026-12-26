@@ -594,7 +594,7 @@ impl SessionRegistry {
             // worker that would stall /healthz for minutes. GC removes it
             // from a blocking thread.
         }
-        if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
+        if let Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
                 remove_contained(
                     &self.data_dir.join("workdirs").join(name),
@@ -612,9 +612,9 @@ impl SessionRegistry {
 pub(crate) fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
     let fs = record.fs.as_ref()?;
     let owned = match &record.workdir {
-        Some(crate::schemas::WorkdirSpec::Clone { .. }) => true,
-        Some(crate::schemas::WorkdirSpec::Persistent { name }) => name == &record.id,
-        Some(crate::schemas::WorkdirSpec::Host { .. }) | None => false,
+        Some(rig_core::session_wire::WorkdirSpec::Clone { .. }) => true,
+        Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) => name == &record.id,
+        Some(rig_core::session_wire::WorkdirSpec::Host { .. }) | None => false,
     };
     if owned || fs.workdir_host_path.is_empty() {
         return None;
@@ -1987,7 +1987,7 @@ mod tests {
         let mut fs = fs_for(&workdir.to_string_lossy(), "");
         fs.home_dir = session.join("home").to_string_lossy().into_owned();
         let mut record = record(id, status, Some(&at), Some(fs));
-        record.workdir = Some(crate::schemas::WorkdirSpec::Persistent { name: id.into() });
+        record.workdir = Some(rig_core::session_wire::WorkdirSpec::Persistent { name: id.into() });
         record.created_at = at.clone();
         record.last_active_at = Some(at.clone());
         record.lifecycle = Some(crate::session::SessionLifecycle {

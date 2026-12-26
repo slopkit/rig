@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_rfc3339_millis;
+use rig_core::session_wire::SessionWork;
 use serde_json::Value;
 
 use crate::acp::{begin_session_turn, complete_session_turn, AcpBridge};
@@ -14,7 +15,7 @@ use crate::harness_runner::{
     enqueue_session_work, run_session_harness, CursorCallback, HarnessRunResult, TurnDelivery,
 };
 use crate::log::runtime_log;
-use crate::session::{PendingTurn, SessionRecord, SessionStatus, SessionWork};
+use crate::session::{PendingTurn, SessionRecord, SessionStatus};
 use crate::sessions::SessionRegistry;
 use crate::store::SessionStore;
 
@@ -747,8 +748,9 @@ mod tests {
     use super::*;
     use crate::acp::update_turn_id;
     use crate::harness_runner::{deliver_http_work, HarnessRunResult, WorkTimeouts};
-    use crate::session::{SessionRecord, SessionWork};
+    use crate::session::SessionRecord;
     use crate::session_logs::{LogStream, SessionLogStore};
+    use rig_core::session_wire::SessionWork;
     use serde_json::json;
     use std::io::{Read, Write};
     use std::net::TcpListener;
