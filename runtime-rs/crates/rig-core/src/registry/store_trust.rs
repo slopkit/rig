@@ -269,6 +269,31 @@ impl StoreTarget {
         }))
     }
 
+    /// Forget who installed every path the store no longer holds. An
+    /// untrusted install never downgrades a record, so a trusted one that
+    /// outlives its path would vouch for whatever is put there next. Call it
+    /// with no install running (the runtime's GC pass). Returns how many
+    /// records went.
+    pub fn forget_absent(&self) -> Result<usize, RigError> {
+        if !self.sources.as_ref().is_some_and(|path| path.is_file()) {
+            return Ok(0);
+        }
+        let Some(mut db) = self.sources_db()? else {
+            return Ok(0);
+        };
+        let recorded = db
+            .prepare("SELECT path FROM path_source")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let tx = db.transaction()?;
+        let mut forgotten = 0;
+        for path in recorded.iter().filter(|path| !self.exists(path)) {
+            forgotten += tx.execute("DELETE FROM path_source WHERE path = ?", [path])?;
+        }
+        tx.commit()?;
+        Ok(forgotten)
+    }
+
     fn sources_db(&self) -> Result<Option<Connection>, RigError> {
         let Some(path) = &self.sources else {
             return Ok(None);
@@ -461,6 +486,26 @@ pub(crate) mod tests {
             .record([path], PathSource::Untrusted, "upload")
             .unwrap();
         assert_eq!(store.source(path).unwrap(), Some(PathSource::Trusted));
+    }
+
+    #[test]
+    fn a_record_does_not_outlive_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kept";
+        let gone = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-gone";
+        fake_store(dir.path(), &[(kept, A)]);
+        let store = StoreTarget::chroot(dir.path());
+        assert_eq!(store.forget_absent().unwrap(), 0, "nothing recorded yet");
+        store
+            .record([kept, gone], PathSource::Trusted, "https://repo")
+            .unwrap();
+        assert_eq!(store.forget_absent().unwrap(), 1);
+        assert_eq!(store.source(kept).unwrap(), Some(PathSource::Trusted));
+        // What an upload then puts there is the upload's.
+        store
+            .record([gone], PathSource::Untrusted, "upload")
+            .unwrap();
+        assert_eq!(store.source(gone).unwrap(), Some(PathSource::Untrusted));
     }
 
     #[test]

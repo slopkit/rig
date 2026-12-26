@@ -300,6 +300,16 @@ impl SessionRegistry {
                                 &self.data_dir.join("store"),
                                 &doomed,
                             );
+                        // Still under the store lock: no install runs.
+                        let store = rig_core::registry::store_trust::StoreTarget::chroot(
+                            &self.data_dir.join("store"),
+                        );
+                        if let Err(err) = store.forget_absent() {
+                            runtime_log(format!(
+                                "gc: cannot forget who installed the deleted paths: {}",
+                                err.message
+                            ));
+                        }
                     }
                     None => runtime_log(
                         "gc: store GC skipped: cannot compute the store closure of referenced roots; \

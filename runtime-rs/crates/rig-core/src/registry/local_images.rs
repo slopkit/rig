@@ -265,6 +265,61 @@ pub fn pulls_of_materialize(
     Ok(out)
 }
 
+/// The registry pulls that installed `materialize_store_path` as a version
+/// their tag has since moved on from: `images` holds only the newest one,
+/// `image_digests` the card of each. Every entry carries only the digests of
+/// cards that name the path. What a card says of a path is not what the store
+/// holds under that name now, so a caller that grants something on it also
+/// asks who installed the path (`StoreTarget::source`).
+pub fn replaced_pulls_of_materialize(
+    db: &Connection,
+    materialize_store_path: &str,
+) -> Result<Vec<PulledFrom>, RigError> {
+    if materialize_store_path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT i.image, d.digest, d.card_json FROM image_digests d
+         JOIN images i ON i.id = d.image_id
+         WHERE i.source = 'pull' AND i.materialize_store_path IS NOT ?1
+           AND instr(d.card_json, ?1) > 0
+         ORDER BY i.id, d.id",
+    )?;
+    let rows = stmt
+        .query_map([materialize_store_path], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out: Vec<PulledFrom> = Vec::new();
+    for (image, digest, card) in rows {
+        // The text match only narrows the rows; the card's own fields decide.
+        let Ok(card) = serde_json::from_str::<ArtifactCard>(&card) else {
+            continue;
+        };
+        let named =
+            card.materialize_store_path.as_deref() == Some(materialize_store_path)
+                || card.systems.iter().flatten().any(|(_, c)| {
+                    c.materialize_store_path.as_deref() == Some(materialize_store_path)
+                });
+        let Some(repository) = pulled_repository(&image).filter(|_| named) else {
+            continue;
+        };
+        match out.iter_mut().find(|p| p.repository == repository) {
+            Some(pull) if pull.digests.contains(&digest) => {}
+            Some(pull) => pull.digests.push(digest),
+            None => out.push(PulledFrom {
+                repository,
+                digests: vec![digest],
+            }),
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LocalAgent {
     pub id: i64,
