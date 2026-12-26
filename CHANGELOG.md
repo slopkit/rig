@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Added `layers/diagram-design`: the `diagram-design` skill from cathrynlavery/diagram-design, pinned at one commit, with a `python3` that imports Playwright, a Chromium-only Playwright browsers store (`PLAYWRIGHT_BROWSERS_PATH` and `PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS` as non-required defaults), the skill's stdio MCP server as `diagram-design` (`check`, `render`, `export`), upstream's `/export-diagram` and four `/import-*` commands for Claude Code and OpenCode from the same tree, egress to `fonts.googleapis.com` and `fonts.gstatic.com`, and an `AGENTS.md` line to run the checks before handing a diagram over. The browsers store and the pinned tree are in the session root's closure. No shipped agent composes it except its demo.
+- Added the `diagram-design-demo` agent: OpenCode with `diagram-design` and `openrouter`, on OpenRouter's free GLM 5.3.
 - Added `layers/ponytail`: the `ponytail`, `ponytail-review`, `ponytail-audit` and `ponytail-debt` skills from DietrichGebert/ponytail, pinned at one commit, their four OpenCode commands (`/ponytail`, `/ponytail-review`, `/ponytail-audit`, `/ponytail-debt`) from the same tree, and an `AGENTS.md` line that applies `ponytail` at `full` level to coding work and `ponytail-review` to reviews. It composes `git` and adds no packages, hooks, MCP servers, secrets or sandbox grants.
 - Added the `ponytail-demo` agent: OpenCode with `ponytail`, `openrouter` and `python`, on OpenRouter's free GLM 5.3.
 - `layers/openrouter` lists `z-ai/glm-5.3:free` ("GLM 5.3 (OpenRouter, free)"). No agent's default model changes except the new demo's, which sets it on the agent.
