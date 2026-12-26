@@ -221,7 +221,11 @@ impl SessionRegistry {
             .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
             .collect();
         for name in stale_entries(&session_entries, now, grace) {
-            if std::fs::remove_dir_all(sessions_dir.join(&name)).is_ok() {
+            // Not `remove_dir_all`: it stops at the overlay's `work/work`
+            // (mode 0) on a runtime that is not root and leaves the rest.
+            let dir = sessions_dir.join(&name);
+            remove_contained(&dir, None);
+            if !dir.exists() {
                 report.sessions += 1;
             }
         }
@@ -1828,6 +1832,27 @@ mod tests {
             "the transcript waits out its own window"
         );
         assert_eq!(report.transcripts, 0);
+    }
+
+    /// The kernel leaves the Nix overlay's `work/work` at mode 0, which a
+    /// runtime that is not root cannot open: it must not stop the sweep, or a
+    /// deleted session's home could stay for good.
+    #[test]
+    fn an_orphan_with_an_overlay_work_dir_goes_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let orphan = dir.path().join("sessions/orphan");
+        let work = orphan.join("nix/work/work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(orphan.join("home")).unwrap();
+        std::fs::write(orphan.join("home/context.json"), "{}").unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert!(!orphan.exists());
+        assert_eq!(report.sessions, 1);
     }
 
     #[test]

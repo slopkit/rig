@@ -106,6 +106,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- GC removes a deleted session's directory on a runtime that is not root. It stopped at the Nix overlay's unreadable `work/work` and could leave the home behind for good.
 - The agent list an editor shows no longer offers an agent twice when the runtime also holds a record of it in the old `<name>@<tag>` spelling. The old entry ran the copy pulled back then, with none of the secrets its agent is allowed, so an agent picked in T3 Code could fail with "Provider is not configured". An editor that still sends the old entry gets the current agent.
 - T3 threads started from the administrator's home on the hosted runtime get `DEEPSEEK_API_KEY`, so DeepSeek agents no longer fail with "Provider is not configured: deepseek". They get no other host variable.
 - A trigger for an agent named without its registry (`agency-scaffolder`) finds the agent's current pull again. A runtime that had pulled it before refs were written `name:tag` still holds a record keyed `<repo>/agents/<name>@<tag>`, which nothing refreshes and the lookup found first. Since secrets go only to images from an allowlisted repository, and that key names none, every such trigger answered `503 provider secret missing`. The old record now gives way to the same registry's current one.
