@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use super::looks_like_path;
 use crate::cli::args::PublishArgs;
 use crate::core::error::RigError;
 use crate::core::image_ref::{format_image_ref, is_image_repo_ref, ImageKind, ImageRef};
@@ -170,20 +171,6 @@ fn publish_kind(image: &str) -> AgentKind {
     } else {
         AgentKind::Agent
     }
-}
-
-/// True when `raw` names a filesystem path rather than an artifact.
-fn looks_like_path(raw: &str) -> bool {
-    if is_image_repo_ref(raw) {
-        return false;
-    }
-    let path = Path::new(raw);
-    path.is_absolute()
-        || raw == "."
-        || raw == ".."
-        || raw.starts_with("./")
-        || raw.starts_with("../")
-        || raw.contains('/')
 }
 
 fn file_name_of(raw: &str) -> String {
