@@ -63,7 +63,7 @@ impl SessionRegistry {
         &self,
         id: &str,
         backend: &str,
-        workdir: Option<rig_core::session_wire::WorkdirSpec>,
+        workdir: Option<crate::schemas::WorkdirSpec>,
         guest_workdir: Option<String>,
     ) -> Result<SessionRecord, RigError> {
         if !self.backends.contains_key(backend) {
