@@ -545,16 +545,19 @@ pub fn realize_pulled_image(
             // Nothing else may stand in for the image now.
             target.plan(infos(), false)?;
         }
+        let recorded: Vec<&str> = if closure.is_empty() {
+            paths.iter().map(String::as_str).collect()
+        } else {
+            closure.iter().map(|(path, _)| path.as_str()).collect()
+        };
+        // Trusted or not: until the copy is done and recorded, nobody vouches
+        // for a path this pull is the one to install.
+        target.claim_untrusted(recorded.iter().copied(), &pulled.image)?;
         copy_from_cache(&pulled.cache_url, dest_store, &paths)?;
         let source = if trusted {
             crate::registry::store_trust::PathSource::Trusted
         } else {
             crate::registry::store_trust::PathSource::Untrusted
-        };
-        let recorded: Vec<&str> = if closure.is_empty() {
-            paths.iter().map(String::as_str).collect()
-        } else {
-            closure.iter().map(|(path, _)| path.as_str()).collect()
         };
         target.record(recorded, source, &pulled.image)?;
     }

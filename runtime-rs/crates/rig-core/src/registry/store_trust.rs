@@ -242,25 +242,32 @@ impl StoreTarget {
         Ok(())
     }
 
-    /// Record that an untrusted install is about to copy `paths`, none of
-    /// which the store holds: whatever was recorded for an earlier content of
-    /// that name no longer applies, trusted or not. Call it before the copy,
-    /// so one cut short never leaves its content under an older record.
+    /// Mark what an install is about to copy as untrusted: a path the store
+    /// does not hold gets new content, so whatever was recorded for an earlier
+    /// one of that name no longer applies. Every installer calls it before its
+    /// copy, so one cut short never leaves its content under an older trusted
+    /// record; a trusted pull upgrades its paths afterwards ([`Self::record`]).
+    /// A path the store holds is reused and keeps its record.
     pub fn claim_untrusted<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a str>,
         label: &str,
     ) -> Result<(), RigError> {
-        let Some(db) = self.sources_db()? else {
+        let Some(mut db) = self.sources_db()? else {
             return Ok(());
         };
+        let tx = db.transaction()?;
         for path in paths {
-            db.execute(
+            if self.registered(path) {
+                continue;
+            }
+            tx.execute(
                 "INSERT INTO path_source (path, trusted, source) VALUES (?1, 0, ?2)
                  ON CONFLICT(path) DO UPDATE SET trusted = 0, source = excluded.source",
                 [&format!("/nix/store/{}", basename(path)), label],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -555,17 +562,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_path_an_upload_copies_in_loses_an_older_trusted_record() {
+    fn a_path_an_install_copies_in_loses_an_older_trusted_record() {
         let dir = tempfile::tempdir().unwrap();
         let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-home";
-        fake_store(dir.path(), &[]);
+        let held = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-held";
+        fake_store(dir.path(), &[(held, A)]);
         let store = StoreTarget::chroot(dir.path());
+        store
+            .record([path, held], PathSource::Trusted, "https://repo")
+            .unwrap();
+        store.claim_untrusted([path, held], "upload").unwrap();
+        // What the store holds is reused, not copied: its record stays.
+        assert_eq!(store.source(held).unwrap(), Some(PathSource::Trusted));
+        assert_eq!(store.source(path).unwrap(), Some(PathSource::Untrusted));
+        assert_eq!(store.trusted_pull(path).unwrap(), None);
+        // An untrusted pull's own record afterwards changes nothing; a
+        // trusted one vouches for the path again.
+        store
+            .record([path], PathSource::Untrusted, "https://other")
+            .unwrap();
+        assert_eq!(store.trusted_pull(path).unwrap(), None);
         store
             .record([path], PathSource::Trusted, "https://repo")
             .unwrap();
-        store.claim_untrusted([path], "upload").unwrap();
-        assert_eq!(store.source(path).unwrap(), Some(PathSource::Untrusted));
-        assert_eq!(store.trusted_pull(path).unwrap(), None);
+        assert!(store.trusted_pull(path).unwrap().is_some());
     }
 
     #[test]
