@@ -24,7 +24,7 @@ use rig_nix::build::build_out_path;
 use rig_nix::eval::eval_catalog;
 use rig_nix::system::host_nix_system;
 
-use crate::backends::{Backend, Capabilities, Fetch};
+use crate::backends::{ensure_suspendable, Backend, Capabilities, Fetch};
 use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
@@ -707,12 +707,7 @@ impl Backend for NixBackend {
     }
 
     async fn suspend(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        if !matches!(record.status, SessionStatus::Running | SessionStatus::Idle) {
-            return Err(RigError::new(format!(
-                "cannot suspend session in status {}",
-                record.status.as_str()
-            )));
-        }
+        ensure_suspendable(record)?;
         // No RAM snapshot — park as idle.
         record.status = SessionStatus::Idle;
         Ok(())
