@@ -20,18 +20,18 @@ fi
 git config user.email "ci@${CI_SERVER_HOST}"
 git config user.name "rig-ci"
 git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
-remote="https://${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+# The user name keeps the runner's own rules out: they rewrite this project's
+# plain URL to a job-token one, which cannot push. With proactiveAuth git asks
+# for the password before its first request instead of sending an empty one.
+remote="https://oauth2@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
 # git asks this helper for the credentials, and it reads the token from the
 # environment. A token in the URL would show in `ps` on a shell runner.
 export RIG_PUSH_TOKEN="$token"
 # shellcheck disable=SC2016 # git's shell expands it
 helper='!f() { test "$1" = get || exit 0; echo username=oauth2; echo "password=$RIG_PUSH_TOKEN"; }; f'
-# The url rule keeps the runner's own rewrite to a job-token URL out: git takes
-# the longest match.
 remote_git() {
-  git -c "credential.https://${CI_SERVER_HOST}.helper=" \
-    -c "credential.https://${CI_SERVER_HOST}.helper=${helper}" \
-    -c "url.${remote}.insteadOf=${remote}" "$@"
+  git -c http.proactiveAuth=basic -c "credential.https://${CI_SERVER_HOST}.helper=" \
+    -c "credential.https://${CI_SERVER_HOST}.helper=${helper}" "$@"
 }
 # The auto-documenter can push a docs commit while this job runs, and two
 # pipelines can finish together. Rebase onto the current branch tip and retry
