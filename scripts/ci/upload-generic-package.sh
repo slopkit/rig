@@ -15,7 +15,10 @@ package="$1"
 version="$2"
 shift 2
 for f in "$@"; do
+  # The header comes from stdin: an argument would show the token in the shared
+  # runner's process list.
   curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
-    --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" \
-    "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/${package}/${version}/$(basename "$f")"
+    --header @- --upload-file "$f" \
+    "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/${package}/${version}/$(basename "$f")" \
+    <<<"JOB-TOKEN: ${CI_JOB_TOKEN:?}"
 done
