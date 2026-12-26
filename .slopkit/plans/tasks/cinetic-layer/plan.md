@@ -6,6 +6,7 @@ parent: cinetic-and-marketing-skills-layers
 spec: trending-2026-12-24
 source_mr_iid: 206
 split_from_mr_iid: 206
+mr_iid: 216
 ---
 # A cinetic layer turns a product's UI into a checked Remotion film and an MP4
 
