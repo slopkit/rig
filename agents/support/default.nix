@@ -1,5 +1,5 @@
 # Support agent — Slack mention triggers eyes + a brief harness prompt.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "support";

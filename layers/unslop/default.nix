@@ -1,5 +1,5 @@
 # Layer: unslop skill from backnotprop/pstack (pinned rev + sha256).
-{ lib, ... }:
+{ ... }:
 {
     description = "pstack unslop — cut AI tells from writing (fetchFromGitHub pin).";
     skills = [

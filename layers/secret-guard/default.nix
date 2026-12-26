@@ -1,4 +1,4 @@
-{ lib, layers, pkgs, ... }:
+{ pkgs, ... }:
 let
   preload = pkgs.callPackage ./preload { };
 in

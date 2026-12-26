@@ -1,5 +1,5 @@
 # Layer: DeepSeek model provider (API key via secretspec).
-{ lib, ... }:
+{ ... }:
 {
     description = "DeepSeek API; DEEPSEEK_API_KEY from secretspec. Harnesses map models.* to vendor config.";
     secrets = {

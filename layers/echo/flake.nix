@@ -1,6 +1,6 @@
 {
   description = "rig layer: echo — scripted ACP harness for local UI work";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

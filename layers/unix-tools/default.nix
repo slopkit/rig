@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
     description = "General Unix CLI utilities: ripgrep, yq, sqlite, rsync, wget, tree, archives, openssl, imagemagick, less, tmux, direnv, starship, perl.";
 

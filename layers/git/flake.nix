@@ -1,6 +1,6 @@
 {
   description = "rig layer: git — VCS tooling for forge layers";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

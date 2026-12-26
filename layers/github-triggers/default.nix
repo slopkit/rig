@@ -1,5 +1,5 @@
 # GitHub trigger provider — webhook ingress (HMAC x-hub-signature-256).
-{ lib, ... }:
+{ ... }:
 {
     description = "GitHub webhook trigger provider: HMAC x-hub-signature-256 (sha256=) auth, X-GitHub-Event kinds, /webhooks/github/:trigger route.";
 

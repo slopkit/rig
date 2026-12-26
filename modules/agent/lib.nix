@@ -523,8 +523,8 @@ rec {
     { layerModules
     , layerDirs ? { }
     , agentModule
-    , harness ? "" # ignored: every supported harness is always applied
     , skipInit ? false
+    , ...
     }:
     import ./materialize.nix {
       inherit pkgs lib skillSrc skipInit;

@@ -1,6 +1,6 @@
 {
   description = "rig layer: gitlab-triggers — GitLab webhook trigger provider";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

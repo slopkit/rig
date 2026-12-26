@@ -1,7 +1,7 @@
 {
   description = "SlopKit Rig monorepo";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  outputs = { self, nixpkgs }:
+  outputs = { nixpkgs, ... }:
     let
       engine = (import ./modules/agent/flake.nix).outputs { self = ./modules/agent; inherit nixpkgs; };
       bundledRig = engine // {

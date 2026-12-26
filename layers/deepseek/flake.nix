@@ -1,6 +1,6 @@
 {
   description = "rig layer: deepseek — model provider + API key secret";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

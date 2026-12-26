@@ -1,6 +1,6 @@
 {
   description = "rig layer: git-ssh — git + openssh; key via secretspec";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }
