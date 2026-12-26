@@ -106,11 +106,6 @@ impl Paths {
     }
 }
 
-/// Process-wide paths resolved from the environment. Later phases read this.
-pub fn paths() -> Paths {
-    Paths::from_env()
-}
-
 /// Resolve `.` and `..` lexically, without touching the filesystem.
 ///
 /// Absolute components reset the result and `..` never walks above the root

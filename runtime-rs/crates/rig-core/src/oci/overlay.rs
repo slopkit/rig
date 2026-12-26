@@ -711,10 +711,7 @@ pub fn unseal<W: Write>(
         };
         io::copy(&mut rest, &mut io::sink())
             .map_err(|e| RigError::new(format!("unreadable part {part}: {e}")))?;
-        let digest = format!(
-            "sha256:{}",
-            hex::encode(sha2::Digest::finalize(hasher.into_inner()))
-        );
+        let digest = crate::core::digest::sha256_finalize(hasher.into_inner());
         if digest != descriptor.digest {
             return Err(RigError::new(format!(
                 "part {part} does not match its digest; the file is damaged"
