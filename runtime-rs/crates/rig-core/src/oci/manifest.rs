@@ -29,7 +29,6 @@ pub const ANNOTATION_REFERENCES: &str = "org.slopkit.rig.references";
 pub const ANNOTATION_ROOT: &str = "org.slopkit.rig.root";
 pub const ANNOTATION_HOME: &str = "org.slopkit.rig.home";
 pub const ANNOTATION_TITLE: &str = "org.opencontainers.image.title";
-pub const ANNOTATION_VERSION: &str = "org.opencontainers.image.version";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

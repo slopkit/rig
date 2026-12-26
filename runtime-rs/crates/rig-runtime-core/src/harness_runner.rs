@@ -375,14 +375,6 @@ fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSe
     })
 }
 
-/// Whether `value` carries a runtime secret ([`carries_secret`]): the
-/// administrative token or a trigger provider secret of this runtime.
-pub fn is_provider_secret(value: &str) -> bool {
-    runtime_secrets()
-        .iter()
-        .any(|secret| carries_secret(value, secret))
-}
-
 /// The first key of a session `env` (create API or `x-kit-session-env`)
 /// the runtime refuses to hand a session: a runtime-token name
 /// (`RIG_RUNTIME_TOKEN`, `RIG_TOKEN_*`, `*RUNTIME_TOKEN*`), or any value that
