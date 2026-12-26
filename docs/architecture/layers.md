@@ -75,6 +75,8 @@ throwaway `$HOME`, runs those services until they listen, snapshots the `initCap
 into a store path and points `copies.json` at them; session create reflink-copies them into
 `$HOME` (`cp --reflink=auto`), so a new home installs nothing.
 
+**Harness command files from a pinned tree.** `layers/ponytail` ([agent](../../agents/ponytail-demo/default.nix)) ships upstream's OpenCode commands without copying them into this repo: its generator returns `links` (dest → store path) into the same `fetchFromGitHub` tree its skills pin. A `files` entry would not do: materialize reads each file's content during evaluation, so pointing one into a fetched tree makes the fetch an import-from-derivation. OpenCode 2.5.1 loads `{command,commands}/**/*.md` from each config directory (`~/.opencode`, the workdir's `.opencode`, `~/.config/opencode`) and follows symlinks; a command file overrides the command a skill of the same name adds, which is how `bundled-ponytail-layer` (`tests/opencode/acp-commands.py`) tells them apart over ACP. Claude Code needs no command files: it offers each skill as `/<skill-name>`.
+
 **Flue.** The harness runner stays harness-agnostic: `@flue` and Flue's Node layout belong in
 the `flue` layer. Flue runs as a warm session service, with agent Node packages under `/lib`
 (Flue-only resolve) and workspace dependencies under the workdir's `node_modules`. Flue's
