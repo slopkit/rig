@@ -511,6 +511,26 @@ mod tests {
     const PIN: &str = "sha256:aaaa000000000000000000000000000000000000000000000000000000000000";
 
     #[test]
+    fn a_home_token_line_gives_its_threads_only_the_names_it_lists() {
+        use rig_core::registry::local_images::PulledFrom;
+        let thread = |tenants: &[&str]| LayerOrigin {
+            pulls: vec![PulledFrom {
+                repository: "repo.slopkit.dev/agency-developer".into(),
+                digests: vec!["sha256:x".into()],
+            }],
+            agent: None,
+            tenants: tenants.iter().map(|t| t.to_string()).collect(),
+        };
+        let list = "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,DEEPSEEK_API_KEY;jwt:home|repo.slopkit.dev/*=DEEPSEEK_API_KEY";
+        check_entries(list, false).unwrap();
+        let names =
+            |tenants: &[&str]| allowed_names(Some(list), &thread(tenants), true, false).unwrap();
+        let home = names(&["jwt:home", "label:t3-env home t3-0123456789ab"]);
+        assert_eq!(home.into_iter().collect::<Vec<_>>(), ["DEEPSEEK_API_KEY"]);
+        assert!(names(&["jwt:other", "label:t3-env home t3-ba9876543210"]).is_empty());
+    }
+
+    #[test]
     fn only_listed_host_variables_reach_an_agent() {
         use rig_core::registry::local_images::PulledFrom;
         let pulled = |repository: &str, digest: &str, tenants: &[&str]| LayerOrigin {

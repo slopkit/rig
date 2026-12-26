@@ -143,6 +143,25 @@
               agent.compose = [ layers.behavior layers.opencode layers.deepseek ];
             };
           };
+          # Model settings a layer sets and the agent overrides, on a provider
+          # with a configurable cache next to one without.
+          opencodeModelsMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              opencode = opencodeLayer;
+              deepseek = deepseekLayer;
+              anthropic = import ../../layers/anthropic/default.nix;
+              tuned.models = { effort = "high"; cacheLifetime = "5m"; };
+            };
+            agentModule = { layers, ... }: {
+              agent = {
+                name = "opencode-models-smoke";
+                compose = [ layers.opencode layers.anthropic layers.deepseek layers.tuned ];
+                models = { default = "anthropic/claude-sonnet-5-5"; effort = "low"; };
+                conversation = { autoCompact = false; generateTitle = false; };
+              };
+            };
+          };
           worktrunkMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -154,6 +173,18 @@
               agent.name = "worktrunk-smoke";
               agent.compose = [ layers.worktrunk layers.opencode ];
             };
+          };
+          # The shipped ponytail demo, built by the engine from its own layers.
+          ponytailMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              git = import ../../layers/git/default.nix;
+              ponytail = import ../../layers/ponytail/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+              python = import ../../layers/python/default.nix;
+            };
+            agentModule = import ../../agents/ponytail-demo/default.nix;
           };
           servicesMat = engine.materializeAgent {
             layerModules = {
@@ -229,7 +260,16 @@
                 kind = "openai-compatible";
                 baseURL = "https://api.deepseek.com/v1";
                 apiKeyEnv = "DEEPSEEK_API_KEY";
-                models.deepseek-chat = { name = "DeepSeek Chat"; contextWindow = 128000; };
+                models.deepseek-chat = {
+                  name = "DeepSeek Chat";
+                  contextWindow = 128000;
+                  cost = {
+                    input = 0.15;
+                    output = 0.6;
+                    cacheRead = 0.003;
+                    peak = { hours = [ "01:00-04:00" "06:00-10:00" ]; input = 0.3; output = 1.2; };
+                  };
+                };
                 # No window of its own: model-windows.json supplies it.
                 models.deepseek-v4-flash = { name = "DeepSeek V4 Flash"; };
                 # Neither declared nor in the table: stays unknown.
@@ -285,7 +325,11 @@
               id = "smoke";
               auth = {
                 env = "SIGNING_SECRET";
-                hmac.header = "x-smoke-signature";
+                hmac = {
+                  header = "x-smoke-signature";
+                  message = "{{headers.x-smoke-time}}.{{body}}";
+                  timestamp.header = "x-smoke-time";
+                };
               };
               routes = [{ path = "webhooks/smoke"; }];
               kinds.mention.match.payload.type = "mention";
@@ -333,6 +377,19 @@
               ];
               mode = "agent";
             }).triggers true);
+          # A timestamp the signature does not cover would let anyone redate a
+          # captured request.
+          unsignedTimestamp = builtins.tryEval (builtins.deepSeq
+            (engine.eval {
+              layerModules = {
+                base = fixture.base;
+                trigger = lib.recursiveUpdate triggerLayer {
+                  triggerProvider.auth.hmac.message = "{{body}}";
+                };
+              };
+              agentModules = [ triggerAgent ];
+              mode = "agent";
+            }).triggerProviders true);
           secretGuardMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -484,7 +541,7 @@
               touch "$out"
             '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
-            { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
+            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
             ''
               test -f "$mat/opencode.json"
               test -f "$mat/.opencode/plugins/kit-hooks.js"
@@ -495,7 +552,16 @@
               jq -e '.providers.deepseek.env == ["DEEPSEEK_API_KEY"]' "$mat/opencode.json" >/dev/null
               jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"},{"action":"echo","resource":"*","effect":"allow"}]' "$mat/opencode.json" >/dev/null
               jq -e 'has("plugin") or has("provider") or has("permission") | not' "$mat/opencode.json" >/dev/null
+              jq -e 'has("agents") or has("compaction") | not' "$mat/opencode.json" >/dev/null
               jq -e '.disabled == true' "$mat/.config/opencode/service.json" >/dev/null
+
+              jq -e '.model == "anthropic/claude-sonnet-5-5"' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.agents == {"build":{"model":"anthropic/claude-sonnet-5-5#low"},"title":{"disabled":true}}' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.compaction == {"auto":false}' "$modelsMat/opencode.json" >/dev/null
+              # No package: OpenCode's built-in Anthropic provider applies.
+              jq -e '.providers.anthropic | has("package") or has("kind") | not' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.providers.anthropic | .env == ["ANTHROPIC_API_KEY"] and .settings == {"cache":{"ttl":"5m"}}' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.providers.deepseek.settings == {"baseURL":"https://api.deepseek.com/v1"}' "$modelsMat/opencode.json" >/dev/null
               grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
@@ -543,6 +609,35 @@
               MJS
               HOOK_LOG="$PWD/hooks.log" node hooks-check.mjs
               test "$(sort hooks.log)" = "$(printf 'after completed\nend\nidle\nprompt\nstart\n')"
+              touch "$out"
+            '';
+          # What the home holds, not what upstream wrote: four pinned skills,
+          # the four OpenCode command files from the same tree, and the
+          # AGENTS.md line in compose order. bundled-ponytail-layer proves
+          # OpenCode reads the commands.
+          ponytail-layer = pkgs.runCommand "rig-ponytail-layer"
+            { mat = ponytailMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              for name in ponytail ponytail-review ponytail-audit ponytail-debt; do
+                test -f "$mat/skills/$name/SKILL.md"
+                jq -e --arg name "$name" '.repo == "DietrichGebert/ponytail" and .skill == $name
+                  and .rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  and .hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8="' \
+                  "$mat/skills/$name/skill-ref.json" >/dev/null
+                cmd="$mat/.opencode/command/$name.md"
+                test -f "$cmd"
+                case "$(readlink -f "$cmd")" in
+                  /nix/store/*-source/.opencode/command/"$name".md) ;;
+                  *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                esac
+              done
+              test "$(ls "$mat/.opencode/command" | wc -l)" = 4
+              test ! -e "$mat/.claude/commands"
+              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                = '<!-- rig:layer:ponytail --> <!-- rig:layer:openrouter --> '
+              grep -A1 '^<!-- rig:layer:ponytail -->' "$mat/AGENTS.md" | grep -q '`ponytail` skill at `full` level.*`ponytail-review`'
+              grep -q '^OpenRouter is a model provider' "$mat/AGENTS.md"
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
               touch "$out"
             '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
@@ -648,6 +743,9 @@
               jq -e '.providers.deepseek.models["deepseek-chat"].contextWindow == 128000' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.models["deepseek-v4-flash"].contextWindow == 1000000' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.models["deepseek-unlisted"] | has("contextWindow") | not' "$mat/harness.json" >/dev/null
+              # A declared price reaches the service; unset peak prices and an unpriced model stay out.
+              jq -e '.providers.deepseek.models["deepseek-chat"].cost == {"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0,"peak":{"hours":["01:00-04:00","06:00-10:00"],"days":[1,2,3,4,5],"input":0.3,"output":1.2}}' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-v4-flash"] | has("cost") | not' "$mat/harness.json" >/dev/null
               touch "$out"
             '';
           flue-hooks = pkgs.runCommand "rig-flue-hooks"
@@ -728,6 +826,7 @@
             ''
               jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
               jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
+              jq -e '.providers.smoke.auth.hmac.timestamp == { header: "x-smoke-time", toleranceSeconds: 300 }' "$mat/trigger-providers.json" >/dev/null
               jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
               jq -e '.triggers[] | select(.name=="eyes") | .handler[0] == "qjs"' "$mat/triggers.json" >/dev/null
               test -f "$mat/triggers/handlers/eyes.js"
@@ -738,9 +837,13 @@
               touch "$out"
             '';
           triggers-errors = pkgs.runCommand "rig-triggers-errors"
-            { unknownOk = builtins.toJSON unknownTrigger.success; }
+            {
+              unknownOk = builtins.toJSON unknownTrigger.success;
+              unsignedTimeOk = builtins.toJSON unsignedTimestamp.success;
+            }
             ''
               test "$unknownOk" = false
+              test "$unsignedTimeOk" = false
               touch "$out"
             '';
           secret-guard-behavior = pkgs.runCommand "rig-secret-guard-behavior"

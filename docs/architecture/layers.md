@@ -46,7 +46,9 @@ Local and GitHub skills compose the same way in the ordered layer list.
 
 ## Models (portable)
 
-Layers declare `models.default` and `models.providers.<id>` (`kind`, `baseURL`, `apiKeyEnv`, model display names). Harness modules map that into vendor config. The DeepSeek layer is a model provider, not an OpenCode JSON file.
+Layers declare `models.default` and `models.providers.<id>` (`kind`, `baseURL`, `apiKeyEnv`, model display names). Harness modules map that into vendor config. The DeepSeek layer is a model provider, not an OpenCode JSON file. `kind` is `openai-compatible` or `anthropic`; an `anthropic` provider (`layers/anthropic`) uses the harness's built-in Messages API provider.
+
+`models.effort` (`minimal` … `max`) sets the default model's reasoning effort and `models.cacheLifetime` (`5m` or `1h`) how long an `anthropic` provider keeps a cached prompt prefix; a later compose entry wins and unset leaves the harness's default. An agent sets the same options on `agent.models`, applied after its layers, and `agent.conversation.autoCompact` / `generateTitle` (default `true`) turn off the harness's own summarizing and its title call. Only OpenCode maps these four; Flue ignores them. A client that picks another model over ACP drops `effort`, and picking the bare agent again does not bring it back: OpenCode reports its first model without the effort. `agents/oracle` sets all of them, because its whole corpus stays in one cached conversation; the `bundled-oracle-agent` check reads the requests it really sends.
 
 ## Harness modules and OpenCode
 
@@ -63,7 +65,7 @@ Materialize applies the Claude and Flue harness modules, plus the stacked OpenCo
 
 Cursor, Windsurf, Pi: add a module when needed (`docs/superpowers/roadmap.md`). Codex has a layer but no harness module yet (below).
 
-**OpenCode 2.x (`layers/opencode`).** `pkgs.opencode` from the flake's nixpkgs. `services.opencode` runs `harness/opencode/acp.sh`: `cd` to the workdir, then `opencode acp`, ACP on stdio with no `ready` probe (2.x dropped `--cwd/--hostname/--port`; `session/new` carries the cwd). `opencode acp` starts a private `opencode serve --stdio` (random port and password) and exits when stdin closes; it advertises `loadSession`. Nothing runs at build time, so there is no init home and no npm install: the generated plugins import nothing from npm and the openai-compatible provider is built in (`@opencode/ai/providers/openai-compatible`). `opencode.json` is native 2.x config: `providers.<id>` with `package`, `env: [apiKeyEnv]`, `settings.baseURL`; `disableNativeTools` → `permissions` = deny `*`, then allow each layer tool. Plugins are 2.x modules (`export default { id, setup(ctx) }`) that OpenCode finds in `$HOME/.opencode/plugins/` (configured plugin paths must be directories, so the layer relies on discovery): `kit-hooks.js` registers the portable hooks and `kit-tools.ts` adds each layer tool with `ctx.tool.transform`. A layer tool source (`tools.<name>.source`) default-exports `{ description, input, execute }`: `input` is JSON Schema and `execute(input, context)` returns a string or `{ content }`; the V1 `tool()` helper from `@opencode-ai/plugin` is gone. `.config/opencode/service.json` is `{"disabled": true}`, so no `opencode` command in a session (the TUI, `opencode run` in `rig shell`) starts OpenCode's background service: its startup sweep resumes every turn whose claim is still held, including the turns the ACP service is running. Separate private servers sharing the store do not sweep.
+**OpenCode 2.x (`layers/opencode`).** `pkgs.opencode` from the flake's nixpkgs. `services.opencode` runs `harness/opencode/acp.sh`: `cd` to the workdir, then `opencode acp`, ACP on stdio with no `ready` probe (2.x dropped `--cwd/--hostname/--port`; `session/new` carries the cwd). `opencode acp` starts a private `opencode serve --stdio` (random port and password) and exits when stdin closes; it advertises `loadSession`. Nothing runs at build time, so there is no init home and no npm install: the generated plugins import nothing from npm and the openai-compatible provider is built in (`@opencode/ai/providers/openai-compatible`). `opencode.json` is native 2.x config: `providers.<id>` with `package`, `env: [apiKeyEnv]`, `settings.baseURL` (kind `anthropic` names no `package`, so OpenCode's bundled catalog supplies package, limits, prices and effort levels, and takes `settings.cache.ttl` from `models.cacheLifetime`); `models.effort` → `agents.build.model` = `<default>#<effort>`, because 2.x drops a `#effort` from the top-level `model` and `build` is its default agent; `conversation.generateTitle = false` → `agents.title.disabled`; `conversation.autoCompact = false` → `compaction.auto = false`, which stops the overflow and background compactions too; `disableNativeTools` → `permissions` = deny `*`, then allow each layer tool. Plugins are 2.x modules (`export default { id, setup(ctx) }`) that OpenCode finds in `$HOME/.opencode/plugins/` (configured plugin paths must be directories, so the layer relies on discovery): `kit-hooks.js` registers the portable hooks and `kit-tools.ts` adds each layer tool with `ctx.tool.transform`. A layer tool source (`tools.<name>.source`) default-exports `{ description, input, execute }`: `input` is JSON Schema and `execute(input, context)` returns a string or `{ content }`; the V1 `tool()` helper from `@opencode-ai/plugin` is gone. `.config/opencode/service.json` is `{"disabled": true}`, so no `opencode` command in a session (the TUI, `opencode run` in `rig shell`) starts OpenCode's background service: its startup sweep resumes every turn whose claim is still held, including the turns the ACP service is running. Separate private servers sharing the store do not sweep.
 
 **Codex (`layers/codex`).** `pkgs.codex-acp` (the ACP project's TypeScript adapter, which runs `codex app-server`) and `pkgs.codex` from the flake's nixpkgs; nixpkgs points the adapter's `CODEX_PATH` at that `codex`, so the service and the TUI run one binary. `services.codex` runs `codex-acp` on stdio with no `ready` probe; it advertises `loadSession`, and conversations live in `~/.codex/sessions`, so `~/.codex` is on `lifecycle.keepPaths`. The app-server reads credentials only from `~/.codex/auth.json`: `OPENAI_API_KEY` in env counts only when a client calls ACP `authenticate`, which the runtime does not, and `session/new` then fails with `auth_required`. `harness/codex/acp.sh` therefore writes `CODEX_AUTH` verbatim, or `{"OPENAI_API_KEY": …}`, to that file with mode 0600 before exec. Codex replaces the file (temp file and rename in `~/.codex`) when it refreshes ChatGPT tokens and the old refresh token dies, so the wrapper keeps a hash of the env value it last wrote (`~/.codex/.rig-auth-source`) and rewrites only when the file is missing or the env value changed. `service:codex` is on the secret-guard privileged list, because a fake written into a file is never swapped back. Skills and `AGENTS.md` for Codex wait for a `modules/harness/codex.nix`.
 
@@ -72,6 +74,8 @@ that must be writable in `$HOME`. Materialize of an agent with `ready.tcp` servi
 throwaway `$HOME`, runs those services until they listen, snapshots the `initCapture` dests
 into a store path and points `copies.json` at them; session create reflink-copies them into
 `$HOME` (`cp --reflink=auto`), so a new home installs nothing.
+
+**Harness command files from a pinned tree.** `layers/ponytail` ([agent](../../agents/ponytail-demo/default.nix)) ships upstream's OpenCode commands without copying them into this repo: its generator returns `links` (dest → store path) into the same `fetchFromGitHub` tree its skills pin. A `files` entry would not do: materialize reads each file's content during evaluation, so pointing one into a fetched tree makes the fetch an import-from-derivation. OpenCode 2.5.1 loads `{command,commands}/**/*.md` from each config directory (`~/.opencode`, the workdir's `.opencode`, `~/.config/opencode`) and follows symlinks; a command file overrides the command a skill of the same name adds, which is how `bundled-ponytail-layer` (`tests/opencode/acp-commands.py`) tells them apart over ACP. Claude Code needs no command files: it offers each skill as `/<skill-name>`.
 
 **Flue.** The harness runner stays harness-agnostic: `@flue` and Flue's Node layout belong in
 the `flue` layer. Flue runs as a warm session service, with agent Node packages under `/lib`
@@ -173,9 +177,25 @@ real env and no preload.
 ## Triggers
 
 Agents and layers both declare triggers, many per agent or layer. Vendor layers
-(`slack-triggers`, `gitlab-triggers`, `github-triggers`) own auth and the trigger kinds they
+(`slack-triggers`, `gitlab-triggers`, `github-triggers`, `heckle-triggers`) own auth and the trigger kinds they
 expose, and the webhook endpoint shape is theirs. An optional Mustache `session` names the
 upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Specs:
 [layer triggers](../superpowers/specs/2026-09-12-layer-triggers-design.md),
 [trigger session identity](../superpowers/specs/2026-09-13-trigger-session-identity-design.md).
+
+A provider that signs the time of sending sets `auth.hmac.timestamp` (`header`, in Unix seconds;
+`toleranceSeconds`, default 300). The runtime then refuses a request dated further from its own
+clock with the same `401` as a bad signature, before any session exists. Composition fails when
+`hmac.message` does not contain that header, because a time nobody signed can be rewritten.
+Replays inside the window are the kind's `dedup`.
+
+`heckle-triggers` and `heckle-moderator` ([agent](../../agents/heckle-moderator/default.nix)) judge
+website comments that Heckle held. The agent has no harness: `layers/heckle-moderator` is an ACP
+service that takes the raw webhook body as its prompt, makes one tool-less call to the composed
+`openai-compatible` model with the comment as a JSON value, and accepts only an exact
+`{ action, confidence, reason }` object (anything else is `leave`). The service, not the model,
+adds the comment id from the webhook, signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
+The session is archived about a minute after the verdict and recycled a minute later. Its
+`context.json` and transcript hold the comment, so `lifecycle.retentionMs` deletes the whole
+session 30 days after its turn ([aging](./sessions.md)).
 

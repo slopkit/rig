@@ -123,6 +123,182 @@ pub fn spawn_clears_env() -> bool {
     !bwrap_keep_host_env()
 }
 
+/// The command that runs `argv`, a sandbox entry ([`bwrap_enter_args`]), with
+/// nothing of the runtime's environment and with its `--setenv` options out of
+/// sight. Those hold the session's secrets, and every user of the host can
+/// read a process's arguments, so bwrap gets them from memory (`--args FD`)
+/// and closes it.
+///
+/// Of the runtime's descriptors the child keeps the standard streams and what
+/// `argv` names. Close-on-exec alone does not see to that: a library that opens
+/// a descriptor and marks it in a second step (portable-pty's `openpty`) leaves
+/// a moment in which a child for another session would inherit it.
+///
+/// On an error the directories `argv` binds by descriptor are released.
+pub fn sandbox_command(argv: &[String]) -> Result<std::process::Command, RigError> {
+    build_sandbox_command(argv).inspect_err(|_| held_dirs::release(argv))
+}
+
+fn build_sandbox_command(argv: &[String]) -> Result<std::process::Command, RigError> {
+    use std::io::{Seek as _, Write as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::process::CommandExt as _;
+
+    let mut command = std::process::Command::new(&argv[0]);
+    if spawn_clears_env() {
+        command.env_clear();
+    }
+    let most = most_descriptors();
+    // First of all: what is lifted below, and by `held_dirs::inherit`, stays so.
+    // SAFETY: only async-signal-safe system calls run in the child.
+    unsafe {
+        command.pre_exec(move || mark_all_close_on_exec(most));
+    }
+    let env = setenv_run(argv);
+    if env.is_empty() {
+        command.args(&argv[1..]);
+        return Ok(command);
+    }
+    // The values are a client's, and a NUL would end one and start an option of
+    // the sandbox's own.
+    if argv[env.clone()].iter().any(|arg| arg.contains('\0')) {
+        return Err(RigError::new(
+            "a session's environment cannot hold a NUL character",
+        ));
+    }
+    let failed =
+        |e: std::io::Error| RigError::new(format!("cannot hand the sandbox its environment: {e}"));
+    // SAFETY: the name is a C string; the descriptor is new and owned here.
+    let mut memory = unsafe {
+        let fd = libc::memfd_create(c"rig-sandbox-env".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(failed(std::io::Error::last_os_error()));
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    for arg in &argv[env.clone()] {
+        memory.write_all(arg.as_bytes()).map_err(failed)?;
+        memory.write_all(&[0]).map_err(failed)?;
+    }
+    memory.rewind().map_err(failed)?;
+    command
+        .args(&argv[1..env.start])
+        .args(["--args".to_string(), memory.as_raw_fd().to_string()])
+        .args(&argv[env.end..]);
+    // Close-on-exec is lifted in this child alone, so no process started at
+    // the same moment inherits another session's secrets. The closure owns the
+    // memory: it lives as long as the command.
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        command.pre_exec(
+            move || match libc::fcntl(memory.as_raw_fd(), libc::F_SETFD, 0) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            },
+        );
+    }
+    Ok(command)
+}
+
+/// One more than the highest descriptor this process can hold.
+fn most_descriptors() -> libc::c_int {
+    // SAFETY: getrlimit fills the struct it is given.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return 1 << 20;
+        }
+        limit.rlim_cur.min(1 << 20) as libc::c_int
+    }
+}
+
+/// Mark every descriptor above the standard streams close-on-exec. For a child
+/// between fork and exec: only async-signal-safe calls, no allocation.
+fn mark_all_close_on_exec(most: libc::c_int) -> std::io::Result<()> {
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    // SAFETY: the call touches no memory.
+    unsafe {
+        // The bare system call: not every libc has a wrapper.
+        if libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        ) == 0
+        {
+            return Ok(());
+        }
+    }
+    // Before Linux 5.11, or a seccomp filter that does not know it.
+    mark_each_close_on_exec(most)
+}
+
+fn mark_each_close_on_exec(most: libc::c_int) -> std::io::Result<()> {
+    for fd in 3..most {
+        // SAFETY: fcntl on a descriptor number; failure is reported.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Make the terminal behind `master` (a PTY's master side) the standard streams
+/// and the controlling terminal of `command`, in a session of its own.
+pub fn on_terminal(
+    command: &mut std::process::Command,
+    master: std::os::fd::RawFd,
+) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // By descriptor, not by its /dev/pts name.
+    // SAFETY: the descriptor is new and owned here.
+    let terminal = unsafe {
+        let fd = libc::ioctl(
+            master,
+            libc::TIOCGPTPEER as _,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_fd(fd)
+    };
+    command
+        .stdin(terminal.try_clone()?)
+        .stdout(terminal.try_clone()?)
+        .stderr(terminal);
+    // SAFETY: setsid and ioctl are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // Without a controlling terminal a resize signals nobody and
+            // Ctrl-C interrupts nothing.
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Where the `--setenv NAME VALUE` options of a sandbox entry are: the builders
+/// write them in one run, before the command.
+fn setenv_run(argv: &[String]) -> std::ops::Range<usize> {
+    let Some(start) = argv.iter().position(|arg| arg == "--setenv") else {
+        return 0..0;
+    };
+    let mut end = start;
+    while argv.get(end).is_some_and(|arg| arg == "--setenv") && end + 3 <= argv.len() {
+        end += 3;
+    }
+    start..end
+}
+
 /// `RIG_BWRAP_KEEP_ENV=1` on a root runtime: refused, since it would hand the
 /// runtime's environment to bwrap's PID 1, which the session can read.
 fn refuse_kept_env_as_root() -> Result<(), RigError> {
@@ -247,15 +423,15 @@ pub fn guest_workdir_error_for(
 /// when it is one.
 ///
 /// A home mapping binds `$RIG_DATA_DIR/sessions/<H>/home/<rel>` of another
-/// session `H` at `/home/agent/<rel>` (a T3 worktree under `~/.t3`). This
+/// session `H` at `/home/agent/<rel>` (a T3 worktree under `~/.t3`). `H`'s
+/// own `~/workdir` is a mount of `$RIG_DATA_DIR/workdirs/<name>`, so for
+/// `/home/agent/workdir/<rel>` the host path is `workdirs/<name>/<rel>`. This
 /// check is lexical: the host path must name exactly that place, with no `.`,
 /// `..` or empty component. It never looks at `H`'s files, which `H`'s own
 /// processes change at will: the bind itself is made from a descriptor that
 /// [`held_dirs::open_mapped`] opens without following any link, at every
-/// spawn. `<rel>` may not start with `workdir`, the link the client-path
-/// layout owns. Which other first components are free depends on the new
-/// session's materialized home, checked once when it is prepared
-/// (`session_fs`).
+/// spawn. Which first components are free depends on the new session's
+/// materialized home, checked once when it is prepared (`session_fs`).
 pub fn home_workdir_error(path: &str, workdir_host_path: &str, home_dir: &str) -> Option<String> {
     let refused = || {
         Some(format!(
@@ -272,15 +448,23 @@ pub fn home_workdir_error(path: &str, workdir_host_path: &str, home_dir: &str) -
     {
         return Some(format!("guest workdir must be a normalized path: {path}"));
     }
-    if segments[0] == "workdir" {
-        return Some(format!(
-            "guest workdir cannot be inside {GUEST_WORKDIR}: the session owns that link"
-        ));
-    }
     let Some((own, sessions)) = mapping_sessions_dir(home_dir) else {
         return refused();
     };
-    let Ok(below) = Path::new(workdir_host_path).strip_prefix(sessions) else {
+    let in_workdir = segments[0] == "workdir";
+    let root = if in_workdir {
+        // The mount itself is the default layout, never a mapping.
+        if segments.len() < 2 {
+            return refused();
+        }
+        shared_workdirs_dir(sessions)
+    } else {
+        Some(sessions.to_path_buf())
+    };
+    let Some(below) = root
+        .as_deref()
+        .and_then(|root| Path::new(workdir_host_path).strip_prefix(root).ok())
+    else {
         return refused();
     };
     let mut parts = Vec::new();
@@ -289,6 +473,16 @@ pub fn home_workdir_error(path: &str, workdir_host_path: &str, home_dir: &str) -
             std::path::Component::Normal(name) => parts.push(name),
             _ => return refused(),
         }
+    }
+    if in_workdir {
+        let [_name, rest @ ..] = parts.as_slice() else {
+            return refused();
+        };
+        let same = rest
+            .iter()
+            .copied()
+            .eq(segments[1..].iter().map(std::ffi::OsStr::new));
+        return if same { None } else { refused() };
     }
     let [owner, owner_home, rest @ ..] = parts.as_slice() else {
         return refused();
@@ -313,6 +507,18 @@ fn mapping_sessions_dir(home_dir: &str) -> Option<(&std::ffi::OsStr, &Path)> {
     }
     let session_dir = home.parent()?;
     Some((session_dir.file_name()?, session_dir.parent()?))
+}
+
+/// `<data>/sessions` → `<data>/workdirs`, the persistent workdirs. Like the
+/// sessions directory, no session writes the directory itself.
+fn shared_workdirs_dir(sessions: &Path) -> Option<std::path::PathBuf> {
+    Some(sessions.parent()?.join("workdirs"))
+}
+
+/// Whether `guest` is a mapping below the default workdir
+/// (`/home/agent/workdir/<rel>`), where `~/workdir` stays a directory.
+fn is_below_guest_workdir(guest: &str) -> bool {
+    guest.starts_with(&format!("{GUEST_WORKDIR}/"))
 }
 
 /// Resolve the host bubblewrap binary (`RIG_BWRAP`/`KIT_BWRAP`, PATH, or
@@ -555,8 +761,9 @@ pub mod held_dirs {
 
     /// Open the home-mapped workdir `host` of the session whose home is
     /// `home_dir` ([`super::home_workdir_error`] already passed): beneath the
-    /// sessions directory (`<data>/sessions`, which no session reaches) by
-    /// descriptor, with no symlink followed anywhere
+    /// sessions directory (`<data>/sessions`, which no session reaches) or
+    /// the persistent workdirs (`<data>/workdirs`, whose entries no session
+    /// can replace) by descriptor, with no symlink followed anywhere
     /// ([`crate::beneath::Root::open_at`]), so a link `H` planted fails the
     /// open instead of moving it. Answers the held descriptor.
     pub fn open_mapped(host: &str, home_dir: &str) -> Result<RawFd, RigError> {
@@ -572,15 +779,18 @@ pub mod held_dirs {
     pub fn open_mapped_fd(host: &str, home_dir: &str) -> Result<OwnedFd, RigError> {
         let (_, sessions) = super::mapping_sessions_dir(home_dir)
             .ok_or_else(|| RigError::new("a home-mapped workdir needs a session home"))?;
-        let below = Path::new(host)
-            .strip_prefix(sessions)
-            .map_err(|_| RigError::new(format!("{host} is not inside another session's home")))?;
+        let workdirs = super::shared_workdirs_dir(sessions);
+        let (root, below) = [Some(sessions), workdirs.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|root| Some((root, Path::new(host).strip_prefix(root).ok()?)))
+            .ok_or_else(|| RigError::new(format!("{host} is not inside another session's home")))?;
         let refused = |e: std::io::Error| {
             RigError::new(format!(
                 "cannot open the mapped workdir {host} without following a link: {e}"
             ))
         };
-        let root = crate::beneath::Root::open(sessions).map_err(refused)?;
+        let root = crate::beneath::Root::open(root).map_err(refused)?;
         root.open_dir(below).map_err(refused)
     }
 
@@ -664,12 +874,13 @@ pub fn ensure_session_namespace(fs: &SessionFs, session_id: &str) -> Result<(), 
 /// it independent of bwrap's version and of mount order.
 ///
 /// `guest_workdir == GUEST_WORKDIR` keeps the default layout: a real directory
-/// the workdir host path is bound onto, with no link.
+/// the workdir host path is bound onto, with no link. So does a home mapping
+/// below it (`/home/agent/workdir/<rel>`): a link there would point into itself.
 pub fn ensure_workdir_link(
     home_dir: &std::path::Path,
     guest_workdir: &str,
 ) -> Result<(), RigError> {
-    if guest_workdir == GUEST_WORKDIR {
+    if guest_workdir == GUEST_WORKDIR || is_below_guest_workdir(guest_workdir) {
         return Ok(());
     }
     let link = home_dir.join("workdir");
@@ -1399,6 +1610,18 @@ mod tests {
         let fd = held_dirs::open_mapped(&worktree.to_string_lossy(), &own).expect("opens");
         assert!(held_dirs::is_held(fd));
         held_dirs::release(&["--bind-fd".to_string(), fd.to_string()]);
+        // A refused sandbox lets go of it too.
+        let fd = held_dirs::open_mapped(&worktree.to_string_lossy(), &own).expect("opens");
+        let refused = [
+            "bwrap",
+            "--bind-fd",
+            &fd.to_string(),
+            "--setenv",
+            "K",
+            "a\0b",
+        ];
+        assert!(sandbox_command(&refused.map(String::from)).is_err());
+        assert!(!held_dirs::is_held(fd));
         std::os::unix::fs::symlink(home.join(".t3/worktrees/p"), home.join("link")).unwrap();
         let through = home.join("link/t1");
         assert!(held_dirs::open_mapped(&through.to_string_lossy(), &own).is_err());
@@ -1435,11 +1658,44 @@ mod tests {
             check("/home/agent/.t3/../x", &worktree).is_some(),
             "dot-dot"
         );
+        // `~/workdir` is a mount of the home's persistent workdir, so a path
+        // below it maps there and never into the empty mount point.
+        let workdirs = std::fs::canonicalize(dir.path()).unwrap().join("workdirs");
         std::fs::create_dir_all(home.join("workdir/x")).unwrap();
+        std::fs::create_dir_all(workdirs.join("h1/x/y")).unwrap();
         assert!(
             check("/home/agent/workdir/x", &home.join("workdir/x")).is_some(),
-            "the workdir link"
+            "the mount point"
         );
+        let project = workdirs.join("h1/x");
+        assert_eq!(check("/home/agent/workdir/x", &project), None);
+        assert_eq!(check("/home/agent/workdir/x/y", &project.join("y")), None);
+        for (guest, host, why) in [
+            ("/home/agent/workdir/y", project.clone(), "other rel"),
+            (
+                "/home/agent/workdir/x",
+                workdirs.join("h1"),
+                "the whole workdir",
+            ),
+            ("/home/agent/x", project.clone(), "outside ~/workdir"),
+            ("/home/agent/workdir/../x", project.clone(), "dot-dot"),
+            (
+                "/home/agent/workdir/h1",
+                workdirs.join("h1"),
+                "a workdir's name",
+            ),
+        ] {
+            assert!(check(guest, &host).is_some(), "{why}");
+        }
+        let fd = held_dirs::open_mapped(&project.to_string_lossy(), &own).expect("opens");
+        held_dirs::release(&["--bind-fd".to_string(), fd.to_string()]);
+        std::os::unix::fs::symlink(&own, workdirs.join("h1/link")).unwrap();
+        let link = workdirs.join("h1/link");
+        assert_eq!(check("/home/agent/workdir/link", &link), None);
+        assert!(held_dirs::open_mapped(&link.to_string_lossy(), &own).is_err());
+        // `~/workdir` stays a directory of the thread's own home.
+        ensure_workdir_link(Path::new(&own), "/home/agent/workdir/x").unwrap();
+        assert!(!Path::new(&own).join("workdir").is_symlink());
         // The check never looks at the files: a symlink the home session put
         // in the path passes it, and the descriptor walk every spawn makes
         // refuses it, whatever it points at.
@@ -1506,6 +1762,65 @@ mod tests {
         );
     }
 
+    /// A project below the home's `~/workdir` shows up at the same path in
+    /// the thread, over a `workdir` that holds nothing else.
+    #[test]
+    fn a_project_below_the_homes_workdir_is_mounted_at_its_path() {
+        let Some(shell) = store_path("-bash-", "bin/bash") else {
+            return;
+        };
+        let Some(coreutils) = store_path("-coreutils-", "bin") else {
+            return;
+        };
+        if !bwrap_works() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in ["etc/resolv.conf", "etc/hosts"] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
+        let (own, _, _) = mapped_layout(dir.path());
+        let workdir = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("workdirs/h1");
+        let project = workdir.join("group/test");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(workdir.join("sibling"), "").unwrap();
+        let opts = BwrapOpts {
+            root_store_path: root.to_string_lossy().into_owned(),
+            home_dir: own.to_string_lossy().into_owned(),
+            workdir_host_path: project.to_string_lossy().into_owned(),
+            guest_workdir: Some("/home/agent/workdir/group/test".to_string()),
+            env: vec![("PATH".to_string(), format!("{coreutils}:/bin:/usr/bin"))],
+            command: vec![
+                shell,
+                "-c".to_string(),
+                "pwd; ls \"$HOME/workdir\"; echo hi > edited".to_string(),
+            ],
+            ..Default::default()
+        };
+        // Twice: what the first entry leaves in the home must not break the next.
+        for _ in 0..2 {
+            let argv = bwrap_enter_args(&opts).expect("argv");
+            assert_eq!(held_dirs::in_argv(&argv).len(), 1, "{argv:?}");
+            let mut command = sandbox_command(&argv).expect("command");
+            held_dirs::inherit(&mut command, &argv);
+            let out = command.output().expect("run bwrap");
+            held_dirs::release(&argv);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "/home/agent/workdir/group/test\ngroup\n"
+            );
+        }
+        assert!(project.join("edited").exists());
+    }
+
     #[test]
     fn a_home_mapping_is_mounted_without_touching_either_home() {
         let Some(shell) = store_path("-bash-", "bin/bash") else {
@@ -1563,8 +1878,7 @@ mod tests {
         std::fs::rename(&worktree, &moved).unwrap();
         std::os::unix::fs::symlink(&secret, &worktree).unwrap();
 
-        let mut command = std::process::Command::new(&argv[0]);
-        command.args(&argv[1..]);
+        let mut command = sandbox_command(&argv).expect("command");
         held_dirs::inherit(&mut command, &argv);
         let out = command.output().expect("run bwrap");
         held_dirs::release(&argv);
@@ -1704,6 +2018,95 @@ mod tests {
             },
         );
         assert!(!shared.iter().any(|a| a == "--unshare-net"));
+    }
+
+    #[test]
+    fn a_sandbox_gets_its_environment_from_memory_not_from_its_arguments() {
+        // `sh` stands in for bwrap: it prints its arguments, then what the
+        // descriptor after `--args` holds.
+        let script = r#"printf '%s\n' "$@"; cat "/proc/self/fd/$3" | tr '\0' '\n'"#;
+        let argv: Vec<String> = [
+            "sh",
+            "-c",
+            script,
+            "bwrap",
+            "--clearenv", // before the environment
+            "--setenv",
+            "PATH",
+            "/bin",
+            "--setenv",
+            "API_KEY",
+            "s3cret\nline",
+            "agent",
+            "--setenv",
+            "is",
+            "the agent's",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut command = sandbox_command(&argv).unwrap();
+        // For `cat` and `tr`: the command starts from an empty environment.
+        command.env("PATH", std::env::var_os("PATH").unwrap());
+        let output = command.output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let fd = printed.lines().nth(2).unwrap();
+        fd.parse::<i32>().unwrap();
+        assert_eq!(
+            printed,
+            format!(
+                "--clearenv\n--args\n{fd}\nagent\n--setenv\nis\nthe agent's\n\
+                 --setenv\nPATH\n/bin\n--setenv\nAPI_KEY\ns3cret\nline\n"
+            )
+        );
+    }
+
+    /// What another session's half-opened terminal looks like to this fork.
+    #[test]
+    fn a_sandbox_inherits_no_descriptor_that_is_not_its_own() {
+        use std::os::fd::AsRawFd as _;
+        let stray = std::fs::File::open("/dev/null").unwrap();
+        // SAFETY: the descriptor is open and stays so for the whole test.
+        assert_eq!(
+            unsafe { libc::fcntl(stray.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+        let stray = stray.as_raw_fd();
+        let script = format!("[ -e /proc/$$/fd/{stray} ] && echo inherited; echo done");
+        let entry = |env: &[&str]| -> Vec<String> {
+            ["sh", "-c", &script, "sh"]
+                .iter()
+                .chain(env)
+                .map(|arg| arg.to_string())
+                .collect()
+        };
+        for argv in [entry(&[]), entry(&["--setenv", "K", "v"])] {
+            let mut command = sandbox_command(&argv).unwrap();
+            command.env("PATH", std::env::var_os("PATH").unwrap());
+            let output = command.output().unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "done\n",
+                "{argv:?}"
+            );
+        }
+        // The way for a kernel without close_range.
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", &script]);
+        // SAFETY: as in `sandbox_command`.
+        unsafe {
+            use std::os::unix::process::CommandExt as _;
+            command.pre_exec(|| mark_each_close_on_exec(1024));
+        }
+        assert_eq!(command.output().unwrap().stdout, b"done\n");
+    }
+
+    #[test]
+    fn an_environment_value_cannot_add_sandbox_options() {
+        for (key, value) in [("K", "v\0--bind\0/\0/host"), ("K\0v\0--share-net", "v")] {
+            let argv = ["bwrap", "--setenv", key, value, "agent"].map(String::from);
+            let error = sandbox_command(&argv).unwrap_err();
+            assert!(error.message.contains("NUL"), "{}", error.message);
+        }
     }
 
     #[test]

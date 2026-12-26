@@ -67,6 +67,11 @@ in
         # grants: Slack mentions reach slack-agent without a token. Agency's
         # relays send each role's child token (label:agency); a tokenless
         # agency-* webhook gets nothing.
+        # `jwt:db1440…` is the token of the administrator's T3 home
+        # (`t3-8c6976e5b541`; `rig token show` prints its label). T3 threads
+        # run on it, not as the operator, so they get the model key alone:
+        # never the GitLab, Slack or database credentials above. The id
+        # changes when that home is deleted and made again.
         RIG_AGENT_RUNTIME_SECRETS = builtins.concatStringsSep ";" [
           "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
           "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
@@ -79,6 +84,7 @@ in
           "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
+          "jwt:db1440a0557a4e61a01ad92c0bf85591|repo.slopkit.dev/*=DEEPSEEK_API_KEY"
         ];
         # Each session has its own firewalled network (the runtime runs as
         # root): private, cluster and node addresses are blocked unless a rule
@@ -149,6 +155,15 @@ in
             # Readers of that route and of nothing else: the group CI variable
             # (masked, protected), comma-separated. Empty: the runtime token only.
             RIG_TRANSCRIPT_TOKENS = variables.RIG_TRANSCRIPT_TOKENS or "";
+            # The built-in SSH server, for T3 Code's `t3` login and
+            # `ssh -p 2222 <session>@ssh.slopkit.dev`. Port 2222 on agentix
+            # reaches it through Traefik's `ssh` entry point (nix-configs
+            # kubenix/services/rig-ssh.nix); the host's sshd keeps 22. Review
+            # apps have no TCP route.
+            RIG_SSH_LISTEN = "0.0.0.0:2222";
+            # Advertised in /.well-known/rig. Without it the runtime names its
+            # public host, which Cloudflare proxies and SSH cannot cross.
+            RIG_SSH_PUBLIC = "ssh.slopkit.dev:2222";
             # The `hunt` layer's HUNT_TOKEN: the write token of the hosted Hunt
             # service (hunt-server.slopkit.dev, slopkit/hunt deploy/hunt-server), so
             # the agency tester's `hunt run` fetches Baselines and `hunt upload`

@@ -1,10 +1,5 @@
 {
   violations = [
-    { policy = "deadnix/unused-lambda-argument"; subject = "layers/chromium/slim-gst-overlay.nix"; digest = "b2d066303375417a9013fde0e376f76a92297e0415f86070c95f6a6e66d9e6c9"; }
-    { policy = "deadnix/unused-lambda-argument"; subject = "modules/agent/workspace.nix"; digest = "6533190a8ff315b31374c31b70a0fa45a08fbd4bc23b084f17b85487f2f1e97f"; }
-    { policy = "deadnix/unused-let-binding"; subject = "modules/agent/options.nix"; digest = "eef2f1f758fdb84294e508fd64a968384d3ccb064346839252dc727265278089"; }
-    { policy = "gitlab-ci/no_heredocs"; subject = ".gitlab-ci.yml"; digest = "3ab9315cf6d7df95cb7fa3dedcd872bb887563118cce561e09772050f51537ae"; }
-    { policy = "gitlab-ci/shellcheck"; subject = ".gitlab-ci.yml"; digest = "2b68d7eadb9ff077920e50a13b0107acaf61cb6c280682830b5ab42fbf6393f9"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/claude-code/flake.nix"; digest = "2e49a3e1236564dfcd6e7105c40de5e13a5b1fa1937519d26b173427c3aaec0c"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/codex/flake.nix"; digest = "a4563bdfbda6428c1aa2650f4f822e9dee0be59e30a8d8b3b238d7436c08d2f0"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/deepwriter/default.nix"; digest = "adff403ac2f41248dec7e9e3c35ac3e90bfbca414d5dc1f6e85dfda61ed3f989"; }
@@ -49,7 +44,6 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/kubernetes/default.nix"; digest = "db6d539c6e69f079ceec8ba5cbec7a5dcb415e2a72692ae60b8512faaf4bbd2e"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/node/default.nix"; digest = "871e71ab1de9a2fbea1578698a3effe0d47ee051df5973d2e4b17050e6623722"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/opencode/default.nix"; digest = "eafec699763ac1a8bb5326c8bb66d741bdb51c36c6226de4997a2acd8b57f916"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/openrouter/default.nix"; digest = "f5f14ef911bcbcf9b267d50cbef2ae50b3b27b2bc69a216f7da0aeee72ea475b"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/python/default.nix"; digest = "cbf4891f1ccaf3916545fa1c2812a37fb9e70a64dfbc2094e9d2fce842702df7"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/rust/default.nix"; digest = "262b68860454132390452e1ee0854d394e9be088c0f95233a7edb32d13bb7405"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/secret-guard/default.nix"; digest = "a67df24b0659fb4cbcf2a83f20810f54e108198b3674be7b4d2a9b26d526c8d8"; }

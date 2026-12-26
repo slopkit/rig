@@ -131,7 +131,7 @@ let
       })
     layerModules;
   catalogAgents = lib.mapAttrs
-    (name: module:
+    (_name: module:
       (engineFor "x86_64-linux").eval {
         inherit layerModules layerDirs;
         agentModules = [ module ];

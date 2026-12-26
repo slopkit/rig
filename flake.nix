@@ -131,7 +131,7 @@
             ''
               test -f "$agent/runtime.json"
               jq -e '.lifecycle.idleTimeoutMs == 900000' "$agent/runtime.json" >/dev/null
-              jq -e '.lifecycle.recycleAfterMs == 82800000' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.recycleAfterMs == 82800000 and (.lifecycle | has("retentionMs") | not)' "$agent/runtime.json" >/dev/null
               jq -e '.lifecycle.keepPaths | type == "array"' "$agent/runtime.json" >/dev/null
               # The claude harness contributes its conversation-state paths to
               # every agent; the opencode layer contributes its data dir.
@@ -246,6 +246,55 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # Ponytail is skills, one AGENTS.md line and command files: it grants
+          # nothing, and only its demo composes it. The demo's model is set on
+          # the agent, so openrouter's other agents keep theirs. Then OpenCode
+          # in the demo's home, offline, offers each command with its command
+          # file's description: a skill of the same name would carry its own.
+          bundled-ponytail-layer =
+            let
+              ponytail = workspace.rig.layers.ponytail;
+              skillNames = [ "ponytail" "ponytail-review" "ponytail-audit" "ponytail-debt" ];
+              composers = builtins.filter
+                (n: builtins.elem "ponytail" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              onFreeModel = builtins.filter
+                (n: catalog.agents.${n}.models.default == "openrouter/z-ai/glm-5.3:free")
+                (builtins.attrNames catalog.agents);
+            in
+            pkgs.runCommand "rig-bundled-ponytail-layer"
+              {
+                agent = workspace.packages.${system}.agents-ponytail-demo;
+                nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," ponytail.compose}" = git
+                test '${builtins.toJSON (map (s: s.name) ponytail.skills)}' = '${builtins.toJSON skillNames}'
+                test "${builtins.toJSON (builtins.all (s: s.skill == s.name && s.repo == "DietrichGebert/ponytail"
+                  && s.rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  && s.hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8=") ponytail.skills)}" = true
+                test '${builtins.toJSON { inherit (ponytail) packages hooks mcp secrets services tools privileged; }}' \
+                  = '{"hooks":[],"mcp":{},"packages":[],"privileged":[],"secrets":{},"services":{},"tools":{}}'
+                test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
+                test "${builtins.concatStringsSep "," composers}" = ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = ponytail-demo
+                test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
+                test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
+                test ! -e "$agent/.claude/commands"
+
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                cp -a "$agent/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+                export PATH="$agent/packages/bin:$PATH" OPENROUTER_API_KEY=sk-fake
+                cd "$HOME"
+                python3 -I ${./tests/opencode/acp-commands.py} .opencode/command ${builtins.concatStringsSep " " skillNames}
+                touch "$out"
+              '';
           # The memory-services layer's scripts (the service env and the ask
           # service), the memory layer's composition, and the memory-ask
           # agent: no tool may be allowed, since the agent only answers from
@@ -267,6 +316,99 @@
               # The services need no harness; `memory` wires them into Flue.
               test "${builtins.concatStringsSep "," workspace.rig.layers.memory-services.compose}" = git
               test "${builtins.concatStringsSep "," workspace.rig.layers.memory.compose}" = "memory-services,flue"
+              touch "$out"
+            '';
+          # `ask` starts in every session: with no token it must come up and offer
+          # nothing, or an agent is shown a tool that cannot answer.
+          bundled-ask-layer = pkgs.runCommand "rig-bundled-ask-layer"
+            {
+              nativeBuildInputs = workspace.rig.layers.ask.packages ++ [ pkgs.curl pkgs.jq ];
+              env = workspace.rig.layers.ask.services.ask.env // {
+                SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+              };
+            }
+            ''
+              export HOME="$TMPDIR"
+              ask-service & service=$!
+              mcp() {
+                curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://$ASK_LISTEN/mcp" \
+                  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+                  -H 'mcp-protocol-version: 2025-06-18' \
+                  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+              }
+              mcp | jq -e '.result.tools == []' >/dev/null
+              kill "$service"
+              wait "$service"
+
+              SMARTASS_TOKEN=unused SMARTASS_RUNTIME_URL=http://127.0.0.1:1 ask-service & service=$!
+              sleep 1
+              mcp | jq -e '.result.tools[0].inputSchema.properties.corpus.description | endswith("mem, pot, rig.")' >/dev/null
+              kill "$service"
+              touch "$out"
+            '';
+          # The oracle keeps one corpus in its conversation, so a setting that
+          # rewrites the prefix, drops the cache early or adds a model call
+          # costs money without failing. The offline turns check the requests.
+          bundled-oracle-agent = pkgs.runCommand "rig-bundled-oracle-agent"
+            {
+              agent = workspace.packages.${system}.agents-oracle;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.oracle.compose}" = "base,opencode,anthropic"
+              jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"}]' "$agent/opencode.json" >/dev/null
+              jq -e '.model == "anthropic/claude-haiku-5-5"' "$agent/opencode.json" >/dev/null
+              jq -e '.agents == {"build":{"model":"anthropic/claude-haiku-5-5#low"},"title":{"disabled":true}}' "$agent/opencode.json" >/dev/null
+              jq -e '.compaction == {"auto":false}' "$agent/opencode.json" >/dev/null
+              jq -e '.providers.anthropic.settings.cache.ttl == "1h"' "$agent/opencode.json" >/dev/null
+              jq -e '.lifecycle.idleTimeoutMs > 3600000' "$agent/runtime.json" >/dev/null
+              grep -q '^ANTHROPIC_API_KEY = .*required = true' "$agent/secrets/anthropic.secretspec.toml"
+
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              cp -a "$agent/." "$HOME/"
+              chmod -R u+w "$HOME"
+              mkdir -p "$HOME/workdir"
+              export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+              export PATH="$agent/packages/bin:$PATH" ANTHROPIC_API_KEY=sk-fake
+              port=18556
+              jq --arg url "http://127.0.0.1:$port/v1" '.providers.anthropic.settings.baseURL = $url' \
+                "$agent/opencode.json" > "$HOME/opencode.json"
+              cd "$HOME"
+              python3 ${./tests/opencode/oracle-turns.py} "$port" "$TMPDIR"
+              touch "$out"
+            '';
+          # The moderator's service against a fake model and a fake Heckle,
+          # offline: injection, malformed verdicts, the signed callback, its
+          # one retry and the origin check.
+          bundled-heckle-moderator-agent = pkgs.runCommand "rig-bundled-heckle-moderator-agent"
+            {
+              agent = workspace.packages.${system}.agents-heckle-moderator;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.heckle-moderator.compose}" = "base,deepseek,heckle-triggers,heckle-moderator"
+              jq -e '.providers.heckle.auth == { env: "HECKLE_WEBHOOK_SECRET", header: null, hmac: {
+                header: "x-heckle-signature", algorithm: "sha256", prefix: "sha256=",
+                message: "{{headers.x-heckle-timestamp}}.{{body}}",
+                timestamp: { header: "x-heckle-timestamp", toleranceSeconds: 300 } } }' "$agent/trigger-providers.json" >/dev/null
+              jq -e '.providers.heckle.kinds.comment_held.dedup.header == "x-heckle-signature"' "$agent/trigger-providers.json" >/dev/null
+              jq -e '.services == { "heckle-moderator": {
+                command: ["python3", "-I", "./harness/heckle-moderator/moderate.py"],
+                env: { HECKLE_ORIGIN: "https://heckle.slopkit.dev" }, privileged: false, work: { kind: "acp" } } }' "$agent/services.json" >/dev/null
+              jq -e '.mcpServers == {}' "$agent/mcp.json" >/dev/null
+              jq -e '.lifecycle | .idleTimeoutMs == 60000 and .recycleAfterMs == 60000 and .retentionMs == 2592000000 and (.persistentHome | not)' "$agent/runtime.json" >/dev/null
+              test "$(cat "$agent/triggers/prompts/moderate.md")" = '{{body}}'
+
+              cp -a "$agent" home
+              chmod -R u+w home
+              port=18557
+              jq --arg url "http://127.0.0.1:$port/v1" '.baseURL = $url' \
+                "$agent/harness/heckle-moderator/model.json" > model.json
+              mv -f model.json home/harness/heckle-moderator/model.json
+              cd home
+              python3 ${./tests/heckle-moderator/verdicts.py} "$port"
               touch "$out"
             '';
           # Evaluation only: building the layer's browser takes about an hour.

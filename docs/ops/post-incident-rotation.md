@@ -506,6 +506,10 @@ Procedure, in one maintenance window:
    curl -sf -X PUT -H @"$work/admin.h" -H 'content-type: application/json' --data-binary @"$work/ds.json" \
      "$RIG_RUNTIME_URL/v1/tokens/$(jq -r .id "$work/memask.json")/secrets/DEEPSEEK_API_KEY"
    ```
+
+   A token minted for the `oracle` agent, if there is one, holds
+   `ANTHROPIC_API_KEY` in its bag the same way: mint it again and set the key
+   there.
 6. Hosted tenants: delete every `secret/tenant/<id>/runtime/<runtime>/{session,manage}`
    path in OpenBao, as admin. kit-relay-cloud mints new ones at the next
    delivery. List, then delete (an own runtime's `token` path stays):

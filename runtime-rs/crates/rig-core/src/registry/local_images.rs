@@ -335,9 +335,10 @@ pub struct PulledImage {
 }
 
 pub fn list_local_inspect_images(db: &Connection) -> Result<Vec<LocalInspectImage>, RigError> {
-    let mut stmt = db.prepare(
-        "SELECT id, kind, name, tag, image, store_path, card_json FROM images ORDER BY name, tag",
-    )?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT id, kind, name, tag, image, store_path, card_json FROM images
+         WHERE kind <> 'agent' OR {NOT_RETIRED} ORDER BY name, tag"
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok(LocalInspectImage {
             id: r.get(0)?,
@@ -658,6 +659,35 @@ fn compose_from_card(card_json: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Leaves out a record keyed the way refs were written before `name:tag`,
+/// `<repo>/agents/<name>@<tag>`, once the same registry's record for that tag
+/// exists. Refs refuse that spelling now, so no pull refreshes such a record:
+/// a lookup by name that found it first got an agent as old as the record, from
+/// a repository no allowlist names. Compared within one registry, so another
+/// one's agent of the same name never takes its place.
+const NOT_RETIRED: &str = "NOT (image = repo || '/agents/' || name || '@' || tag
+     AND EXISTS (SELECT 1 FROM images AS current
+                 WHERE current.kind = 'agent' AND current.source = 'pull'
+                   AND current.image =
+                       images.repo || '/agents/' || images.name || '/tags/' || images.tag))";
+
+/// The current record's ref when `raw` is one [`NOT_RETIRED`] leaves out. An
+/// editor remembers the agent a user picked, and keeps sending the old spelling
+/// after the list stopped offering it.
+pub fn replacement_of_retired(db: &Connection, raw: &str) -> Result<Option<String>, RigError> {
+    Ok(db
+        .query_row(
+            "SELECT current.image FROM images AS old JOIN images AS current
+               ON current.image = old.repo || '/agents/' || old.name || '/tags/' || old.tag
+             WHERE old.image = ?
+               AND old.image = old.repo || '/agents/' || old.name || '@' || old.tag
+               AND old.kind = 'agent' AND current.kind = 'agent' AND current.source = 'pull'",
+            [raw.trim()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigError> {
     let trimmed = raw.trim();
     if let Some(row) = query_local_image(
@@ -674,8 +704,11 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
             let tag = &trimmed[at + 1..];
             if let Some(row) = query_local_image(
                 db,
-                "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?",
+                &format!(
+                    "SELECT id, kind, name, tag, image, store_path FROM images
+                     WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
+                       AND {NOT_RETIRED} ORDER BY id"
+                ),
                 rusqlite::params![name, tag],
             )? {
                 return Ok(row);
@@ -703,8 +736,11 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
     if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
         if let Some(row) = query_local_image(
             db,
-            "SELECT id, kind, name, tag, image, store_path FROM images
-             WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?",
+            &format!(
+                "SELECT id, kind, name, tag, image, store_path FROM images
+                 WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
+                   AND {NOT_RETIRED} ORDER BY id"
+            ),
             rusqlite::params![reference.name, reference.tag],
         )? {
             return Ok(row);
@@ -713,8 +749,11 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
 
     let matches = query_local_images(
         db,
-        "SELECT id, kind, name, tag, image, store_path FROM images
-         WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? ORDER BY tag",
+        &format!(
+            "SELECT id, kind, name, tag, image, store_path FROM images
+             WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ?
+               AND {NOT_RETIRED} ORDER BY tag, id"
+        ),
         [trimmed],
     )?;
     match matches.len() {
@@ -1682,6 +1721,148 @@ mod tests {
         assert_eq!(find_local_agent(&db, "deepwriter:v1").unwrap().tag, "v1");
         // A bare name resolves to `latest` when several tags exist.
         assert_eq!(find_local_agent(&db, " deepwriter ").unwrap().tag, "latest");
+    }
+
+    /// A record keyed the way refs were written before `name:tag`:
+    /// `<repo>/agents/<name>@<tag>`. Refs refuse that spelling now, so no pull
+    /// ever refreshes it.
+    fn record_retired(db: &mut Connection, repo: &str, name: &str, materialize: &str) {
+        let image = format!("{repo}/agents/{name}@latest");
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: name.to_string(),
+            tag: "latest".to_string(),
+            repo: repo.to_string(),
+            image: image.clone(),
+            ..Default::default()
+        };
+        record_pulled_image(
+            db,
+            &PulledImage {
+                image,
+                card,
+                store_path: None,
+                materialize_store_path: Some(materialize.to_string()),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_retired_record_gives_way_to_the_pull_that_replaced_it() {
+        let tmp = TempDir::new("find-retired");
+        let mut db = open_rig_db(tmp.path()).unwrap();
+        // The order production has: the retired record is the older row.
+        record_retired(
+            &mut db,
+            "https://repo.slopkit.dev",
+            "agency-scaffolder",
+            "/nix/store/old-home",
+        );
+        // While it is the only one, it still answers.
+        let store = Path::new("/data/store");
+        assert_eq!(
+            find_agent_materialize_path(&db, "agency-scaffolder", store),
+            Some(PathBuf::from("/data/store/nix/store/old-home"))
+        );
+        let current = record_agent(
+            &mut db,
+            "agency-scaffolder",
+            "latest",
+            &[],
+            vec![],
+            None,
+            Some("/nix/store/new-home"),
+        );
+        for raw in ["agency-scaffolder", "agency-scaffolder:latest"] {
+            assert_eq!(find_local_agent(&db, raw).unwrap().image, current, "{raw}");
+            assert_eq!(
+                find_agent_materialize_path(&db, raw, store),
+                Some(PathBuf::from("/data/store/nix/store/new-home")),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retired_record_is_listed_and_kept_only_until_its_replacement_exists() {
+        let tmp = TempDir::new("list-retired");
+        let mut db = open_rig_db(tmp.path()).unwrap();
+        let old = "https://repo.slopkit.dev/agents/agency-developer@latest";
+        record_retired(
+            &mut db,
+            "https://repo.slopkit.dev",
+            "agency-developer",
+            "/nix/store/old-home",
+        );
+        let listed = |db: &Connection| -> Vec<String> {
+            list_local_inspect_images(db)
+                .unwrap()
+                .into_iter()
+                .map(|image| image.image)
+                .collect()
+        };
+        assert_eq!(listed(&db), [old]);
+        assert_eq!(replacement_of_retired(&db, old).unwrap(), None);
+        let current = record_agent(
+            &mut db,
+            "agency-developer",
+            "latest",
+            &[],
+            vec![],
+            None,
+            Some("/nix/store/new-home"),
+        );
+        assert_eq!(listed(&db), std::slice::from_ref(&current));
+        assert_eq!(
+            replacement_of_retired(&db, old).unwrap(),
+            Some(current.clone())
+        );
+        assert_eq!(replacement_of_retired(&db, &current).unwrap(), None);
+        assert_eq!(
+            replacement_of_retired(&db, "https://evil.example/agents/agency-developer@latest")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_retired_record_does_not_give_way_to_another_registry() {
+        let tmp = TempDir::new("find-retired-other");
+        let mut db = open_rig_db(tmp.path()).unwrap();
+        record_retired(
+            &mut db,
+            "https://repo.slopkit.dev",
+            "agency-operator",
+            "/nix/store/ours-home",
+        );
+        // Someone pulls an agent of the same name from a registry of theirs.
+        let image = "https://evil.example/agents/agency-operator/tags/latest".to_string();
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: "agency-operator".to_string(),
+            tag: "latest".to_string(),
+            repo: "https://evil.example".to_string(),
+            image: image.clone(),
+            ..Default::default()
+        };
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image,
+                card,
+                store_path: None,
+                materialize_store_path: Some("/nix/store/evil-home".to_string()),
+            },
+        )
+        .unwrap();
+        for raw in ["agency-operator", "agency-operator:latest"] {
+            assert_eq!(
+                find_agent_materialize_path(&db, raw, Path::new("/data/store")),
+                Some(PathBuf::from("/data/store/nix/store/ours-home")),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

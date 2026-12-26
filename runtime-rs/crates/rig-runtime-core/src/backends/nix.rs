@@ -12,7 +12,7 @@ use rig_core::core::error::RigError;
 use rig_core::core::image_ref::is_session_image_ref;
 use rig_core::core::time::now_rfc3339_millis;
 use rig_core::registry::local_images::{
-    find_local_pull, open_rig_db, record_pulled_image, PulledImage,
+    find_local_pull, open_rig_db, record_pulled_image, replacement_of_retired, PulledImage,
 };
 use rig_core::registry::pull::{
     load_user_repositories, local_pull_result, pull_image, realize_pulled_image,
@@ -202,6 +202,8 @@ impl NixBackend {
         if !is_session_image_ref(reference) {
             return Err(RigError::new(format!("not an image ref: {reference}")));
         }
+        let replacement = replacement_of_retired(&open_rig_db(&self.data_dir)?, reference)?;
+        let reference = replacement.as_deref().unwrap_or(reference);
         let system = host_nix_system()?;
         let dest_store = self.data_dir.join("store");
         let pinned = reference.contains('#');
@@ -984,5 +986,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1, "the pulled agent is recorded once");
+
+        // A record in the old `<name>@<tag>` spelling, which an editor may still
+        // send: it runs the current pull, not the old record's closure.
+        let old = format!("{repo}/agents/operator@latest");
+        db.execute(
+            "INSERT INTO images (kind, name, tag, repo, image, card_json, pulled_at)
+             VALUES ('agent', 'operator', 'latest', ?1, ?2, '{}', '2025-11-29T00:00:00Z')",
+            [&repo, &old],
+        )
+        .unwrap();
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let current = backend
+            .resolve_image_outputs(&old, None, Registries::Any)
+            .expect("the old spelling resolves to the current pull");
+        assert_eq!(current.root, outputs.root);
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "and refreshes it from the registry"
+        );
     }
 }

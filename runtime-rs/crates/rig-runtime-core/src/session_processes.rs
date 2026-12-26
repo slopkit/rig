@@ -4,13 +4,13 @@
 //! is logged and dropped — it never fails an already-created session.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
 
 use rig_core::core::error::RigError;
 use serde::Deserialize;
 
-use crate::bwrap::{bwrap_enter_args, BwrapOpts};
+use crate::bwrap::{bwrap_enter_args, sandbox_command, BwrapOpts};
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
 
@@ -104,12 +104,8 @@ pub fn start_session_processes(
             new_session: true,
             ..BwrapOpts::for_session(fs, command)
         })?;
-        let mut command = Command::new(&argv[0]);
-        if crate::bwrap::spawn_clears_env() {
-            command.env_clear();
-        }
+        let mut command = sandbox_command(&argv)?;
         command
-            .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

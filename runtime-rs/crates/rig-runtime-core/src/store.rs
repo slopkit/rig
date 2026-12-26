@@ -4,6 +4,7 @@
 //! data dir keeps working. A single connection behind a `Mutex` is enough for
 //! the current write volume; the server serializes access through it.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +45,12 @@ CREATE TABLE IF NOT EXISTS session_updates (
     update_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_updates_session ON session_updates (session_id);
+
+CREATE TABLE IF NOT EXISTS session_usage (
+    session_id TEXT PRIMARY KEY,
+    last_request_at TEXT NOT NULL,
+    usage_json TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS session_logs (
     session_id TEXT NOT NULL,
@@ -97,6 +104,17 @@ fn stored_updates(
         ))
     })?;
     rows.collect()
+}
+
+/// What a session last reported about its tokens, from its `usage_update`s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUsage {
+    /// `{ used, size, breakdown? }`: the context meter, and the last turn's
+    /// tokens in the harness's own field names.
+    pub usage: serde_json::Value,
+    /// When the model request behind that report went out. A provider's prompt
+    /// cache counts its lifetime from there.
+    pub last_request_at: String,
 }
 
 #[derive(Clone)]
@@ -255,7 +273,13 @@ impl SessionStore {
                     extra,
                 ],
             )
-            .map_err(|e| RigError::new(format!("cannot write session {}: {e}", record.id)))?;
+            .map_err(|e| match &record.name {
+                // Two creates can pass the name check before either writes.
+                Some(name) if name_is_taken(&e) => {
+                    RigError::new(format!("session name '{name}' already exists"))
+                }
+                _ => RigError::new(format!("cannot write session {}: {e}", record.id)),
+            })?;
         Ok(written > 0)
     }
 
@@ -287,20 +311,24 @@ impl SessionStore {
     /// It does not skip tombstones: given a tombstone's id it removes the row
     /// and the transcript it keeps. Callers pass live ids only.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        let conn = self.lock();
-        let changed = conn
+        // One transaction: a row deleted without its transcript would leave
+        // the text behind with nothing to find it by.
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        let changed = tx
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-            .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
+            .map_err(err)?;
         if changed > 0 {
-            let _ = conn.execute(
-                "DELETE FROM session_updates WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_logs WHERE session_id = ?1",
-                params![id],
-            );
+            for table in ["session_updates", "session_logs", "session_usage"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                    params![id],
+                )
+                .map_err(err)?;
+            }
         }
+        tx.commit().map_err(err)?;
         Ok(changed > 0)
     }
 
@@ -308,24 +336,35 @@ impl SessionStore {
     /// [`Self::get`], [`Self::get_by_name`] and [`Self::list`]. It has
     /// `deleted_at` set and status `stopped`, gives its name up for reuse,
     /// and keeps only that name in its record: the sealed env and the work spec
-    /// go. Its process logs go now; its `session_updates` stay until
-    /// [`Self::purge_tombstones`]. `false` when no live session has this id.
+    /// go. A session with its own `lifecycle.retentionMs` also keeps when that
+    /// ends (`purgeAt`), so the delete never extends it. Its process logs go
+    /// now; its `session_updates` stay until [`Self::purge_tombstones`].
+    /// `false` when no live session has this id.
     pub fn tombstone(&self, id: &str, deleted_at: &str) -> Result<bool, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let name: Option<Option<String>> = tx
+        let row: Option<(Option<String>, String)> = tx
             .query_row(
-                "SELECT name FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT name, record_json FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(err)?;
-        let Some(name) = name else {
+        let Some((name, record_json)) = row else {
             return Ok(false);
         };
-        let kept = serde_json::json!({ "name": name }).to_string();
+        let mut kept = serde_json::json!({ "name": name });
+        if let Some(at) = serde_json::from_str::<SessionRecord>(&record_json)
+            .ok()
+            .and_then(|record| crate::lifecycle::expires_at(&record))
+        {
+            kept["purgeAt"] = at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into();
+        }
+        let kept = kept.to_string();
         tx.execute(
             "UPDATE sessions SET deleted_at = ?2, name = NULL, status = 'stopped',
                  work_json = NULL, record_json = ?3
@@ -338,32 +377,40 @@ impl SessionStore {
             params![id],
         )
         .map_err(err)?;
+        tx.execute(
+            "DELETE FROM session_usage WHERE session_id = ?1",
+            params![id],
+        )
+        .map_err(err)?;
         tx.commit().map_err(err)?;
         Ok(true)
     }
 
-    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms),
+    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms), or
+    /// whose own `purgeAt` has come ([`Self::tombstone`]),
     /// with its transcript and any log rows written after the delete, in one
     /// transaction. Returns how many sessions were purged.
     pub fn purge_tombstones(&self, cutoff: &str) -> Result<usize, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot purge deleted sessions: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1";
+        let now = rig_core::core::time::now_rfc3339_millis();
+        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL
+             AND (deleted_at <= ?1 OR json_extract(record_json, '$.purgeAt') <= ?2)";
         tx.execute(
             &format!("DELETE FROM session_updates WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         tx.execute(
             &format!("DELETE FROM session_logs WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         let purged = tx
             .execute(
-                "DELETE FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-                params![cutoff],
+                &format!("DELETE FROM sessions WHERE id IN ({expired})"),
+                params![cutoff, now],
             )
             .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -480,6 +527,52 @@ impl SessionStore {
             )
             .map_err(|e| RigError::new(format!("cannot write session update: {e}")))?;
         Ok(())
+    }
+
+    /// Keep what `session_id` last reported about its tokens, replacing the
+    /// previous report. Refused for a deleted session, whose last update can
+    /// arrive after the delete.
+    pub fn record_session_usage(
+        &self,
+        session_id: &str,
+        usage: &SessionUsage,
+    ) -> Result<(), RigError> {
+        self.lock()
+            .execute(
+                "INSERT INTO session_usage (session_id, last_request_at, usage_json)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS
+                   (SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NULL)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   last_request_at = excluded.last_request_at,
+                   usage_json = excluded.usage_json",
+                params![session_id, usage.last_request_at, usage.usage.to_string()],
+            )
+            .map_err(|e| RigError::new(format!("cannot write session usage: {e}")))?;
+        Ok(())
+    }
+
+    /// Every session's last report, by session id. Kept apart from the record,
+    /// which many writers replace whole, and from the transcript, which a list
+    /// must not read.
+    pub fn session_usage(&self) -> Result<HashMap<String, SessionUsage>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read session usage: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT session_id, last_request_at, usage_json FROM session_usage")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let usage: String = row.get(2)?;
+                Ok((
+                    row.get(0)?,
+                    SessionUsage {
+                        last_request_at: row.get(1)?,
+                        usage: serde_json::from_str(&usage).unwrap_or_default(),
+                    },
+                ))
+            })
+            .map_err(err)?;
+        rows.collect::<Result<_, _>>().map_err(err)
     }
 
     /// Whether a session's transcript has anything in it, without reading it.
@@ -672,6 +765,16 @@ impl SessionStore {
     }
 }
 
+/// Whether a write failed because another session has the name.
+fn name_is_taken(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(code, Some(message))
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && message.ends_with("sessions.name")
+    )
+}
+
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let status: String = row.get(4)?;
     let record_json: String = row.get(7)?;
@@ -827,6 +930,34 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_usage_keeps_the_last_report_and_goes_with_the_session() {
+        let (dir, store) = store();
+        let report = |used: u64, at: &str| SessionUsage {
+            usage: serde_json::json!({"used": used, "size": 1000}),
+            last_request_at: at.into(),
+        };
+        for id in ["removed", "kept"] {
+            store.upsert(&named(id, id)).unwrap();
+            store.record_session_usage(id, &report(1, "t1")).unwrap();
+            store.record_session_usage(id, &report(2, "t2")).unwrap();
+        }
+        drop(store);
+
+        let store = SessionStore::open(dir.path()).unwrap();
+        let usage = store.session_usage().unwrap();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage["kept"], report(2, "t2"), "it survives a restart");
+
+        store.delete("removed").unwrap();
+        store.tombstone("kept", "2026-12-09T10:00:00.000Z").unwrap();
+        // The last update of a turn that outlived its session.
+        for id in ["removed", "kept"] {
+            store.record_session_usage(id, &report(3, "t3")).unwrap();
+        }
+        assert!(store.session_usage().unwrap().is_empty());
     }
 
     /// The schema as rig 0.5.10 wrote it, before `deleted_at`.
@@ -1067,6 +1198,17 @@ mod tests {
             store.get_by_name("review-mr-42").unwrap().unwrap().id,
             "id-2"
         );
+    }
+
+    #[test]
+    fn a_name_taken_between_check_and_write_already_exists() {
+        // Clients that agree on a name look for "already exists" to find out
+        // that another one was first.
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "shared")).unwrap();
+        let error = store.upsert(&named("id-2", "shared")).unwrap_err();
+        assert_eq!(error.message, "session name 'shared' already exists");
+        assert_eq!(store.get_by_name("shared").unwrap().unwrap().id, "id-1");
     }
 
     #[test]

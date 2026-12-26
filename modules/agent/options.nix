@@ -1,8 +1,5 @@
 # Shared by devenv integration (`default.nix`) and engine `lib.eval`.
 { lib }:
-let
-  layerType = import ./layer.nix { inherit lib; };
-in
 {
   options.agent = {
     name = lib.mkOption {
@@ -58,6 +55,25 @@ in
       description = "If true, deny built-in harness tools and allow only collected layer tools. Combined with any layer `disableNativeTools` (OR).";
     };
 
+    models = lib.mkOption {
+      type = lib.types.submodule (import ./model.nix);
+      default = { };
+      description = "Agent-level model settings, applied after the layer compose: a set default, effort or cacheLifetime wins, and a provider replaces the layers' provider of the same id.";
+    };
+
+    conversation = {
+      autoCompact = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Let the harness summarize a long conversation on its own. Set false when the whole transcript must stay as sent; a full context window then fails the turn. Only OpenCode maps it.";
+      };
+      generateTitle = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Let the harness ask the model for a conversation title, an extra model call per session. Only OpenCode maps it.";
+      };
+    };
+
     services = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule (import ./service.nix { inherit lib; }));
       default = { };
@@ -86,6 +102,11 @@ in
         type = lib.types.ints.unsigned;
         default = 82800000;
         description = "Recycle an archived session after this many milliseconds parked. 0 never recycles it.";
+      };
+      retentionMs = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        description = "Delete an ended session (state, transcript and logs, no tombstone) this many milliseconds after its last turn. 0 leaves it to the runtime's RIG_RECYCLE_RETENTION_MS and RIG_TRANSCRIPT_RETENTION_MS.";
       };
       persistentHome = lib.mkOption {
         type = lib.types.bool;

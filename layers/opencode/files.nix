@@ -4,6 +4,7 @@
   models,
   tools,
   disableNativeTools,
+  conversation,
 }:
 let
   toolNames = lib.attrNames tools;
@@ -169,23 +170,43 @@ let
       '';
 
   # Native OpenCode 2.x provider config. The openai-compatible package is
-  # built into OpenCode, so nothing is installed from npm at startup.
+  # built into OpenCode, so nothing is installed from npm at startup. An
+  # `anthropic` provider names no package: OpenCode then takes its package,
+  # limits, prices and effort levels from the catalog built into it.
   mapProvider =
     _: p:
     let
-      package =
-        if p.kind == "openai-compatible" then
-          "@opencode/ai/providers/openai-compatible"
-        else
-          throw "opencode layer: unsupported model kind '${p.kind}'";
+      kindConfig =
+        {
+          openai-compatible.package = "@opencode/ai/providers/openai-compatible";
+          anthropic = { };
+        }
+        .${p.kind} or (throw "opencode layer: unsupported model kind '${p.kind}'");
+      settings =
+        lib.optionalAttrs (p.baseURL != null) { inherit (p) baseURL; }
+        // lib.optionalAttrs (p.kind == "anthropic" && models ? cacheLifetime) {
+          cache.ttl = models.cacheLifetime;
+        };
     in
-    {
-      inherit package;
+    kindConfig
+    // {
       inherit (p) name;
       models = lib.mapAttrs (_: m: { inherit (m) name; }) p.models;
     }
     // lib.optionalAttrs (p.apiKeyEnv != null) { env = [ p.apiKeyEnv ]; }
-    // lib.optionalAttrs (p.baseURL != null) { settings.baseURL = p.baseURL; };
+    // lib.optionalAttrs (settings != { }) { inherit settings; };
+
+  # `build` is OpenCode's default agent. The effort goes on its model because
+  # OpenCode drops a `#effort` from the top-level `model`.
+  agents =
+    lib.optionalAttrs (models ? effort) {
+      build.model =
+        if models.default == null then
+          throw "opencode layer: models.effort needs models.default"
+        else
+          "${models.default}#${models.effort}";
+    }
+    // lib.optionalAttrs (!conversation.generateTitle) { title.disabled = true; };
 
   # Ordered rules, last match wins: deny every action (built-in tools, MCP
   # tools, Code Mode), then allow each collected layer tool by name.
@@ -216,6 +237,8 @@ let
       providers = lib.mapAttrs mapProvider models.providers;
     }
     // lib.optionalAttrs (permissions != [ ]) { inherit permissions; }
+    // lib.optionalAttrs (agents != { }) { inherit agents; }
+    // lib.optionalAttrs (!conversation.autoCompact) { compaction.auto = false; }
   );
 in
 {
