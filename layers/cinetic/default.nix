@@ -1,6 +1,6 @@
 # cinetic layer — the two cinetic skills, the Remotion kit's node_modules,
 # ffmpeg/ffprobe, a Python with numpy and OpenCV, and a headless Chrome shell.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 let
   rev = "3f7836b6b7b49f09c4b9768d8930b1ca8004164b";
   hash = "sha256-8YRezmRnMIRmhhqzokg+MoQcQE1h/MLXStcUOBydXhI=";
@@ -55,14 +55,18 @@ let
     withWebkit = false;
     withFfmpeg = false;
   };
-  headlessShell =
-    "${browsers}/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell";
+  headlessShell = "${browsers}/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell";
   browser = pkgs.runCommand "cinetic-browser" { } ''
     mkdir -p "$out/bin"
     ln -s ${headlessShell} "$out/bin/chrome-headless-shell"
   '';
 
-  python = pkgs.python3.withPackages (ps: with ps; [ numpy opencv4 ]);
+  python = pkgs.python3.withPackages (
+    ps: with ps; [
+      numpy
+      opencv4
+    ]
+  );
 
   # Media hosts the skill fetches sounds, music, footage and marks from.
   mediaHosts = [
@@ -122,7 +126,10 @@ in
 
   sandbox = {
     network.allow = map (domain: { inherit domain; }) mediaHosts;
-    fs.writeAllow = [ "/workspace" "/home/agent" ];
+    fs.writeAllow = [
+      "/workspace"
+      "/home/agent"
+    ];
   };
 
   files."AGENTS.md" = {

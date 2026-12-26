@@ -1,5 +1,5 @@
 # Agent: cinetic-demo — builds and checks a product launch film with the cinetic skill.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "cinetic-demo";
