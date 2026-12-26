@@ -1,8 +1,5 @@
 # Shared by devenv integration (`default.nix`) and engine `lib.eval`.
 { lib }:
-let
-  layerType = import ./layer.nix { inherit lib; };
-in
 {
   options.agent = {
     name = lib.mkOption {

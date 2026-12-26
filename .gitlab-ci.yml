@@ -116,12 +116,7 @@ smartass:snapshot:
 # cache.
 .mbx-install:
   before_script:
-    # A pinned path of its own, not $HOME/.local/bin: a checkout that predates
-    # this pin still rewrites that file in place, and starting mbx while it is
-    # being extracted fails with ETXTBSY.
-    - export MBX_BIN_DIR="$(bash scripts/install-mbx.sh --path)"
-    - export PATH="$MBX_BIN_DIR:$PATH"
-    - bash scripts/install-mbx.sh "$MBX_BIN_DIR"
+    - . scripts/ci/mbx-install.sh
 
 .mbx:
   before_script:
@@ -152,13 +147,7 @@ set-version:
   interruptible: false
   script:
     - bun run ./scripts/bump-version.ts patch
-    - |
-      set -euo pipefail
-      version="$(cat VERSION)"
-      printf 'RIG_RELEASE_VERSION=%s\n' "$version" > version.env
-      printf 'RIG_BUILD_DATE=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> version.env
-      printf 'RIG_BUILD_SHA=%s\n' "$CI_COMMIT_SHA" >> version.env
-      cat version.env
+    - bash scripts/ci/set-version-env.sh
   artifacts:
     reports:
       dotenv: version.env
@@ -204,10 +193,7 @@ commit-version:
     - test
   before_script:
     - !reference [.mbx, before_script]
-    - |
-      set -euo pipefail
-      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${RIG_RELEASE_VERSION}"
-      mkdir -p dist
+    - . scripts/ci/publish-cli-env.sh
   artifacts:
     expire_in: 2 weeks
   rules:
@@ -350,16 +336,7 @@ rig-cli-mr-artifact:
   before_script:
     - !reference [.mbx, before_script]
   script:
-    - |
-      set -euo pipefail
-      # Bake this pipeline's runtime URL so the MR CLI pulls the MR runtime,
-      # and build a portable static-musl binary.
-      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
-      echo "RIG_RUNTIME_DOWNLOAD_URL=${RIG_RUNTIME_DOWNLOAD_URL}"
-      bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
-      bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
-      bash scripts/rig-cli-metrics.sh dist/rig-linux-x64
-      ls -lh dist/rig-linux-*
+    - bash scripts/ci/mr-cli-artifact.sh
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
     expose_as: "rig-linux-x64"
@@ -380,12 +357,7 @@ rig-cli-mr-artifact-darwin:
     - nix
   needs: []
   script:
-    - |
-      set -euo pipefail
-      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
-      bash scripts/build-rig-darwin.sh aarch64-apple-darwin dist/rig-darwin-arm64
-      bash scripts/build-rig-darwin.sh x86_64-apple-darwin dist/rig-darwin-x64
-      ls -lh dist/rig-darwin-*
+    - bash scripts/ci/mr-cli-artifact-darwin.sh
   artifacts:
     name: "rig-darwin-$CI_COMMIT_SHORT_SHA"
     paths:
@@ -462,14 +434,7 @@ publish-images:
   # hour-long source build that needs more disk than the runner has).
   timeout: 4h
   script:
-    - |
-      set -euo pipefail
-      # rig reads the AWS_* CI variables from the environment (`env` provider),
-      # falling back to the keyring when they are absent.
-      : "${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID in CI variables}"
-      : "${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY in CI variables}"
-      chmod +x dist/rig-linux-x64
-      dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
+    - bash scripts/ci/publish-images.sh
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
@@ -525,13 +490,7 @@ deploy:
     # the source the Push component tags the image with the commit SHA, the live
     # tag never equals the gate's fingerprint, and every push restarts the
     # runtime.
-    - |
-      bash scripts/deploy-gate.sh
-      set -a
-      # shellcheck disable=SC1091
-      . ./deploy-image.env
-      set +a
-      echo "deploy-gate: image tag GIT_COMMIT=${GIT_COMMIT:-<commit>}"
+    - . scripts/ci/deploy-gate-env.sh
   artifacts:
     reports:
       dotenv: deploy-image.env
@@ -549,11 +508,7 @@ wait:
     - job: deploy
       optional: true
   script:
-    - |
-      if [ "${RIG_DEPLOY_SKIPPED:-0}" = "1" ]; then
-        echo "wait: the runtime image did not change; nothing to roll out"
-        exit 0
-      fi
+    - . scripts/ci/wait-gate.sh
     - !reference [.push:wait, script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
