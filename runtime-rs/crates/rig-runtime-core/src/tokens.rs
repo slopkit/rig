@@ -656,7 +656,7 @@ impl TokenStore {
             return Ok(());
         };
         let bytes = serde_json::to_vec_pretty(durable).expect("json");
-        write_private(path, &bytes)
+        rig_core::core::atomic::write_private(path, &bytes)
             .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
     }
 
@@ -903,22 +903,6 @@ pub fn durable_id(secret: &str) -> String {
 /// it without asking the runner (`rig runner rm`).
 pub fn token_id(secret: &str) -> String {
     durable_id(secret)[..16].to_string()
-}
-
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension("partial");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&partial, path)
 }
 
 /// The OAuth device authorization grant (RFC 8628), on top of this store: a

@@ -24,12 +24,13 @@ use std::sync::{Arc, Mutex};
 use age::secrecy::ExposeSecret as _;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use rig_core::core::atomic::write_private;
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use serde::{Deserialize, Serialize};
 
 use crate::jwt::{Claims, RunnerKeys};
-use crate::tokens::{durable_id, scope, write_private, BagKey, OwnerKind, Token};
+use crate::tokens::{durable_id, scope, BagKey, OwnerKind, Token};
 
 /// Longest secret value a bag takes (a Codex `auth.json` is a few KiB).
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;

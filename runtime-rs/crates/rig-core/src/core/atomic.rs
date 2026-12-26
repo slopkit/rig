@@ -13,17 +13,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Write `contents` to `path` atomically, creating parent directories. On any
 /// failure the temp file is removed and `path` is left untouched.
 pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_via_temp(path, contents.as_ref(), false)
+}
+
+/// Write `contents` to `path` atomically with mode 0600, creating parent
+/// directories. The temp file is created with that mode too, so a credential
+/// is never readable by another user while it is being written.
+pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_via_temp(path, contents.as_ref(), true)
+}
+
+fn write_via_temp(path: &Path, contents: &[u8], private: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
     let tmp = temp_sibling(path);
-    let mut file = std::fs::File::create(&tmp)?;
-    if let Err(err) = file
-        .write_all(contents.as_ref())
-        .and_then(|_| file.sync_all())
-    {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if private {
+        options.create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    } else {
+        options.create(true).truncate(true);
+    }
+    let mut file = options.open(&tmp)?;
+    if let Err(err) = file.write_all(contents).and_then(|_| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -91,6 +108,20 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_creates_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir("private");
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("nested/token.json");
+        write_private(&path, "secret").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&root);
     }
 

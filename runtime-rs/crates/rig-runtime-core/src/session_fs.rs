@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bwrap::nix_store_source;
 use crate::log::runtime_log;
-use rig_core::session_wire::WorkdirSpec;
+use crate::schemas::WorkdirSpec;
 
 #[derive(Debug, Clone)]
 pub struct SessionFsLayout {
@@ -435,7 +435,8 @@ pub fn clone_git_env(token: Option<&str>, host: Option<&str>) -> Vec<(String, St
     } else {
         "oauth2"
     };
-    let basic = base64_encode(format!("{user}:{token}").as_bytes());
+    use base64::Engine as _;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{token}"));
     vec![
         ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
         (
@@ -517,32 +518,6 @@ pub fn clone_credential(
         Some(token) => (Some(token), Some(host)),
         None => (None, None),
     }
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 /// Clone depth for a workdir: the request wins, then `RIG_CLONE_DEPTH`, then
@@ -1179,6 +1154,10 @@ mod tests {
         );
         let env = clone_git_env(Some("gh-pat"), Some("github.com"));
         assert_eq!(env[1].1, "http.https://github.com/.extraHeader");
+        assert_eq!(
+            env[2].1,
+            "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Z2gtcGF0"
+        );
         assert!(clone_git_env(Some("pat"), None).is_empty());
     }
 
@@ -1536,12 +1515,5 @@ mod tests {
             "{}",
             err.message
         );
-    }
-
-    #[test]
-    fn base64_matches_standard_encoding() {
-        assert_eq!(base64_encode(b"oauth2:t"), "b2F1dGgyOnQ=");
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"abc"), "YWJj");
     }
 }

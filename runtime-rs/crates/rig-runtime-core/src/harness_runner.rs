@@ -375,14 +375,6 @@ fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSe
     })
 }
 
-/// Whether `value` carries a runtime secret ([`carries_secret`]): the
-/// administrative token or a trigger provider secret of this runtime.
-pub fn is_provider_secret(value: &str) -> bool {
-    runtime_secrets()
-        .iter()
-        .any(|secret| carries_secret(value, secret))
-}
-
 /// The first key of a session `env` (create API or `x-kit-session-env`)
 /// the runtime refuses to hand a session: a runtime-token name
 /// (`RIG_RUNTIME_TOKEN`, `RIG_TOKEN_*`, `*RUNTIME_TOKEN*`), or any value that
@@ -1252,7 +1244,7 @@ pub fn session_work_is_resumable(session: &SessionRecord) -> bool {
 
 pub async fn run_session_harness(
     session: &SessionRecord,
-    work: Option<&rig_core::session_wire::SessionWork>,
+    work: Option<&crate::session::SessionWork>,
     on_update: Option<UpdateCallback>,
     turn: Option<TurnDelivery>,
 ) -> Result<HarnessRunResult, RigError> {
@@ -1535,7 +1527,7 @@ mod tests {
     }
 
     use super::*;
-    use rig_core::session_wire::SessionWork;
+    use crate::session::SessionWork;
 
     #[test]
     fn resolves_harness_run_paths() {
