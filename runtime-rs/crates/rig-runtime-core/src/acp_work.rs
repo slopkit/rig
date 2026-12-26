@@ -170,7 +170,9 @@ struct UpdateSlot {
 
 struct Inner {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    /// Requests waiting for a reply. `None` once the harness's stdout has
+    /// ended: no reply can come any more.
+    pending: Mutex<Option<HashMap<u64, oneshot::Sender<Value>>>>,
     updates: Mutex<Option<UpdateSlot>>,
     permission_ids: Mutex<HashSet<u64>>,
     session_id: Mutex<String>,
@@ -285,14 +287,18 @@ impl AcpWorkClient {
         }
     }
 
+    /// The reply to request `id`. Fails at once when the harness is gone.
+    fn expect_reply(&self, id: u64) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(pending) = self.inner.pending.lock().expect("acp pending").as_mut() {
+            pending.insert(id, tx);
+        }
+        rx
+    }
+
     async fn request(&self, method: &str, params: Value) -> (u64, oneshot::Receiver<Value>) {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .pending
-            .lock()
-            .expect("acp pending")
-            .insert(id, tx);
+        let rx = self.expect_reply(id);
         self.write_line(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
         (id, rx)
@@ -354,12 +360,7 @@ impl AcpWorkClient {
             updates: Vec::new(),
             on_update,
         });
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .pending
-            .lock()
-            .expect("acp pending")
-            .insert(id, tx);
+        let rx = self.expect_reply(id);
         let session_id = self.session_id();
         self.write_line(&json!({
             "jsonrpc": "2.0",
@@ -396,7 +397,9 @@ impl AcpWorkClient {
         };
 
         let mut updates = self.take_updates();
-        self.inner.pending.lock().expect("acp pending").remove(&id);
+        if let Some(pending) = self.inner.pending.lock().expect("acp pending").as_mut() {
+            pending.remove(&id);
+        }
         self.inner
             .permission_ids
             .lock()
@@ -466,7 +469,7 @@ pub async fn connect_acp_work(
 ) -> Result<AcpWorkClient, RigError> {
     let inner = Arc::new(Inner {
         stdin: tokio::sync::Mutex::new(Some(stdin)),
-        pending: Mutex::new(HashMap::new()),
+        pending: Mutex::new(Some(HashMap::new())),
         updates: Mutex::new(None),
         permission_ids: Mutex::new(HashSet::new()),
         session_id: Mutex::new(String::new()),
@@ -571,8 +574,7 @@ fn spawn_reader(inner: Arc<Inner>, stdout: ChildStdout) {
                 dispatch(&inner, message).await;
             }
         }
-        let mut pending = inner.pending.lock().expect("acp pending");
-        pending.clear();
+        inner.pending.lock().expect("acp pending").take();
     });
 }
 
@@ -654,7 +656,13 @@ async fn dispatch(inner: &Arc<Inner>, message: Value) {
         return;
     }
     if let Some(id) = id {
-        if let Some(tx) = inner.pending.lock().expect("acp pending").remove(&id) {
+        let waiting = inner
+            .pending
+            .lock()
+            .expect("acp pending")
+            .as_mut()
+            .and_then(|pending| pending.remove(&id));
+        if let Some(tx) = waiting {
             let _ = tx.send(message);
         }
     }
@@ -891,6 +899,38 @@ done
                 .unwrap_or_else(|| panic!("no {method}"));
             assert_eq!(request["params"]["mcpServers"], json!(servers), "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_harness_that_dies_in_the_handshake_fails_at_once() {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *) exit 1 ;;
+  esac
+done
+"#;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn stub ACP agent");
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let started = std::time::Instant::now();
+        let connected = connect_acp_work(
+            stdin,
+            stdout,
+            None,
+            "/home/agent/workdir",
+            &[],
+            Some("previous-1"),
+        )
+        .await;
+        assert!(connected.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
