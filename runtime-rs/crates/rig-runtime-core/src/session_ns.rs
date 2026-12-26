@@ -1027,12 +1027,44 @@ impl Holder {
             && (self.ns.net_ino == 0 || ns_inode(self.ns.pid, "net") == Some(self.ns.net_ino))
     }
 
-    fn end(mut self) {
+    /// Ends the hold. The namespace lasts until its last process has exited.
+    fn end(mut self) -> NsRef {
         drop(self.link.take());
         drop(self.lifeline.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.ns
     }
+}
+
+/// How long the processes left in a session's namespace have to exit once its
+/// hold ends: a service may still finish its work.
+const END_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `ns.pid` is still the init of that namespace, and no zombie (whose
+/// IPC namespace is gone).
+fn init_alive(ns: &NsRef) -> bool {
+    ns_inode(ns.pid, "user") == Some(ns.user_ino)
+        && ns_inode(ns.pid, "pid") == Some(ns.pid_ino)
+        && ns_inode(ns.pid, "ipc") == Some(ns.ipc_ino)
+}
+
+/// End `holder` and, after `grace`, SIGKILL its namespace's init. The kernel
+/// then kills every process in it, also one that ignores SIGTERM and the end
+/// of its stdin. The hold does the same ([`reap_namespace`]) for a runtime
+/// that exits; this does not depend on a process the session could kill.
+fn end_within(holder: Holder, grace: std::time::Duration) {
+    let ns = holder.end();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + grace;
+        while init_alive(&ns) {
+            if std::time::Instant::now() >= deadline {
+                crate::session_processes::sigkill(ns.pid);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
 }
 
 fn holders() -> &'static Mutex<HashMap<String, Holder>> {
@@ -1141,6 +1173,9 @@ pub fn holder_argv(
         // startup reopens a closed standard fd on /dev/null or aborts.
         "--dev".into(),
         "/dev".into(),
+        // Only the namespace's own processes, for `reap_namespace`.
+        "--proc".into(),
+        "/proc".into(),
         "--ro-bind".into(),
         exe,
         "/rig-hold".into(),
@@ -1332,7 +1367,7 @@ pub fn session_namespace(
             return Ok(Some(holder.ns));
         }
         if let Some(stale) = holders.remove(session_id) {
-            stale.end();
+            end_within(stale, END_GRACE);
         }
     }
     match spawn_holder(session_id, &helper, bwrap, identity) {
@@ -1374,8 +1409,14 @@ pub fn session_net_owner(session_id: &str) -> Option<(NetRef, Option<Identity>)>
         })
 }
 
-/// End the session's namespace: every process still in it is killed.
+/// End the session's namespace: every process still in it after a grace
+/// period is killed.
 pub fn stop_session_namespace(session_id: &str) {
+    stop_session_namespace_within(session_id, END_GRACE);
+}
+
+/// [`stop_session_namespace`] with a grace period of its own.
+pub fn stop_session_namespace_within(session_id: &str, grace: std::time::Duration) {
     // The next start grants them again (`session_net::grant_session_rules`).
     crate::session_net::forget_session_rules(session_id);
     let holder = holders()
@@ -1383,7 +1424,7 @@ pub fn stop_session_namespace(session_id: &str) {
         .expect("session holders")
         .remove(session_id);
     if let Some(holder) = holder {
-        holder.end();
+        end_within(holder, grace);
     }
 }
 
@@ -1444,7 +1485,12 @@ pub fn helper_main() {
         return;
     }
     let code = match args.get(2).map(String::as_str) {
-        Some("hold") => hold(),
+        // A grace period in milliseconds is for tests.
+        Some("hold") => hold(
+            args.get(3)
+                .and_then(|ms| ms.parse().ok())
+                .map_or(END_GRACE, std::time::Duration::from_millis),
+        ),
         Some("net-exec") => match net_exec(&args[3..]) {
             Ok(never) => match never {},
             Err(message) => {
@@ -1508,7 +1554,7 @@ pub fn scrub_process_env(keep: impl Fn(&str) -> bool) {
 
 /// Hold the namespace until the runtime closes stdin. Not dumpable, so the
 /// session cannot open its `/proc` entries.
-fn hold() -> i32 {
+fn hold(grace: std::time::Duration) -> i32 {
     // SAFETY: plain prctl with constant arguments.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -1524,12 +1570,71 @@ fn hold() -> i32 {
     let mut stdin = std::io::stdin();
     loop {
         match stdin.read(&mut sink) {
-            Ok(0) => return 0,
+            Ok(0) => break,
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return 0,
+            Err(_) => break,
         }
     }
+    reap_namespace(grace);
+    0
+}
+
+/// Wait up to `grace` for the processes the namespace's init has adopted, then
+/// SIGKILL all that is left. Runs in the hold, so also when the runtime
+/// crashed. An adopted process is one whose starter is gone, such as a service
+/// that was told to stop. Everything else (a shell, an attached terminal) is
+/// not waited for: the init exits once it has no child, which ends them too.
+fn reap_namespace(grace: std::time::Duration) {
+    // `kill(-1)` is every process of the caller's PID namespace but its init
+    // and the caller, so this must never run on the host's. The hold is the
+    // first child of its namespace's init, PID 2; on a host that is a kernel
+    // thread.
+    // SAFETY: plain syscalls.
+    if unsafe { libc::getpid() != 2 || libc::getppid() != 1 } {
+        return;
+    }
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        // First, so that a service told to stop just before has been adopted.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !init_has_adopted() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: a plain syscall; see above for its reach.
+            unsafe { libc::kill(-1, libc::SIGKILL) };
+            return;
+        }
+    }
+}
+
+/// Whether PID 1 of this PID namespace has a child other than the caller.
+fn init_has_adopted() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            return false;
+        };
+        pid != std::process::id()
+            && std::fs::read(entry.path().join("stat"))
+                .is_ok_and(|stat| stat_parent(&stat) == Some(1))
+    })
+}
+
+/// The parent PID in `/proc/<pid>/stat`: the second field after the command,
+/// which stands in parentheses and may hold any byte.
+fn stat_parent(stat: &[u8]) -> Option<u32> {
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 enum Never {}
@@ -2193,6 +2298,13 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_is_read_past_any_command_name() {
+        assert_eq!(stat_parent(b"7 (sleep) S 1 7 7 0"), Some(1));
+        assert_eq!(stat_parent(b"7 (a) S 9 (\xff) S 12 7 7 0"), Some(12));
+        assert_eq!(stat_parent(b"7 sleep"), None);
+    }
+
+    #[test]
     fn the_holder_binds_only_the_runtime_binary_when_it_is_static() {
         let dir = tempfile::tempdir().unwrap();
         // A minimal static ELF64 header: no program headers, so no PT_INTERP.
@@ -2216,7 +2328,7 @@ mod tests {
         );
         assert!(!joined.contains("/nix/store"), "{joined}");
         assert!(joined.ends_with(&format!(
-            "--dev /dev --ro-bind {} /rig-hold /rig-hold __rig-sandbox hold",
+            "--dev /dev --proc /proc --ro-bind {} /rig-hold /rig-hold __rig-sandbox hold",
             exe.display()
         )));
         let own = holder_argv("/proc/self/exe", "/bin/bwrap", &exe, None, true).join(" ");

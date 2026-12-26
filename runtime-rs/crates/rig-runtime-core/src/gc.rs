@@ -459,8 +459,7 @@ impl SessionRegistry {
                 Ok(Some(fresh)) if crate::lifecycle::is_expired(&fresh, now) => fresh,
                 _ => continue,
             };
-            if crate::session_processes::session_has_processes(id)
-                || crate::session_services::session_has_agent_process(id)
+            if crate::session_services::session_has_agent_process(id)
                 || crate::harness_runner::turn_in_flight(id)
             {
                 continue;

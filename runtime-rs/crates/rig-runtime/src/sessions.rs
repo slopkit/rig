@@ -366,8 +366,7 @@ async fn attach_info(State(state): State<AppState>, Path(id): Path<String>) -> R
         Ok(Some(session)) => {
             let path = format!("/v1/sessions/{}/attach/ws", session.id);
             let has_process =
-                rig_runtime_core::session_services::session_has_agent_process(&session.id)
-                    || rig_runtime_core::session_processes::session_has_processes(&session.id);
+                rig_runtime_core::session_services::session_has_agent_process(&session.id);
             let note = (!has_process).then(|| "no agent process".to_string());
             let tty = session
                 .fs

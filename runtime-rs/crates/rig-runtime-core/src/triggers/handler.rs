@@ -56,7 +56,8 @@ struct TempHome {
 
 impl Drop for TempHome {
     fn drop(&mut self) {
-        crate::session_ns::stop_session_namespace(&self.holder);
+        // The handler has finished or timed out: nothing is left to drain.
+        crate::session_ns::stop_session_namespace_within(&self.holder, std::time::Duration::ZERO);
         let _ = std::fs::remove_dir_all(&self.dir);
         crate::session_ns::release_identity(&self.dir);
     }

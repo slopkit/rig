@@ -30,7 +30,7 @@ impl SessionRegistry {
         }
     }
 
-    /// Ensure the session's runtime (MCP + services) is up before delivering
+    /// Ensure the session's runtime (its services) is up before delivering
     /// work. A redeploy or crash leaves the record `Running` with no processes;
     /// without this the work POST hits a dead loopback port. Serialized with
     /// `resume`/recovery through the per-session runtime lock so a turn cannot
@@ -667,18 +667,17 @@ impl SessionRegistry {
     }
 
     /// Graceful shutdown: refuse new turns, let the running ones settle, then
-    /// SIGTERM every session's services and MCP servers, give them up to
+    /// SIGTERM every session's services, give them up to
     /// `service_grace` to exit (a Flue service drains its accepted work at the
-    /// turn boundary), then SIGKILL whatever is left.
+    /// turn boundary), then SIGKILL whatever is left. What still runs in a
+    /// session's namespace when the runtime exits, its hold ends.
     pub async fn shutdown(&self, budget: ShutdownBudget) {
         self.begin_drain();
         self.wait_for_turns(budget.turn_grace).await;
         let grace = budget.service_grace;
         let sessions = self.db.list().unwrap_or_default();
         let mut pids: Vec<u32> = crate::session_services::tracked_pids();
-        pids.extend(crate::session_processes::tracked_pids());
         for session in sessions.iter().filter(|s| s.status.is_live()) {
-            crate::session_processes::stop_session_processes(session);
             crate::session_services::stop_session_services(session).await;
         }
         let deadline = std::time::Instant::now() + grace;
