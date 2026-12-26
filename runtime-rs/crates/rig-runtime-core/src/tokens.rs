@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::constant_time;
 
@@ -895,14 +894,14 @@ impl DurableEntry {
 /// SHA-256 of a token secret, hex: the key durable tokens and JWT records are
 /// stored under.
 pub fn durable_id(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
+    rig_core::core::digest::sha256_hex(secret.as_bytes())
 }
 
 /// A token's id as listings show it and `DELETE /v1/tokens/{id}` takes it:
 /// the first 16 hex characters of the SHA-256 of the secret. A holder computes
 /// it without asking the runner (`rig runner rm`).
 pub fn token_id(secret: &str) -> String {
-    durable_id(secret)[..16].to_string()
+    rig_core::core::digest::token_id(secret)
 }
 
 /// The OAuth device authorization grant (RFC 8628), on top of this store: a

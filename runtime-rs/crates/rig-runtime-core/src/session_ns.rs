@@ -544,21 +544,9 @@ fn read_uid_map(path: &Path) -> Result<BTreeMap<String, u32>, RigError> {
 }
 
 fn write_uid_map(path: &Path, map: &BTreeMap<String, u32>) -> Result<(), RigError> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let err = |e: std::io::Error| RigError::new(format!("{}: {e}", path.display()));
-    let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(err)?;
     let body = serde_json::to_vec_pretty(map).map_err(|e| RigError::new(e.to_string()))?;
-    file.write_all(&body).map_err(err)?;
-    file.sync_all().map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    rig_core::core::atomic::write_private(path, body).map_err(err)
 }
 
 fn allocate_identity(

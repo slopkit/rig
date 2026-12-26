@@ -80,14 +80,8 @@ impl MountIndex {
 
     /// Best effort: a lost index only costs uploads.
     fn save(&self) {
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         if let Ok(bytes) = serde_json::to_vec(&self.blobs) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, bytes).is_ok() {
-                let _ = fs::rename(tmp, &self.path);
-            }
+            let _ = crate::core::atomic::write(&self.path, bytes);
         }
     }
 }

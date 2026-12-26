@@ -7,8 +7,6 @@
 //! T3's `rig acp` uses to call the runtime as the home's owner, and every
 //! entry into it sees the runner's shared T3 server cache ([`cache`]).
 
-use sha2::{Digest, Sha256};
-
 use crate::session::SessionRecord;
 use crate::tokens::{Token, ADMIN_OWNER};
 
@@ -32,7 +30,7 @@ pub fn is_t3_env(agent: &str) -> bool {
 /// unguessable for JWTs and opaque tokens, and session names are unique
 /// runner-wide, so two holders never share or collide on a home.
 pub fn home_name(owner: &str) -> String {
-    let digest = hex::encode(Sha256::digest(owner.as_bytes()));
+    let digest = rig_core::core::digest::sha256_hex(owner.as_bytes());
     format!("t3-{}", &digest[..12])
 }
 

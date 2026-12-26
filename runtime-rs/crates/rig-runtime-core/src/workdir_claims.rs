@@ -34,10 +34,8 @@ fn read(data_dir: &Path) -> BTreeMap<String, String> {
 
 fn write(data_dir: &Path, claims: &BTreeMap<String, String>) -> Result<(), RigError> {
     let path = data_dir.join(FILE);
-    let tmp = data_dir.join(format!("{FILE}.tmp"));
     let bytes = serde_json::to_vec_pretty(claims).expect("json");
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, &path))
+    rig_core::core::atomic::write(&path, bytes)
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
 }
 

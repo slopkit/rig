@@ -1,18 +1,27 @@
-//! The digests the registry client, the webhook verifier and the secret guard share.
+//! The SHA-256 and HMAC-SHA256 helpers shared across rig-core, the runtime
+//! and the CLI.
 //!
-//! All three compute HMAC-SHA256 and two of them need it as lowercase hex: the
-//! S3 client signs a canonical request, the trigger verifier checks a signature
-//! header, and the secret guard turns a session id into a keystream. Each used
-//! to carry its own four-line copy, and one of them spelled the hex by hand.
+//! Tokens, JWT records, T3 home names, OCI digests, analytics ids and the
+//! CLI's own checks all take their lowercase hex SHA-256 from here, and the
+//! registry S3 client, the webhook verifier and the secret guard take their
+//! HMAC-SHA256 from here too. Streaming callers keep their own
+//! `Sha256::new()` hasher; this module is for in-memory slices.
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Lowercase hex SHA-256, the form `x-amz-content-sha256` carries.
+/// Lowercase hex SHA-256.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// A token's id as listings show it and `DELETE /v1/tokens/{id}` takes it:
+/// the first 16 hex characters of the SHA-256 of the secret. A holder computes
+/// it without asking the runner (`rig runner rm`).
+pub fn token_id(secret: &str) -> String {
+    sha256_hex(secret.as_bytes())[..16].to_string()
 }
 
 /// Raw HMAC-SHA256 tag. HMAC accepts any key length.
@@ -37,6 +46,11 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+    }
+
+    #[test]
+    fn token_id_is_the_first_16_hex_of_the_secret_hash() {
+        assert_eq!(token_id("secret"), "2bb80d537b1da3e3");
     }
 
     #[test]

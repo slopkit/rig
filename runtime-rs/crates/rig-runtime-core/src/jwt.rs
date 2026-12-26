@@ -31,7 +31,6 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use rig_core::core::error::RigError;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Every runtime JWT starts with this; opaque tokens are hex.
 pub const PREFIX: &str = "rigjwt1.";
@@ -104,7 +103,7 @@ impl std::fmt::Debug for RunnerKeys {
 
 /// `kid` for a runner DID.
 pub fn kid_for(did: &str) -> String {
-    hex::encode(&Sha256::digest(did.as_bytes())[..4])
+    rig_core::core::digest::sha256_hex(did.as_bytes())[..8].to_string()
 }
 
 impl RunnerKeys {
