@@ -3260,6 +3260,85 @@ mod tests {
         assert!(ws_scope(&store, &plain, "").is_none(), "only an upgrade");
     }
 
+    /// The per-token HTTP router cache is bounded: past `MAX` tokens the
+    /// least recently used router (and its connections) goes, while a router
+    /// touched since stays.
+    #[test]
+    fn http_router_cache_bounds_routers_and_evicts_the_least_recently_used() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let cache = HttpRouters::default();
+        let builds = Cell::new(0usize);
+        let build = || {
+            builds.set(builds.get() + 1);
+            Router::new()
+        };
+
+        let _ = cache.get_or_build("oldest", build);
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = cache.get_or_build("keep", build);
+        std::thread::sleep(Duration::from_millis(2));
+        for i in 0..HttpRouters::MAX - 2 {
+            let _ = cache.get_or_build(&format!("token-{i}"), build);
+        }
+        assert_eq!(cache.len(), HttpRouters::MAX);
+
+        // Touch "keep" so "oldest" is the least recently used router.
+        std::thread::sleep(Duration::from_millis(2));
+        let before = builds.get();
+        let _ = cache.get_or_build("keep", build);
+        assert_eq!(builds.get(), before, "a cached router is reused");
+
+        // One more token evicts the least recently used router.
+        let _ = cache.get_or_build("new", build);
+        assert_eq!(cache.len(), HttpRouters::MAX);
+
+        let before = builds.get();
+        let _ = cache.get_or_build("keep", build);
+        assert_eq!(builds.get(), before, "the touched router survived");
+
+        let before = builds.get();
+        let _ = cache.get_or_build("oldest", build);
+        assert_eq!(
+            builds.get(),
+            before + 1,
+            "the oldest untouched router was evicted"
+        );
+    }
+
+    /// A token that no longer validates reaches no cached router and drops it.
+    #[tokio::test]
+    async fn a_revoked_token_forgets_its_cached_router() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) = mint_jwt(&state, json!({"label": "editor", "scopes": ["acp"]})).await;
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}});
+
+        let response = router(state.clone())
+            .oneshot(acp_post(&token, None, initialize.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.acp_http.len(), 1, "one router for the token");
+
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(state.clone(), acp_post(&token, None, initialize)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            state.acp_http.len(),
+            0,
+            "a revoked token's cached router is forgotten"
+        );
+    }
+
     /// Loading a recycled session tells the client once, as an agent message
     /// on the id it asked for, that the thread continues in a fresh session.
     #[test]
