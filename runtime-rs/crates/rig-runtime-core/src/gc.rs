@@ -194,7 +194,10 @@ impl SessionRegistry {
         let known: std::collections::HashSet<String> =
             records.iter().map(|r| r.id.clone()).collect();
         // Session roots contribute their basename; the store closure below adds
-        // every dependency those roots need.
+        // every dependency those roots need. Both of a session's roots: the
+        // materialized home is no dependency of the root, and the image index
+        // drops it when a newer image replaces the agent, while the session
+        // still reads its declared secrets, services and runtime.json there.
         // And the roots a create holds before its record names them
         // (`gc::hold_roots`).
         let in_flight = crate::gc::in_flight_roots();
@@ -207,7 +210,10 @@ impl SessionRegistry {
         }
         let referenced_store: HashSet<String> = records
             .iter()
-            .filter_map(|r| r.fs.as_ref().map(|fs| store_basename(&fs.root_store_path)))
+            .filter_map(|r| r.fs.as_ref())
+            .flat_map(|fs| [Some(&fs.root_store_path), fs.materialize_path.as_ref()])
+            .flatten()
+            .map(|path| store_basename(path))
             .chain(in_flight.iter().map(|root| store_basename(root)))
             .filter(|name| !name.is_empty())
             .map(str::to_string)
@@ -1331,6 +1337,44 @@ mod tests {
             !orphan.exists(),
             "an unreferenced store path must be removed"
         );
+        assert_eq!(report.store_paths, 1);
+    }
+
+    /// The image index names only an agent's newest image: once a new one is
+    /// published and pulled, a session of the old one is all that names its
+    /// materialized home. Without it the session starts with no secrets.
+    #[test]
+    fn gc_pass_retains_the_materialized_home_of_a_replaced_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        for path in ["oldroot", "oldhome", "homedep", "newroot", "orphan"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &dir.path().join("store/nix/var/nix/db/db.sqlite"),
+            &[
+                ("oldroot", &[]),
+                ("oldhome", &["homedep"]),
+                ("homedep", &[]),
+                ("newroot", &[]),
+                ("orphan", &[]),
+            ],
+        );
+        let mut fs = fs_for("", "/nix/store/oldroot");
+        fs.materialize_path = Some(store_dir.join("oldhome").to_string_lossy().into_owned());
+        store
+            .upsert(&record("s1", SessionStatus::Archived, None, Some(fs)))
+            .unwrap();
+        pull_image_row(dir.path(), "a", "/nix/store/newroot");
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        for kept in ["oldroot", "oldhome", "homedep", "newroot"] {
+            assert!(store_dir.join(kept).exists(), "{kept} is still needed");
+        }
+        assert!(!store_dir.join("orphan").exists());
         assert_eq!(report.store_paths, 1);
     }
 
