@@ -235,6 +235,26 @@ fn cache_file(data_dir: &Path, fingerprint: &str) -> PathBuf {
     data_dir.join("dev-env").join(format!("{fingerprint}.json"))
 }
 
+fn session_env_files(home_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    Some((env_file(home_dir)?, hook_file(home_dir)?))
+}
+
+fn clear_session_env(env_path: &Path, hook_path: &Path) {
+    let _ = std::fs::remove_file(env_path);
+    let _ = std::fs::remove_file(hook_path);
+}
+
+fn write_session_env(env_path: &Path, hook_path: &Path, env: &DevEnv) -> Result<(), RigError> {
+    write(env_path, &serde_json::to_vec_pretty(env).expect("json"))?;
+    match &env.shell_hook {
+        Some(hook) => write(hook_path, hook.as_bytes())?,
+        None => {
+            let _ = std::fs::remove_file(hook_path);
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate (or reuse) `workdir`'s environment and record it for the session
 /// whose home is `home_dir`. `Ok(None)` when the workdir describes none; any
 /// record from an earlier workdir state is removed then.
@@ -243,12 +263,11 @@ pub fn prepare(
     workdir: &Path,
     home_dir: &Path,
 ) -> Result<Option<DevEnv>, RigError> {
-    let (Some(env_path), Some(hook_path)) = (env_file(home_dir), hook_file(home_dir)) else {
+    let Some((env_path, hook_path)) = session_env_files(home_dir) else {
         return Ok(None);
     };
     let Some(kind) = detect(workdir) else {
-        let _ = std::fs::remove_file(&env_path);
-        let _ = std::fs::remove_file(&hook_path);
+        clear_session_env(&env_path, &hook_path);
         return Ok(None);
     };
     let fingerprint = fingerprint(workdir, kind);
@@ -270,13 +289,7 @@ pub fn prepare(
             env
         }
     };
-    write(&env_path, &serde_json::to_vec_pretty(&env).expect("json"))?;
-    match &env.shell_hook {
-        Some(hook) => write(&hook_path, hook.as_bytes())?,
-        None => {
-            let _ = std::fs::remove_file(&hook_path);
-        }
-    }
+    write_session_env(&env_path, &hook_path, &env)?;
     Ok(Some(env))
 }
 
@@ -293,12 +306,11 @@ pub fn prepare_session(
     if !crate::session_ns::runtime_is_root() {
         return prepare(data_dir, workdir, home_dir);
     }
-    let (Some(env_path), Some(hook_path)) = (env_file(home_dir), hook_file(home_dir)) else {
+    let Some((env_path, hook_path)) = session_env_files(home_dir) else {
         return Ok(None);
     };
     let Some(kind) = detect(workdir) else {
-        let _ = std::fs::remove_file(&env_path);
-        let _ = std::fs::remove_file(&hook_path);
+        clear_session_env(&env_path, &hook_path);
         return Ok(None);
     };
     let fingerprint = fingerprint(workdir, kind);
@@ -314,13 +326,7 @@ pub fn prepare_session(
             from_print_dev_env(&json, kind, &fingerprint)?
         }
     };
-    write(&env_path, &serde_json::to_vec_pretty(&env).expect("json"))?;
-    match &env.shell_hook {
-        Some(hook) => write(&hook_path, hook.as_bytes())?,
-        None => {
-            let _ = std::fs::remove_file(&hook_path);
-        }
-    }
+    write_session_env(&env_path, &hook_path, &env)?;
     Ok(Some(env))
 }
 

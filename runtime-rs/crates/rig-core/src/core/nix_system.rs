@@ -36,6 +36,19 @@ fn layers_from_card(card: &ArtifactCard) -> Option<BTreeMap<String, CardSystemLa
     }
 }
 
+/// The top-level closure fields a card carries when it names one.
+fn closure_from_card(card: &ArtifactCard) -> Option<CardSystemClosure> {
+    let store_path = card.store_path.clone()?;
+    Some(CardSystemClosure {
+        digest: card.digest.clone(),
+        store_path: Some(store_path),
+        materialize_store_path: card.materialize_store_path.clone(),
+        size_bytes: Some(card.size_bytes),
+        home_size_bytes: card.home_size_bytes,
+        layers: layers_from_card(card),
+    })
+}
+
 /// The closure for `want` if this card names it (`tryClosureForSystem`).
 pub fn try_closure_for_system(card: &ArtifactCard, want: NixSystem) -> Option<CardSystemClosure> {
     if let Some(mapped) = card.systems.as_ref().and_then(|m| m.get(want.as_str())) {
@@ -43,15 +56,8 @@ pub fn try_closure_for_system(card: &ArtifactCard, want: NixSystem) -> Option<Ca
             return Some(mapped.clone());
         }
     }
-    if card.system.as_deref() == Some(want.as_str()) && card.store_path.is_some() {
-        return Some(CardSystemClosure {
-            digest: card.digest.clone(),
-            store_path: card.store_path.clone(),
-            materialize_store_path: card.materialize_store_path.clone(),
-            size_bytes: Some(card.size_bytes),
-            home_size_bytes: card.home_size_bytes,
-            layers: layers_from_card(card),
-        });
+    if card.system.as_deref() == Some(want.as_str()) {
+        return closure_from_card(card);
     }
     None
 }
@@ -104,23 +110,13 @@ pub fn seed_systems(card: Option<&ArtifactCard>) -> Option<CardSystems> {
     if let Some(systems) = &card.systems {
         return Some(systems.clone());
     }
-    let store_path = card.store_path.as_ref()?;
     let system = card
         .system
         .as_deref()
         .and_then(|raw| parse_nix_system(raw).ok())?;
+    let closure = closure_from_card(card)?;
     let mut out = CardSystems::new();
-    out.insert(
-        system.as_str().to_string(),
-        CardSystemClosure {
-            digest: card.digest.clone(),
-            store_path: Some(store_path.clone()),
-            materialize_store_path: card.materialize_store_path.clone(),
-            size_bytes: Some(card.size_bytes),
-            home_size_bytes: card.home_size_bytes,
-            layers: layers_from_card(card),
-        },
-    );
+    out.insert(system.as_str().to_string(), closure);
     Some(out)
 }
 
