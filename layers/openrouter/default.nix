@@ -26,6 +26,7 @@
           "deepseek/deepseek-chat" = { name = "DeepSeek Chat (OpenRouter)"; };
           "~deepseek/deepseek-v4-flash-latest" = { name = "DeepSeek V4 Flash (OpenRouter)"; };
           "openai/gpt-6-astra" = { name = "GPT-6 Astra (OpenRouter)"; };
+          "z-ai/glm-5.3:free" = { name = "GLM 5.3 (OpenRouter, free)"; };
         };
       };
     };

@@ -68,6 +68,34 @@
           };
           opencodeLayer = import ../../layers/opencode/default.nix;
           deepseekLayer = import ../../layers/deepseek/default.nix;
+          nodeLayer = import ../../layers/node/default.nix;
+          cineticLayer = import ../../layers/cinetic/default.nix;
+          cineticLayerModules = {
+            base = fixture.base;
+            node = nodeLayer;
+            cinetic = cineticLayer;
+          };
+          cineticAgentModule = { layers, ... }: {
+            agent.name = "cinetic-smoke";
+            agent.compose = [ layers.cinetic ];
+          };
+          cineticMat = engine.materializeAgent {
+            layerModules = cineticLayerModules;
+            agentModule = cineticAgentModule;
+          };
+          cineticRoot = engine.sessionRootLayer {
+            layerModules = cineticLayerModules;
+            name = "cinetic";
+          };
+          cineticAgentRoot = engine.sessionRootAgent {
+            layerModules = cineticLayerModules;
+            agentModule = cineticAgentModule;
+          };
+          cineticDefaults = (engine.eval {
+            layerModules = cineticLayerModules;
+            name = "cinetic";
+            mode = "layer";
+          }).secrets;
           flueLayerPkgs = (import ../../layers/flue/default.nix { inherit lib pkgs; }).packages;
           flueServer = builtins.head (builtins.filter
             (p: (p.pname or "") == "flue-agent-server")
@@ -663,6 +691,59 @@
               cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
               HOME="$mat" node plugin-hook-check.mjs
 
+              touch "$out"
+            '';
+          cinetic-layer = pkgs.runCommand "rig-cinetic-layer"
+            {
+              mat = cineticMat;
+              browser = cineticDefaults.CINETIC_BROWSER.default;
+              nodeModules = cineticDefaults.CINETIC_NODE_MODULES.default;
+              root = cineticRoot;
+              agentRoot = cineticAgentRoot;
+              layerClosure = pkgs.writeClosure [ cineticRoot ];
+              agentClosure = pkgs.writeClosure [ cineticAgentRoot ];
+            }
+            ''
+              set -euo pipefail
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME" "$HOME/workdir"
+              cp -a "$mat/." "$HOME/"
+              chmod -R u+w "$HOME"
+              export PATH="$HOME/packages/bin:$PATH"
+
+              test -f "$HOME/skills/cinetic/SKILL.md"
+              test -f "$HOME/skills/cinetic/kit/scripts/frames.mjs"
+              test -f "$HOME/skills/cinetic-studio/SKILL.md"
+              grep -q 'cinetic' "$HOME/AGENTS.md"
+
+              ffmpeg -version >/dev/null
+              ffprobe -version >/dev/null
+              python3 -c 'import numpy, cv2'
+
+              browser_store="$(printf '%s' "$browser" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
+              grep -qxF "$browser_store" "$layerClosure"
+              grep -qxF "$browser_store" "$agentClosure"
+              test -x "$root/bin/chrome-headless-shell"
+              test -x "$agentRoot/bin/chrome-headless-shell"
+              test "$(readlink -f "$root/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
+              test "$(readlink -f "$agentRoot/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
+
+              export CINETIC_BROWSER="$browser"
+              export CINETIC_NODE_MODULES="$nodeModules"
+              version="$("$CINETIC_BROWSER" --version)"
+              echo "$version"
+              case "$version" in *Chrome*) ;; *) echo "unexpected browser version: $version" >&2; exit 1;; esac
+              "$root/bin/chrome-headless-shell" --version | grep -q Chrome
+
+              cd "$HOME/workdir"
+              node "$HOME/skills/cinetic/kit/scripts/new-film.mjs" film --name Test --no-install
+              ln -s "$CINETIC_NODE_MODULES" film/node_modules
+              cd film
+              node node_modules/typescript/bin/tsc --noEmit -p .
+              CINETIC_CONCURRENCY=1 node scripts/frames.mjs still --frame 0
+              test -s out/main-f0.png
+
+              python3 "$HOME/skills/cinetic-studio/scripts/fx_preview.py" --help >/dev/null
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"
