@@ -6,6 +6,7 @@ parent: cinetic-and-marketing-skills-layers
 spec: trending-2026-12-24
 source_mr_iid: 206
 split_from_mr_iid: 206
+mr_iid: 217
 ---
 # A marketing-skills layer gives an agent a product context file and a copy, SEO, structured-data and launch method
 
