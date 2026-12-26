@@ -1,7 +1,5 @@
 {
   violations = [
-    { policy = "deadnix/unused-lambda-argument"; subject = "layers/chromium/slim-gst-overlay.nix"; digest = "b2d066303375417a9013fde0e376f76a92297e0415f86070c95f6a6e66d9e6c9"; }
-    { policy = "deadnix/unused-lambda-argument"; subject = "modules/agent/workspace.nix"; digest = "6533190a8ff315b31374c31b70a0fa45a08fbd4bc23b084f17b85487f2f1e97f"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "agents/claude-code/default.nix"; digest = "3d3109220b7132b9847424ea8756ad6a40e2ed94013a00b6566c4da60f487950"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "agents/claude-code/flake.nix"; digest = "c27e99a8268000e0795aaee4d87ececb677b677a9592fe6f74c108731d4000eb"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "agents/codex/default.nix"; digest = "58e01e0f310e8ec68f391360b66c48dd78500ef0413ac3a8ce9c521723426188"; }
