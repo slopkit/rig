@@ -686,12 +686,14 @@
               # A session with no env set: both Playwright variables come from
               # their non-required defaults, and nothing else is required.
               spec="$mat/secrets/diagram-design.secretspec.toml"
-              test "$(grep -c '^PLAYWRIGHT_[A-Z_]* = .*required = false, default = ' "$spec")" = 4
-              test "$(grep -c 'required = true' "$spec")" = 0
               python3="$mat/packages/bin/python3"
               eval "$("$python3" -I -c '
               import shlex, sys, tomllib
-              for k, v in tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"].items():
+              defaults = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
+              expected = {"PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"}
+              assert set(defaults) == expected, sorted(defaults)
+              for k, v in defaults.items():
+                  assert v["required"] is False and "default" in v, (k, v)
                   print("export %s=%s" % (k, shlex.quote(v["default"])))
               ' "$spec")"
               test -d "$PLAYWRIGHT_BROWSERS_PATH"

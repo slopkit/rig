@@ -345,7 +345,13 @@
                   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
                   | timeout 30 env -i HOME="$TMPDIR" "$command" "''${args[@]}" > reply
                 jq -c 'select(.id == 2)' reply
-                jq -se 'map(select(.id == 2))[0].result.tools | map(.name) | (index("check") and index("render") and index("export")) != null' reply >/dev/null
+                if ! jq -se 'map(select(.id == 2))[0].result.tools
+                  | map(.name)
+                  | (index("check") != null) and (index("render") != null) and (index("export") != null)' reply >/dev/null; then
+                  echo "tools/list did not name check, render and export:" >&2
+                  cat reply >&2
+                  exit 1
+                fi
 
                 # The browsers store the default names, and the tree the MCP
                 # args name, ride in the root's closure.
