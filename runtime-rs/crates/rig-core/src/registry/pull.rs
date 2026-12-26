@@ -119,10 +119,6 @@ fn has_prefix_ci(raw: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn has_http_scheme(raw: &str) -> bool {
-    has_prefix_ci(raw, "http://") || has_prefix_ci(raw, "https://")
-}
-
 /// True when `rig pull` should treat `reference` as a published image.
 pub fn is_image_pull_ref(reference: &str, cfg: &KitConfig) -> bool {
     if reference.starts_with('-') {
@@ -654,7 +650,7 @@ pub fn load_kit_config(path: &Path) -> Result<KitConfig, RigError> {
                 continue;
             };
             let url = layers.base_url.clone();
-            if url.is_empty() || has_http_scheme(&url) {
+            if url.is_empty() || crate::core::url::has_http_scheme(&url) {
                 continue;
             }
             if url.starts_with('/') || is_windows_abs(&url) {
@@ -665,13 +661,6 @@ pub fn load_kit_config(path: &Path) -> Result<KitConfig, RigError> {
     }
     cfg.repositories = load_user_repositories();
     Ok(cfg)
-}
-
-fn user_config_path() -> PathBuf {
-    if let Some(path) = env_first(&["RIG_USER_CONFIG", "KIT_USER_CONFIG"]) {
-        return PathBuf::from(path);
-    }
-    Paths::from_env().config_dir().join("config.toml")
 }
 
 /// Top-level `repositories = [ … ]` from a TOML document.
@@ -697,7 +686,8 @@ pub fn parse_repository_list(text: &str) -> Vec<String> {
 /// Ordered `repositories` from the user-global config, defaulting to the
 /// public repository when absent or empty.
 pub fn load_user_repositories() -> Vec<String> {
-    let text = std::fs::read_to_string(user_config_path()).unwrap_or_default();
+    let text = std::fs::read_to_string(crate::core::paths::Paths::from_env().user_config_path())
+        .unwrap_or_default();
     let list = parse_repository_list(&text);
     if list.is_empty() {
         vec![DEFAULT_IMAGE_REPOSITORY.to_string()]
@@ -765,7 +755,7 @@ pub fn pull_layer(reference: &str, cfg: &KitConfig, cache_dir: &Path) -> Result<
             .map_err(|e| RigError::new(format!("cannot clear {}: {e}", dest.display())))?;
     }
 
-    let flake_url = if has_http_scheme(&base_url) {
+    let flake_url = if crate::core::url::has_http_scheme(&base_url) {
         pull_http_flake_ref(&base_url, &parsed.name, &parsed.tag)?
     } else {
         resolve_local_flake_url(Path::new(&base_url), &parsed.name, &parsed.tag)?

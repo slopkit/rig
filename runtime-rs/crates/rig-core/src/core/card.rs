@@ -249,9 +249,6 @@ pub struct ArtifactCard {
     pub cache_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<String>,
-    /// @deprecated unused — materialize is a store path in the cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub materialize_nar_hash: Option<String>,
     /// Compressed unique NAR download for a fresh pull (`FileSize`). Agents: unique(root∪home).
     pub size_bytes: u64,
     #[serde(rename = "sizeMiB")]

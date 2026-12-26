@@ -81,12 +81,6 @@ fn re_cs_s3() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"^s3://").unwrap())
 }
 
-/// Case-insensitive `http://` / `https://`, as in `with_https`.
-fn re_ci_http() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)^https?://").unwrap())
-}
-
 fn re_host_slash() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(&format!(r"^{HOST}/")).unwrap())
@@ -148,7 +142,7 @@ pub fn is_session_image_ref(raw: &str) -> bool {
 /// Normalize a repository base: keep `s3://`/`http(s)://` as-is, otherwise
 /// prepend `https://` when the value is a `host.tld` (with optional path).
 pub fn with_https(repo: &str) -> Result<String, RigError> {
-    if re_cs_s3().is_match(repo) || re_ci_http().is_match(repo) {
+    if re_cs_s3().is_match(repo) || crate::core::url::has_http_scheme(repo) {
         return Ok(strip_trailing_slash(repo));
     }
     if re_host_only().is_match(repo) || re_host_slash().is_match(repo) {

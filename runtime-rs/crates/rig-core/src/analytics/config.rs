@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::core::env::env_first;
 use crate::core::error::RigError;
 use crate::core::paths::Paths;
 
@@ -36,10 +35,7 @@ impl Default for AnalyticsConfig {
 /// User-global config: `$RIG_USER_CONFIG` / `$KIT_USER_CONFIG`, else
 /// `<config_dir>/config.toml`.
 pub fn config_path() -> PathBuf {
-    if let Some(path) = env_first(&["RIG_USER_CONFIG", "KIT_USER_CONFIG"]) {
-        return PathBuf::from(path);
-    }
-    Paths::from_env().config_dir().join("config.toml")
+    Paths::from_env().user_config_path()
 }
 
 /// Read the user-global analytics settings. A missing file defaults to enabled.

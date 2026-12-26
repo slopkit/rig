@@ -32,7 +32,7 @@ use rig_nix::eval::{
 /// Spec `agent.avatar` wins when it is an absolute http(s) URL.
 pub fn spec_avatar_url(avatar: Option<&str>) -> Option<String> {
     let value = avatar.unwrap_or("").trim();
-    if re_http().is_match(value) {
+    if rig_core::core::url::has_http_scheme(value) {
         Some(value.to_string())
     } else {
         None
@@ -75,7 +75,7 @@ pub fn skill_source_url(repo: Option<&str>, rev: Option<&str>) -> Option<String>
     }
     let trimmed = repo.strip_suffix('/').unwrap_or(repo);
     let rev = rev.filter(|r| !r.is_empty());
-    if re_http().is_match(trimmed) {
+    if rig_core::core::url::has_http_scheme(trimmed) {
         return Some(match rev {
             Some(rev) => format!("{trimmed}/tree/{rev}"),
             None => trimmed.to_string(),
@@ -362,7 +362,6 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
         systems: None,
         cache_url: Some(opts.cache_url.to_string()),
         nar_hash: opts.nar_hash.map(str::to_string),
-        materialize_nar_hash: None,
         size_bytes: opts.size_bytes,
         size_mib: bytes_to_mib(opts.size_bytes),
         versions: opts.versions,
@@ -586,7 +585,6 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         systems: None,
         cache_url: Some(opts.cache_url.to_string()),
         nar_hash: opts.nar_hash.map(str::to_string),
-        materialize_nar_hash: None,
         size_bytes: opts.size_bytes,
         size_mib: bytes_to_mib(opts.size_bytes),
         versions: opts.versions,
@@ -673,11 +671,6 @@ pub fn catalog_entry_from_card(card: &ArtifactCard) -> RepoCatalogEntry {
         packages: card.packages.clone(),
         mcp: Some(card.mcp.clone()),
     }
-}
-
-fn re_http() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"(?i)^https?://").unwrap())
 }
 
 fn re_github_pair() -> &'static Regex {
@@ -830,7 +823,6 @@ mod tests {
             "system",
             "systems",
             "narHash",
-            "materializeNarHash",
             "flake",
         ] {
             assert!(!obj.contains_key(key), "expected {key} to be omitted");

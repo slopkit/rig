@@ -84,16 +84,10 @@ pub fn split_s3_repo(repo: &str) -> SplitS3Repo {
     }
 }
 
-fn has_http_scheme(repo: &str) -> bool {
-    let bytes = repo.as_bytes();
-    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
-        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
-}
-
 /// Anonymous HTTPS URL for a public-read key.
 /// Ported from `image-ref.ts` `publicObjectUrl`.
 pub fn public_object_url(repo: &str, key: &str) -> String {
-    if has_http_scheme(repo) {
+    if crate::core::url::has_http_scheme(repo) {
         let base = repo.strip_suffix('/').unwrap_or(repo);
         let split = split_s3_repo(repo);
         let rel = if !split.bucket_prefix.is_empty()
