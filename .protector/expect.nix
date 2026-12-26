@@ -1,7 +1,5 @@
 {
   violations = [
-    { policy = "deadnix/unused-lambda-argument"; subject = "layers/chromium/slim-gst-overlay.nix"; digest = "b2d066303375417a9013fde0e376f76a92297e0415f86070c95f6a6e66d9e6c9"; }
-    { policy = "deadnix/unused-lambda-argument"; subject = "modules/agent/workspace.nix"; digest = "6533190a8ff315b31374c31b70a0fa45a08fbd4bc23b084f17b85487f2f1e97f"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "agents/claude-code/default.nix"; digest = "3d3109220b7132b9847424ea8756ad6a40e2ed94013a00b6566c4da60f487950"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "agents/claude-code/flake.nix"; digest = "c27e99a8268000e0795aaee4d87ececb677b677a9592fe6f74c108731d4000eb"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "agents/codex/default.nix"; digest = "58e01e0f310e8ec68f391360b66c48dd78500ef0413ac3a8ce9c521723426188"; }
@@ -106,9 +104,6 @@
     { policy = "deadnix/unused-lambda-pattern"; subject = "modules/agent/workspace.nix"; digest = "924b9a15214bb993c37b26f68fca5ce91910e68a2dd6f7049f2cfd8fa3ce53a9"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "modules/harness/claude.nix"; digest = "9b7f3861f4dee2b1527b1cacb63d462108312569092306e7fe08691c3b52ee6e"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "modules/harness/flue.nix"; digest = "2953f78a311d576b101f1d00261a4c11e9de8e96ea37cb80ce71a683e99840ec"; }
-    { policy = "deadnix/unused-let-binding"; subject = "modules/agent/options.nix"; digest = "eef2f1f758fdb84294e508fd64a968384d3ccb064346839252dc727265278089"; }
-    { policy = "gitlab-ci/no_heredocs"; subject = ".gitlab-ci.yml"; digest = "3ab9315cf6d7df95cb7fa3dedcd872bb887563118cce561e09772050f51537ae"; }
-    { policy = "gitlab-ci/shellcheck"; subject = ".gitlab-ci.yml"; digest = "2b68d7eadb9ff077920e50a13b0107acaf61cb6c280682830b5ab42fbf6393f9"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/claude-code/flake.nix"; digest = "2e49a3e1236564dfcd6e7105c40de5e13a5b1fa1937519d26b173427c3aaec0c"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/codex/flake.nix"; digest = "a4563bdfbda6428c1aa2650f4f822e9dee0be59e30a8d8b3b238d7436c08d2f0"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/deepwriter/default.nix"; digest = "adff403ac2f41248dec7e9e3c35ac3e90bfbca414d5dc1f6e85dfda61ed3f989"; }

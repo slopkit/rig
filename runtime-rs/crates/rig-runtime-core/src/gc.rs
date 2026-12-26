@@ -1,7 +1,16 @@
 //! Orphan session / workdir / store cleanup by timestamp.
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use rig_core::core::error::RigError;
+use rig_core::registry::local_images::{all_referenced_store_paths, open_rig_db};
+
+use crate::log::runtime_log;
+use crate::session::{SessionRecord, SessionStatus};
+use crate::session_lifecycle::transcript_cutoff;
+use crate::sessions::SessionRegistry;
 
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GcReport {
@@ -9,6 +18,10 @@ pub struct GcReport {
     pub workdirs: usize,
     pub store_paths: usize,
     pub recycled: usize,
+    /// Sessions deleted because their agent's `lifecycle.retentionMs` ended.
+    /// Left out of the JSON when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub expired: usize,
     /// Per-session Nix overlays dropped from sessions recycled before recycle
     /// removed them. Left out of the JSON when zero.
     #[serde(skip_serializing_if = "is_zero")]
@@ -119,6 +132,1058 @@ pub fn list_dir(path: &std::path::Path) -> Vec<(String, PathBuf)> {
         .flatten()
         .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
         .collect()
+}
+
+impl SessionRegistry {
+    /// Remove orphan session dirs, unreferenced workdirs, unreferenced store
+    /// paths older than `grace`, expired recycled state when `retention` is
+    /// non-zero, and deleted sessions' transcripts past the transcript
+    /// retention.
+    ///
+    /// Store GC queries the destination store for the closure of every
+    /// referenced root. When that closure cannot be computed (no store Nix DB,
+    /// nix unavailable) it is skipped entirely rather than risk deleting a live
+    /// root's dependency.
+    pub fn gc_pass(
+        &self,
+        grace: std::time::Duration,
+        retention: std::time::Duration,
+    ) -> crate::gc::GcReport {
+        let data_dir = self.data_dir.clone();
+        // The last time each session was seen working: when GC cannot read a
+        // session's overlay database, it keeps every shared path registered
+        // by then (`closure_basenames`).
+        let pins: HashMap<String, i64> = self
+            .db
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.id.clone(), session_pin_secs(&r)))
+            .collect();
+        self.gc_pass_with(grace, retention, move |roots| {
+            closure_basenames(&data_dir, roots, &pins)
+        })
+    }
+
+    /// [`Self::gc_pass`] with the store-closure resolver injected, so tests can
+    /// exercise the reference set without a real Nix store.
+    pub(crate) fn gc_pass_with<F>(
+        &self,
+        grace: std::time::Duration,
+        retention: std::time::Duration,
+        closure_of: F,
+    ) -> crate::gc::GcReport
+    where
+        F: Fn(&HashSet<String>) -> Option<HashSet<String>>,
+    {
+        use crate::gc::{list_dir, mtime, stale_entries, GcReport};
+        let now = std::time::SystemTime::now();
+        // Fail closed: without the record set every reference check below is
+        // empty and the pass would delete live session dirs, workdirs, and
+        // store paths. Abort without deleting anything if the DB cannot be read.
+        let records = match self.db.list() {
+            Ok(records) => records,
+            Err(err) => {
+                runtime_log(format!(
+                    "gc pass aborted: cannot read session records: {}",
+                    err.message
+                ));
+                return GcReport::default();
+            }
+        };
+        let known: std::collections::HashSet<String> =
+            records.iter().map(|r| r.id.clone()).collect();
+        // Session roots contribute their basename; the store closure below adds
+        // every dependency those roots need.
+        // And the roots a create holds before its record names them
+        // (`gc::hold_roots`).
+        let in_flight = crate::gc::in_flight_roots();
+        if !in_flight.is_empty() {
+            runtime_log(format!(
+                "gc: keeping {} roots of creates in flight: {}",
+                in_flight.len(),
+                in_flight.join(" ")
+            ));
+        }
+        let referenced_store: HashSet<String> = records
+            .iter()
+            .filter_map(|r| r.fs.as_ref().map(|fs| store_basename(&fs.root_store_path)))
+            .chain(in_flight.iter().map(|root| store_basename(root)))
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let referenced_workdirs: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|r| r.fs.as_ref().map(|fs| fs.workdir_host_path.clone()))
+            .collect();
+        let mut report = GcReport::default();
+
+        let sessions_dir = self.data_dir.join("sessions");
+        let session_entries: Vec<(String, std::time::SystemTime)> = list_dir(&sessions_dir)
+            .into_iter()
+            .filter(|(name, path)| path.is_dir() && !known.contains(name))
+            .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+            .collect();
+        for name in stale_entries(&session_entries, now, grace) {
+            // Not `remove_dir_all`: it stops at the overlay's `work/work`
+            // (mode 0) on a runtime that is not root and leaves the rest.
+            let dir = sessions_dir.join(&name);
+            remove_contained(&dir, None);
+            if !dir.exists() {
+                report.sessions += 1;
+            }
+        }
+
+        let workdirs_dir = self.data_dir.join("workdirs");
+        let workdir_entries: Vec<(String, std::time::SystemTime)> = list_dir(&workdirs_dir)
+            .into_iter()
+            .filter(|(name, path)| {
+                let host = path.to_string_lossy().to_string();
+                path.is_dir() && !referenced_workdirs.contains(&host) && !known.contains(name)
+            })
+            .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+            .collect();
+        for name in stale_entries(&workdir_entries, now, grace) {
+            if std::fs::remove_dir_all(workdirs_dir.join(&name)).is_ok() {
+                report.workdirs += 1;
+            }
+        }
+
+        // No pull or create installs into the shared store while this runs
+        // (`crate::gc::store_lock`), and a path installed within `grace`
+        // (by its registration time; Nix sets every mtime to 1) is a root
+        // with its whole closure, so an install that just finished keeps its
+        // dependencies.
+        // Never queue behind a reader: a queued writer stalls every new reader
+        // (tokio's lock is fair), so one slow pull would stall every create.
+        // Try for a while, then skip the store part of this pass.
+        let deadline = std::time::Instant::now() + STORE_LOCK_WAIT;
+        let store_guard = loop {
+            if let Ok(guard) = crate::gc::store_lock().try_write() {
+                break Some(guard);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        match store_guard {
+            None => runtime_log(
+                "gc: store GC skipped: a pull or import held the store too long; the next pass tries again",
+            ),
+            Some(_store) => {
+                let (entries, registered) = store_entry_ages(&self.data_dir);
+                let stale: HashSet<String> =
+                    stale_entries(&entries, now, grace).into_iter().collect();
+                let fresh: HashSet<String> = entries
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .filter(|name| !stale.contains(name))
+                    .collect();
+                let mut roots = referenced_store.clone();
+                roots.extend(fresh.intersection(&registered).cloned());
+                match self.referenced_store_keep(&roots, &closure_of) {
+                    Some(keep) => {
+                        let mut doomed: Vec<String> = stale
+                            .into_iter()
+                            .filter(|name| !keep.contains(name))
+                            .collect();
+                        doomed.sort();
+                        report.store_paths +=
+                            rig_core::registry::local_images::delete_store_paths(
+                                &self.data_dir.join("store"),
+                                &doomed,
+                            );
+                    }
+                    None => runtime_log(
+                        "gc: store GC skipped: cannot compute the store closure of referenced roots; \
+                         keeping every store path (fail closed)",
+                    ),
+                }
+            }
+        }
+
+        // A recycled session's Nix overlay (`nix/upper`: nixpkgs sources,
+        // bootstrap toolchains, devenv shells, often 5-15 GiB) is never read
+        // again: a renew starts it over empty. Recycle leaves it here because
+        // this pass runs on a blocking thread. The runtime lock keeps this off
+        // a session a renew is restarting; a busy lock means one is, and the
+        // next pass tries again.
+        for record in records
+            .iter()
+            .filter(|r| r.status == SessionStatus::Recycled)
+        {
+            let nix_dir = sessions_dir.join(&record.id).join("nix");
+            if !nix_dir.exists() {
+                continue;
+            }
+            let lock = self.runtime_lock(&record.id);
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let still_recycled = matches!(
+                self.db.get(&record.id),
+                Ok(Some(fresh)) if fresh.status == SessionStatus::Recycled
+            );
+            if still_recycled {
+                remove_contained(&nix_dir, protected_workdir(record).as_deref());
+                report.recycled_nix += 1;
+            }
+        }
+
+        // T3 server versions (`t3::cache`): the newest two and any a live
+        // `t3-env` process maps stay.
+        let cache = crate::t3::cache::T3Cache::of(&self.data_dir);
+        let in_use = crate::t3::cache::versions_in_use();
+        let removed = cache.gc(&in_use, grace);
+        if !removed.is_empty() {
+            runtime_log(format!(
+                "gc: removed T3 {} from the cache",
+                removed.join(", ")
+            ));
+        }
+        report.t3_versions += removed.len();
+
+        report.expired = self.delete_expired(&records, now.into());
+
+        if !retention.is_zero() {
+            let old: Vec<String> = records
+                .iter()
+                .filter(|r| r.status == SessionStatus::Recycled)
+                .filter(|r| {
+                    r.recycled_at
+                        .as_deref()
+                        .and_then(crate::lifecycle::parse_time)
+                        .map(|t| {
+                            let age = now.duration_since(
+                                std::time::SystemTime::UNIX_EPOCH
+                                    + std::time::Duration::from_millis(
+                                        t.timestamp_millis().max(0) as u64
+                                    ),
+                            );
+                            age.map(|a| a >= retention).unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            for id in old {
+                let state = sessions_dir.join(&id).join("state");
+                match std::fs::remove_dir_all(&state) {
+                    Ok(()) => {
+                        runtime_log(format!("gc: removed recycled state {}", state.display()))
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => runtime_log(format!(
+                        "gc: failed to remove recycled state {}: {err}",
+                        state.display()
+                    )),
+                }
+                match self.forget(&id) {
+                    Ok(true) => {
+                        report.recycled += 1;
+                        runtime_log(format!("gc: deleted expired recycled session {id}"));
+                    }
+                    Ok(false) => runtime_log(format!(
+                        "gc: recycled session {id} already absent from the store"
+                    )),
+                    Err(err) => runtime_log(format!(
+                        "gc: failed to delete recycled session {id}: {}",
+                        err.message
+                    )),
+                }
+            }
+        }
+        // Keeping no transcripts means no tombstone survives, whatever its
+        // `deleted_at` (a clock step-back can leave one dated in the future).
+        let retention = self.transcript_retention();
+        let cutoff = if retention.is_zero() {
+            "9999-12-31T23:59:59.999Z".to_string()
+        } else {
+            transcript_cutoff(now, retention)
+        };
+        match self.db.purge_tombstones(&cutoff) {
+            Ok(0) => {}
+            Ok(purged) => {
+                report.transcripts = purged;
+                runtime_log(format!(
+                    "gc: purged {purged} deleted session transcript(s) deleted at or before {cutoff}"
+                ));
+            }
+            Err(err) => runtime_log(format!(
+                "gc: failed to purge deleted session transcripts: {}",
+                err.message
+            )),
+        }
+        report
+    }
+
+    /// Delete every session past its agent's own `lifecycle.retentionMs`, with
+    /// its files, transcript and logs, whatever `RIG_TRANSCRIPT_RETENTION_MS`
+    /// says: no tombstone. Files go first, so a pass cut short leaves the row
+    /// and the next one finishes.
+    fn delete_expired(
+        &self,
+        records: &[SessionRecord],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> usize {
+        let mut deleted = 0;
+        for record in records {
+            if !crate::lifecycle::is_expired(record, now) {
+                continue;
+            }
+            // A busy lock means a resume, a delete or a turn's start holds the
+            // session; the next pass looks again.
+            let id = record.id.as_str();
+            let lock = self.runtime_lock(id);
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let fresh = match self.db.get(id) {
+                Ok(Some(fresh)) if crate::lifecycle::is_expired(&fresh, now) => fresh,
+                _ => continue,
+            };
+            if crate::session_processes::session_has_processes(id)
+                || crate::session_services::session_has_agent_process(id)
+                || crate::harness_runner::turn_in_flight(id)
+            {
+                continue;
+            }
+            self.remove_session_dirs(&fresh);
+            let session_dir = self.data_dir.join("sessions").join(id);
+            remove_contained(&session_dir, protected_workdir(&fresh).as_deref());
+            crate::session_logs::session_log_store().clear(id);
+            crate::acp::acp_bridge().clear(id);
+            match self.db.delete(id) {
+                Ok(_) => {
+                    deleted += 1;
+                    runtime_log(format!("gc: deleted session {id}: its agent's limit ended"));
+                }
+                Err(err) => runtime_log(format!(
+                    "gc: failed to delete expired session {id}: {}",
+                    err.message
+                )),
+            }
+        }
+        deleted
+    }
+
+    /// Store basenames to keep: session roots plus every store path the local
+    /// image index records, plus the closure of all of them. `None` when the
+    /// image index cannot be read or the closure cannot be computed — store GC
+    /// then fails closed and deletes nothing.
+    fn referenced_store_keep<F>(
+        &self,
+        session_roots: &HashSet<String>,
+        closure_of: &F,
+    ) -> Option<HashSet<String>>
+    where
+        F: Fn(&HashSet<String>) -> Option<HashSet<String>>,
+    {
+        let mut keep = session_roots.clone();
+        match image_store_references(&self.data_dir) {
+            Ok(paths) => keep.extend(
+                paths
+                    .iter()
+                    .map(|path| store_basename(path).to_string())
+                    .filter(|name| !name.is_empty()),
+            ),
+            Err(err) => {
+                runtime_log(format!(
+                    "gc: store GC skipped: cannot read the image index: {}",
+                    err.message
+                ));
+                return None;
+            }
+        }
+        closure_of(&keep)
+    }
+
+    pub(crate) fn preserve_state(&self, record: &SessionRecord) -> Result<(), RigError> {
+        let Some(fs) = &record.fs else {
+            return Ok(());
+        };
+        let home = Path::new(&fs.home_dir);
+        let Some(session_dir) = home.parent() else {
+            return Ok(());
+        };
+        let state_dir = session_dir.join("state");
+        let mut keep: Vec<String> = record
+            .lifecycle
+            .as_ref()
+            .map(|l| l.keep_paths.clone())
+            .unwrap_or_default();
+        keep.push("context.json".to_string());
+        for raw in keep {
+            let Some(rel) = normalize_keep(&raw) else {
+                continue;
+            };
+            let dst = state_dir.join(&rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RigError::new(format!("cannot create {}: {e}", parent.display()))
+                })?;
+            }
+            // The home is the session's: copy beneath it, never through a link
+            // it planted on the way (a kept `a/b` under a linked `a` would
+            // otherwise copy another session's files).
+            let open = |path: &Path| {
+                crate::beneath::Root::open(path)
+                    .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))
+            };
+            let (from, into) = (open(home)?, open(&state_dir)?);
+            match crate::beneath::copy_tree(&from, Path::new(&rel), &into, Path::new(&rel)) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => {
+                    runtime_log(format!("recycle: {rel} not kept: {e}"));
+                    continue;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove what recycle trims: home, clone workdir, root-path, meta and
+    /// socket, plus the default persistent workdir this session owns.
+    ///
+    /// A `host` workdir is never touched. On the host it is not under the
+    /// session dir at all (bwrap binds it inside the sandbox's own mount
+    /// namespace), and `home/workdir` is at most a symlink to the guest path,
+    /// which on a box is the same host directory. The removal still refuses,
+    /// by construction, to follow a symlink, to cross onto another filesystem,
+    /// or to enter the bound directory, so a future layout that does put a
+    /// link or a mount there cannot turn recycle into deleting the project.
+    pub(crate) fn remove_session_dirs(&self, record: &SessionRecord) {
+        let Some(fs) = &record.fs else {
+            return;
+        };
+        let protected = protected_workdir(record);
+        let home = Path::new(&fs.home_dir);
+        if let Some(session_dir) = home.parent() {
+            for name in [
+                "home",
+                "workdir",
+                "root-path",
+                "meta.json",
+                "secretGuard.sock",
+            ] {
+                if name == "home" && keeps_home(record) {
+                    continue;
+                }
+                remove_contained(&session_dir.join(name), protected.as_deref());
+            }
+            // The per-session Nix overlay (`nix/`) is left to the GC pass: it
+            // is often 5-15 GiB of small files, and this runs on an async
+            // worker that would stall /healthz for minutes. GC removes it
+            // from a blocking thread.
+        }
+        if let Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) = &record.workdir {
+            if name == &record.id {
+                remove_contained(
+                    &self.data_dir.join("workdirs").join(name),
+                    protected.as_deref(),
+                );
+            }
+        }
+    }
+}
+
+/// The workdir recycle must leave alone: every workdir the session does not
+/// own. A `clone` workdir and the default `persistent` one named after the
+/// session are the session's; a `host` bind and a shared persistent name are
+/// not. With no spec on the record, the host path is protected.
+pub(crate) fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
+    let fs = record.fs.as_ref()?;
+    let owned = match &record.workdir {
+        Some(rig_core::session_wire::WorkdirSpec::Clone { .. }) => true,
+        Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) => name == &record.id,
+        Some(rig_core::session_wire::WorkdirSpec::Host { .. }) | None => false,
+    };
+    if owned || fs.workdir_host_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(&fs.workdir_host_path);
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Remove `path` and what is under it, but never through a symlink (the link
+/// itself goes), never across a mount point onto another filesystem, and never
+/// into `protected`. What it skips stays, and so do its parents.
+pub(crate) fn remove_contained(path: &Path, protected: Option<&Path>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let parent_dev = path
+        .parent()
+        .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+        .map(|parent| parent.dev());
+    if parent_dev.is_some_and(|dev| dev != meta.dev()) {
+        runtime_log(format!(
+            "recycle: kept {}: it is a mount point",
+            path.display()
+        ));
+        return;
+    }
+    remove_dir_on_device(path, meta.dev(), protected);
+}
+
+fn remove_dir_on_device(dir: &Path, dev: u64, protected: Option<&Path>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(protected) = protected {
+        let here = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if here == protected {
+            runtime_log(format!(
+                "recycle: kept {}: it is a workdir the session does not own",
+                dir.display()
+            ));
+            return;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                let _ = std::fs::remove_file(&path);
+            } else if meta.dev() != dev {
+                runtime_log(format!(
+                    "recycle: kept {}: it is a mount point",
+                    path.display()
+                ));
+            } else {
+                remove_dir_on_device(&path, dev, protected);
+            }
+        }
+    }
+    // Fails, and keeps the directory, when something under it was kept.
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Whether recycle keeps `record`'s home (`lifecycle.persistentHome`).
+pub(crate) fn keeps_home(record: &SessionRecord) -> bool {
+    record
+        .lifecycle
+        .as_ref()
+        .is_some_and(|lifecycle| lifecycle.persistent_home)
+}
+
+/// Basename of a `/nix/store/<name>` or realized dest-store path, `""` when
+/// the path has no final component.
+fn store_basename(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+}
+
+/// Store paths the local pulled-image index references.
+fn image_store_references(data_dir: &Path) -> Result<Vec<String>, RigError> {
+    let db = open_rig_db(data_dir)?;
+    all_referenced_store_paths(&db)
+}
+
+/// Each entry of the shared store (`store/nix/store`) with the time it was
+/// installed, and the set the shared database registers. The time is the
+/// path's `registrationTime` (Nix gives every store file an mtime of 1), or
+/// its inode change time when no row registers it.
+fn store_entry_ages(data_dir: &Path) -> (Vec<(String, std::time::SystemTime)>, HashSet<String>) {
+    use std::os::unix::fs::MetadataExt;
+    let store_dir = data_dir.join("store/nix/store");
+    let db = data_dir.join("store/nix/var/nix/db/db.sqlite");
+    let conn = db
+        .is_file()
+        .then(|| {
+            rusqlite::Connection::open_with_flags(
+                &db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .and_then(|conn| {
+                conn.busy_timeout(std::time::Duration::from_secs(10))?;
+                Ok(conn)
+            })
+            .ok()
+        })
+        .flatten();
+    let registration = |name: &str| -> Option<i64> {
+        let conn = conn.as_ref()?;
+        let path = format!("/nix/store/{name}");
+        conn.query_row(
+            "SELECT registrationTime FROM ValidPaths WHERE path = ?1",
+            [&path],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+    };
+    let mut entries = Vec::new();
+    let mut registered = HashSet::new();
+    for (name, path) in crate::gc::list_dir(&store_dir) {
+        // Only store paths: never `.links` (Nix's hard-link pool) or the
+        // `<path>.lock` an install holds.
+        if !is_store_name(&name) {
+            continue;
+        }
+        let time = match registration(&name) {
+            Some(secs) => {
+                registered.insert(name.clone());
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
+            }
+            None => match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(meta.ctime().max(0) as u64)
+                }
+                Err(_) => continue,
+            },
+        };
+        entries.push((name, time));
+    }
+    (entries, registered)
+}
+
+/// Whether a store directory entry is a store path GC may consider: not a
+/// dot entry (`.links`, Nix's hard-link pool) and not the `<path>.lock` an
+/// install holds.
+fn is_store_name(name: &str) -> bool {
+    !name.starts_with('.') && !name.ends_with(".lock")
+}
+
+/// Seconds since the epoch of an RFC 3339 timestamp.
+fn rfc3339_secs(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.timestamp())
+}
+
+/// The latest time the record shows the session working: created, last
+/// active or stopped; now for one that is running.
+fn session_pin_secs(record: &SessionRecord) -> i64 {
+    let stopped = matches!(
+        record.status,
+        SessionStatus::Stopped
+            | SessionStatus::Failed
+            | SessionStatus::Archived
+            | SessionStatus::Recycled
+            | SessionStatus::Unbound
+    ) || record.recycled_at.is_some();
+    if !stopped {
+        return chrono::Utc::now().timestamp();
+    }
+    [
+        Some(record.created_at.as_str()),
+        record.last_active_at.as_deref(),
+        record.stopped_at.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(rfc3339_secs)
+    .max()
+    .unwrap_or(i64::MAX)
+}
+
+/// How long a GC pass waits for the store lock before it skips the store.
+const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Largest session overlay database GC copies to read.
+const SESSION_DB_LIMIT: u64 = 256 << 20;
+
+/// Copy `rel` beneath the session directory `session` to `dest`, refusing a
+/// symlink anywhere on the way, anything but a regular file with one link,
+/// and a file over [`SESSION_DB_LIMIT`]. A FIFO or a device never blocks:
+/// it opens non-blocking and is refused by its type. `Ok(false)` when the
+/// file is absent.
+fn copy_session_file(session: &Path, rel: &str, dest: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let root = crate::beneath::Root::open(session)?;
+    let fd = match root.open_at(
+        Path::new(rel),
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        false,
+    ) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > SESSION_DB_LIMIT {
+        return Err(std::io::Error::other(
+            "not a regular file with one link under the size limit",
+        ));
+    }
+    let mut out = std::fs::File::create(dest)?;
+    let copied = std::io::copy(&mut file.take(SESSION_DB_LIMIT + 1), &mut out)?;
+    if copied > SESSION_DB_LIMIT {
+        return Err(std::io::Error::other("grew past the size limit"));
+    }
+    Ok(true)
+}
+
+/// A readable copy of session `id`'s overlay database in `scratch`, `Ok(None)`
+/// when the session has none. The copy has its write-ahead log folded in and
+/// answers the queries [`store_closure`] makes.
+fn session_db_copy(sessions: &Path, id: &str, scratch: &Path) -> Result<Option<PathBuf>, String> {
+    let session = sessions.join(id);
+    let dest = scratch.join(format!("{id}.sqlite"));
+    let rel = "nix/state/db/db.sqlite";
+    if !copy_session_file(&session, rel, &dest).map_err(|err| err.to_string())? {
+        return Ok(None);
+    }
+    let wal = scratch.join(format!("{id}.sqlite-wal"));
+    copy_session_file(&session, &format!("{rel}-wal"), &wal).map_err(|err| err.to_string())?;
+    let conn = rusqlite::Connection::open(&dest).map_err(|err| err.to_string())?;
+    conn.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))
+        .map_err(|err| err.to_string())?;
+    conn.query_row("SELECT count(*) FROM ValidPaths", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_err(|err| err.to_string())?;
+    conn.prepare(STORE_REFS).map_err(|err| err.to_string())?;
+    Ok(Some(dest))
+}
+
+/// Closure basenames of `roots`, read from every Nix database that can
+/// register a path the shared store holds: the shared store's
+/// (`store/nix/var/nix/db`) and each session overlay's
+/// (`sessions/<id>/nix/state/db`), whose paths (a fork's, a session's own
+/// builds) may reference the shared lower store. A session database is read
+/// from a copy taken without following links, so a session cannot stall or
+/// redirect the pass. One that cannot be copied or read keeps, instead, every
+/// shared path registered by the session's `pins` time (with its closure):
+/// only paths installed after that session last ran can then go, which can
+/// break nothing but that session's own builds. `None` (keep everything)
+/// when the shared database is missing or unreadable, or when a root sits in
+/// the shared store registered nowhere, so its references are unknown. A
+/// root no store holds at all (an index entry for a path that was never
+/// realized here, such as a card's layer root) needs nothing: it is skipped
+/// and logged instead of stopping the pass.
+fn closure_basenames(
+    data_dir: &Path,
+    roots: &HashSet<String>,
+    pins: &HashMap<String, i64>,
+) -> Option<HashSet<String>> {
+    let shared = data_dir.join("store/nix/var/nix/db/db.sqlite");
+    let sessions_dir = data_dir.join("sessions");
+    let scratch = match GcScratch::new(data_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            runtime_log(format!("gc: cannot make a scratch directory: {err}"));
+            return None;
+        }
+    };
+    let mut ids: Vec<String> = std::fs::read_dir(&sessions_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    let mut dbs = vec![shared.clone()];
+    let mut pin_until: Option<i64> = None;
+    for id in ids {
+        match session_db_copy(&sessions_dir, &id, &scratch.0) {
+            Ok(Some(copy)) => dbs.push(copy),
+            Ok(None) => {}
+            Err(err) => {
+                let pin = pins.get(&id).copied().unwrap_or(i64::MAX);
+                runtime_log(format!(
+                    "gc: cannot read session {id}'s store database ({err}); \
+                     keeping the shared paths registered by its last run"
+                ));
+                pin_until = Some(pin_until.map_or(pin, |p| p.max(pin)));
+            }
+        }
+    }
+    let mut roots = roots.clone();
+    if let Some(until) = pin_until {
+        roots.extend(registered_until(&shared, until)?);
+    }
+    store_closure(&dbs, &data_dir.join("store/nix/store"), &roots)
+}
+
+/// `<data dir>/.gc-scratch`, made fresh (mode 0700) for one pass and removed
+/// with it. Only the GC pass, which holds the store lock, uses it.
+struct GcScratch(PathBuf);
+
+impl GcScratch {
+    fn new(data_dir: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = data_dir.join(".gc-scratch");
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for GcScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Basenames of the shared paths registered at or before `until` (seconds).
+fn registered_until(shared: &Path, until: i64) -> Option<Vec<String>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        shared,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_secs(10)).ok()?;
+    let mut stmt = conn
+        .prepare("SELECT path FROM ValidPaths WHERE registrationTime <= ?1")
+        .ok()?;
+    let rows = stmt
+        .query_map([until], |row| row.get::<_, String>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some(
+        rows.iter()
+            .map(|path| store_basename(path).to_string())
+            .filter(|name| !name.is_empty())
+            .collect(),
+    )
+}
+
+const STORE_REFS: &str = "SELECT target.path FROM ValidPaths source \
+    JOIN Refs ON Refs.referrer = source.id \
+    JOIN ValidPaths target ON target.id = Refs.reference \
+    WHERE source.path = ?1";
+
+/// [`closure_basenames`] over explicit databases; `dbs[0]` is the shared
+/// store's and must exist.
+fn store_closure(
+    dbs: &[PathBuf],
+    shared_dir: &Path,
+    roots: &HashSet<String>,
+) -> Option<HashSet<String>> {
+    if roots.is_empty() {
+        return Some(HashSet::new());
+    }
+    if !dbs.first().is_some_and(|db| db.is_file()) {
+        return None;
+    }
+    let mut conns = Vec::with_capacity(dbs.len());
+    for db in dbs {
+        let opened = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            Ok(conn)
+        });
+        match opened {
+            Ok(conn) => conns.push(conn),
+            Err(err) => {
+                runtime_log(format!("gc: cannot read {}: {err}", db.display()));
+                return None;
+            }
+        }
+    }
+    let registered = |base: &str| -> Option<bool> {
+        let path = format!("/nix/store/{base}");
+        for conn in &conns {
+            let found = conn
+                .query_row("SELECT 1 FROM ValidPaths WHERE path = ?1", [&path], |_| {
+                    Ok(())
+                })
+                .map(|_| true)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    err => Err(err),
+                });
+            match found {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(err) => {
+                    runtime_log(format!("gc: cannot query a store database: {err}"));
+                    return None;
+                }
+            }
+        }
+        Some(false)
+    };
+    let mut keep = HashSet::new();
+    let mut queue = Vec::new();
+    let mut missing = Vec::new();
+    for root in roots {
+        if registered(root)? {
+            keep.insert(root.clone());
+            queue.push(root.clone());
+        } else if std::fs::symlink_metadata(shared_dir.join(root)).is_ok() {
+            runtime_log(format!(
+                "gc: store GC skipped: /nix/store/{root} is in the store but registered in no database"
+            ));
+            return None;
+        } else {
+            missing.push(root.clone());
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        runtime_log(format!(
+            "gc: {} referenced store path(s) are in no store, skipped: {}",
+            missing.len(),
+            missing
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    while let Some(base) = queue.pop() {
+        let path = format!("/nix/store/{base}");
+        for conn in &conns {
+            let refs: Result<Vec<String>, rusqlite::Error> =
+                conn.prepare_cached(STORE_REFS).and_then(|mut stmt| {
+                    stmt.query_map([&path], |row| row.get::<_, String>(0))?
+                        .collect()
+                });
+            let refs = match refs {
+                Ok(refs) => refs,
+                Err(err) => {
+                    runtime_log(format!("gc: cannot query a store database: {err}"));
+                    return None;
+                }
+            };
+            for reference in refs {
+                let name = store_basename(&reference).to_string();
+                if !name.is_empty() && keep.insert(name.clone()) {
+                    queue.push(name);
+                }
+            }
+        }
+    }
+    Some(keep)
+}
+
+/// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
+///
+/// Strips a `~/` or leading `/` prefix, then rejects anything absolute or with
+/// an empty, `.`, or `..` component so a `//`-style entry can never resolve to
+/// the host root.
+pub fn normalize_keep(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .strip_prefix("~/")
+        .unwrap_or_else(|| raw.strip_prefix('/').unwrap_or(raw));
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return None;
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::CurDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+    #[test]
+    fn normalize_keep_rejects_parent_escape() {
+        assert_eq!(
+            normalize_keep("~/.local/share/x").as_deref(),
+            Some(".local/share/x")
+        );
+        assert_eq!(normalize_keep("/etc").as_deref(), Some("etc"));
+        assert!(normalize_keep("../etc").is_none());
+    }
+
+    #[test]
+    fn normalize_keep_rejects_host_root_and_escape_components() {
+        for raw in ["//", "~//", "///", "/", "~/"] {
+            assert!(normalize_keep(raw).is_none(), "expected None for {raw:?}");
+        }
+        assert!(normalize_keep("a/../b").is_none());
+        assert!(normalize_keep("./x").is_none());
+        assert!(normalize_keep("a//b").is_none());
+    }
+
+    #[test]
+    fn a_kept_path_under_a_linked_directory_copies_nothing_from_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        let other = dir.path().join("other-session-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(other.join(".codex")).unwrap();
+        std::fs::write(other.join(".codex/auth.json"), "OTHER-SECRET").unwrap();
+        std::fs::write(home.join("regular.txt"), "ok").unwrap();
+        // `~/a` -> another session's home; keep `a/.codex`.
+        std::os::unix::fs::symlink(&other, home.join("a")).unwrap();
+        let from = crate::beneath::Root::open(&home).unwrap();
+        let into = crate::beneath::Root::open(&state).unwrap();
+        let rel = Path::new("a/.codex");
+        assert!(crate::beneath::copy_tree(&from, rel, &into, rel).is_err());
+        // The link itself is kept as a link, never as what it points at.
+        crate::beneath::copy_tree(&from, Path::new("a"), &into, Path::new("a")).unwrap();
+        assert!(std::fs::symlink_metadata(state.join("a"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        crate::beneath::copy_tree(
+            &from,
+            Path::new("regular.txt"),
+            &into,
+            Path::new("regular.txt"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(state.join("regular.txt")).unwrap(),
+            "ok"
+        );
+    }
+
+    /// Should a `host` bind ever sit inside the session dir, recycle keeps it.
+    #[test]
+    fn removal_never_enters_a_protected_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("workdir");
+        let project = tree.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/lib.rs"), "").unwrap();
+        std::fs::write(tree.join("scratch.txt"), "").unwrap();
+        let protected = std::fs::canonicalize(&project).unwrap();
+        remove_contained(&tree, Some(&protected));
+        assert!(project.join("src/lib.rs").exists());
+        assert!(!tree.join("scratch.txt").exists());
+    }
 }
 
 #[cfg(test)]
@@ -823,6 +1888,177 @@ mod tests {
             "the transcript waits out its own window"
         );
         assert_eq!(report.transcripts, 0);
+    }
+
+    /// The kernel leaves the Nix overlay's `work/work` at mode 0, which a
+    /// runtime that is not root cannot open: it must not stop the sweep, or a
+    /// deleted session's home could stay for good.
+    #[test]
+    fn an_orphan_with_an_overlay_work_dir_goes_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let orphan = dir.path().join("sessions/orphan");
+        let work = orphan.join("nix/work/work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(orphan.join("home")).unwrap();
+        std::fs::write(orphan.join("home/context.json"), "{}").unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert!(!orphan.exists());
+        assert_eq!(report.sessions, 1);
+    }
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// A session whose last turn was `age` ago, of an agent with a 30 day
+    /// limit (`limited`) or none, holding `comment text` everywhere one does.
+    fn aged(
+        dir: &std::path::Path,
+        store: &SessionStore,
+        id: &str,
+        status: SessionStatus,
+        age: Duration,
+        limited: bool,
+    ) {
+        let at = (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let session = dir.join("sessions").join(id);
+        let workdir = dir.join("workdirs").join(id);
+        for path in [session.join("state"), session.join("home"), workdir.clone()] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("context.json"), "comment text").unwrap();
+        }
+        let mut fs = fs_for(&workdir.to_string_lossy(), "");
+        fs.home_dir = session.join("home").to_string_lossy().into_owned();
+        let mut record = record(id, status, Some(&at), Some(fs));
+        record.workdir = Some(rig_core::session_wire::WorkdirSpec::Persistent { name: id.into() });
+        record.created_at = at.clone();
+        record.last_active_at = Some(at.clone());
+        record.lifecycle = Some(crate::session::SessionLifecycle {
+            idle_timeout_ms: 60_000,
+            recycle_after_ms: 60_000,
+            retention_ms: if limited { 2_592_000_000 } else { 0 },
+            keep_paths: vec![],
+            persistent_home: false,
+        });
+        store.upsert(&record).unwrap();
+        store.append_session_update(id, &at, &update()).unwrap();
+        let log = (at, "process".to_string(), "{}".to_string());
+        store.import_session_rows(id, &[], &[log]).unwrap();
+    }
+
+    fn log_rows(store: &SessionStore, id: &str) -> usize {
+        store.tail_session_log_frames(id, usize::MAX).unwrap().len()
+    }
+
+    /// Nothing of the session is left on disk.
+    fn assert_gone(dir: &std::path::Path, store: &SessionStore, id: &str) {
+        assert!(!dir.join("sessions").join(id).exists(), "{id}: files");
+        assert!(!dir.join("workdirs").join(id).exists(), "{id}: workdir");
+        assert!(store.transcript(id).unwrap().is_none(), "{id}: row");
+        assert!(!store.is_tombstone(id).unwrap(), "{id}: tombstone");
+        assert!(store.session_updates(id).unwrap().is_empty(), "{id}");
+        assert_eq!(log_rows(store, id), 0, "{id}: logs");
+    }
+
+    #[test]
+    fn an_agents_own_limit_deletes_its_ended_sessions_without_a_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(30 * DAY);
+        // `running` is what a crash leaves when the restart cannot recover it.
+        let ends = [
+            ("limit-recycled", SessionStatus::Recycled),
+            ("limit-archived", SessionStatus::Archived),
+            ("limit-stopped", SessionStatus::Stopped),
+            ("limit-failed", SessionStatus::Failed),
+            ("limit-running", SessionStatus::Running),
+        ];
+        for (id, status) in ends {
+            aged(dir.path(), &store, id, status, 30 * DAY, true);
+        }
+
+        // Neither the orphan grace nor the global limit does this.
+        let report = reg.gc_pass(DAY, Duration::ZERO);
+
+        assert_eq!(report.expired, ends.len());
+        assert_eq!((report.recycled, report.transcripts), (0, 0));
+        for (id, _) in ends {
+            assert_gone(dir.path(), &store, id);
+        }
+    }
+
+    #[test]
+    fn a_session_under_its_limit_and_one_of_another_agent_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(30 * DAY);
+        let under = 30 * DAY - Duration::from_secs(60);
+        let recycled = SessionStatus::Recycled;
+        aged(dir.path(), &store, "stay-under", recycled, under, true);
+        aged(dir.path(), &store, "stay-other", recycled, 30 * DAY, false);
+        aged(dir.path(), &store, "stay-old", recycled, 400 * DAY, false);
+
+        let report = reg.gc_pass(DAY, Duration::ZERO);
+
+        assert_eq!(report.expired, 0);
+        for id in ["stay-under", "stay-other", "stay-old"] {
+            let state = dir.path().join("sessions").join(id).join("state");
+            assert!(state.join("context.json").exists(), "{id}: state");
+            assert!(store.get(id).unwrap().is_some(), "{id}: row");
+            assert_eq!(store.session_updates(id).unwrap().len(), 1, "{id}");
+            assert_eq!(log_rows(&store, id), 1, "{id}: logs");
+        }
+    }
+
+    /// Deleting by hand keeps the transcript for the runtime's window, but not
+    /// past the agent's own limit.
+    #[tokio::test]
+    async fn a_tombstone_ends_with_the_agents_own_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(30 * DAY);
+        let recycled = SessionStatus::Recycled;
+        aged(dir.path(), &store, "tomb-past", recycled, 30 * DAY, true);
+        aged(dir.path(), &store, "tomb-under", recycled, 29 * DAY, true);
+        aged(dir.path(), &store, "tomb-other", recycled, 30 * DAY, false);
+        for id in ["tomb-past", "tomb-under", "tomb-other"] {
+            assert!(reg.delete(id).await.unwrap());
+            assert!(store.is_tombstone(id).unwrap());
+        }
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert_eq!(report.transcripts, 1);
+        assert_gone(dir.path(), &store, "tomb-past");
+        for id in ["tomb-under", "tomb-other"] {
+            assert!(store.is_tombstone(id).unwrap(), "{id}");
+            assert_eq!(store.session_updates(id).unwrap().len(), 1, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_with_a_turn_in_flight_outlives_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let running = SessionStatus::Running;
+        aged(dir.path(), &store, "limit-busy", running, 31 * DAY, true);
+
+        let report = crate::harness_runner::enqueue_session_work("limit-busy", || async {
+            reg.gc_pass(DAY, Duration::ZERO)
+        })
+        .await;
+        assert_eq!(report.expired, 0);
+        assert!(store.get("limit-busy").unwrap().is_some());
+
+        assert_eq!(reg.gc_pass(DAY, Duration::ZERO).expired, 1);
+        assert_gone(dir.path(), &store, "limit-busy");
     }
 
     #[test]

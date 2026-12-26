@@ -131,7 +131,7 @@
             ''
               test -f "$agent/runtime.json"
               jq -e '.lifecycle.idleTimeoutMs == 900000' "$agent/runtime.json" >/dev/null
-              jq -e '.lifecycle.recycleAfterMs == 82800000' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.recycleAfterMs == 82800000 and (.lifecycle | has("retentionMs") | not)' "$agent/runtime.json" >/dev/null
               jq -e '.lifecycle.keepPaths | type == "array"' "$agent/runtime.json" >/dev/null
               # The claude harness contributes its conversation-state paths to
               # every agent; the opencode layer contributes its data dir.
@@ -328,6 +328,38 @@
                 "$agent/opencode.json" > "$HOME/opencode.json"
               cd "$HOME"
               python3 ${./tests/opencode/oracle-turns.py} "$port" "$TMPDIR"
+              touch "$out"
+            '';
+          # The moderator's service against a fake model and a fake Heckle,
+          # offline: injection, malformed verdicts, the signed callback, its
+          # one retry and the origin check.
+          bundled-heckle-moderator-agent = pkgs.runCommand "rig-bundled-heckle-moderator-agent"
+            {
+              agent = workspace.packages.${system}.agents-heckle-moderator;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.heckle-moderator.compose}" = "base,deepseek,heckle-triggers,heckle-moderator"
+              jq -e '.providers.heckle.auth == { env: "HECKLE_WEBHOOK_SECRET", header: null, hmac: {
+                header: "x-heckle-signature", algorithm: "sha256", prefix: "sha256=",
+                message: "{{headers.x-heckle-timestamp}}.{{body}}",
+                timestamp: { header: "x-heckle-timestamp", toleranceSeconds: 300 } } }' "$agent/trigger-providers.json" >/dev/null
+              jq -e '.providers.heckle.kinds.comment_held.dedup.header == "x-heckle-signature"' "$agent/trigger-providers.json" >/dev/null
+              jq -e '.services == { "heckle-moderator": {
+                command: ["python3", "-I", "./harness/heckle-moderator/moderate.py"],
+                env: { HECKLE_ORIGIN: "https://heckle.slopkit.dev" }, privileged: false, work: { kind: "acp" } } }' "$agent/services.json" >/dev/null
+              jq -e '.mcpServers == {}' "$agent/mcp.json" >/dev/null
+              jq -e '.lifecycle | .idleTimeoutMs == 60000 and .recycleAfterMs == 60000 and .retentionMs == 2592000000 and (.persistentHome | not)' "$agent/runtime.json" >/dev/null
+              test "$(cat "$agent/triggers/prompts/moderate.md")" = '{{body}}'
+
+              cp -a "$agent" home
+              chmod -R u+w home
+              port=18557
+              jq --arg url "http://127.0.0.1:$port/v1" '.baseURL = $url' \
+                "$agent/harness/heckle-moderator/model.json" > model.json
+              mv -f model.json home/harness/heckle-moderator/model.json
+              cd home
+              python3 ${./tests/heckle-moderator/verdicts.py} "$port"
               touch "$out"
             '';
           # Evaluation only: building the layer's browser takes about an hour.

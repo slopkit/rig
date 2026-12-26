@@ -117,12 +117,21 @@ pub struct AppliedSandbox {
 pub struct SessionLifecycle {
     pub idle_timeout_ms: u64,
     pub recycle_after_ms: u64,
+    /// Delete the session, with no tombstone, this long after its last turn
+    /// (`lifecycle.retentionMs`, [`crate::lifecycle::expires_at`]). `0`, and a
+    /// record written before the field, leave it to the runtime's settings.
+    #[serde(default, skip_serializing_if = "no_retention")]
+    pub retention_ms: u64,
     #[serde(default)]
     pub keep_paths: Vec<String>,
     /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
     /// home is the user's workspace, such as `t3-env`'s.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent_home: bool,
+}
+
+fn no_retention(ms: &u64) -> bool {
+    *ms == 0
 }
 
 /// How an ACP client picks a session's agent: the `model` config option.
@@ -593,6 +602,7 @@ mod tests {
             lifecycle: Some(SessionLifecycle {
                 idle_timeout_ms: 900000,
                 recycle_after_ms: 82800000,
+                retention_ms: 0,
                 keep_paths: vec!["~/.local/share/opencode".into()],
                 persistent_home: false,
             }),
@@ -604,5 +614,27 @@ mod tests {
         assert_eq!(json["lifecycle"]["keepPaths"][0], "~/.local/share/opencode");
         let back: SessionRecord = serde_json::from_value(json).unwrap();
         assert_eq!(back.lifecycle.unwrap().keep_paths.len(), 1);
+    }
+
+    #[test]
+    fn a_lifecycle_stored_before_retention_loads_and_writes_as_before() {
+        let old = serde_json::json!({
+            "id": "s1",
+            "status": "recycled",
+            "lifecycle": {"idleTimeoutMs": 900000, "recycleAfterMs": 82800000, "keepPaths": []},
+        });
+        let record: SessionRecord = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(record.lifecycle.as_ref().unwrap().retention_ms, 0);
+        assert_eq!(
+            serde_json::to_value(&record).unwrap()["lifecycle"],
+            old["lifecycle"]
+        );
+
+        let mut limited = record;
+        limited.lifecycle.as_mut().unwrap().retention_ms = 2592000000;
+        let json = serde_json::to_value(&limited).unwrap();
+        assert_eq!(json["lifecycle"]["retentionMs"], 2592000000u64);
+        let back: SessionRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.lifecycle, limited.lifecycle);
     }
 }

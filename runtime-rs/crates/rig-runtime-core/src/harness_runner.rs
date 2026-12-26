@@ -366,6 +366,7 @@ fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSe
                 "KIT_WEBHOOK_TOKEN",
                 "SLACK_SIGNING_SECRET",
                 "GITHUB_WEBHOOK_SECRET",
+                "HECKLE_WEBHOOK_SECRET",
             ]
             .into_iter()
             .map(str::to_string)
@@ -682,6 +683,16 @@ where
     let lock = session_lock(session_id);
     let _guard = lock.lock().await;
     work().await
+}
+
+/// Whether a turn of this session runs or waits in the FIFO now.
+pub fn turn_in_flight(session_id: &str) -> bool {
+    let lock = session_locks()
+        .lock()
+        .expect("session locks")
+        .get(session_id)
+        .cloned();
+    lock.is_some_and(|lock| lock.try_lock().is_err())
 }
 
 pub async fn default_spawn_harness(

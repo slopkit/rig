@@ -313,7 +313,11 @@
               id = "smoke";
               auth = {
                 env = "SIGNING_SECRET";
-                hmac.header = "x-smoke-signature";
+                hmac = {
+                  header = "x-smoke-signature";
+                  message = "{{headers.x-smoke-time}}.{{body}}";
+                  timestamp.header = "x-smoke-time";
+                };
               };
               routes = [{ path = "webhooks/smoke"; }];
               kinds.mention.match.payload.type = "mention";
@@ -361,6 +365,19 @@
               ];
               mode = "agent";
             }).triggers true);
+          # A timestamp the signature does not cover would let anyone redate a
+          # captured request.
+          unsignedTimestamp = builtins.tryEval (builtins.deepSeq
+            (engine.eval {
+              layerModules = {
+                base = fixture.base;
+                trigger = lib.recursiveUpdate triggerLayer {
+                  triggerProvider.auth.hmac.message = "{{body}}";
+                };
+              };
+              agentModules = [ triggerAgent ];
+              mode = "agent";
+            }).triggerProviders true);
           secretGuardMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -768,6 +785,7 @@
             ''
               jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
               jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
+              jq -e '.providers.smoke.auth.hmac.timestamp == { header: "x-smoke-time", toleranceSeconds: 300 }' "$mat/trigger-providers.json" >/dev/null
               jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
               jq -e '.triggers[] | select(.name=="eyes") | .handler[0] == "qjs"' "$mat/triggers.json" >/dev/null
               test -f "$mat/triggers/handlers/eyes.js"
@@ -778,9 +796,13 @@
               touch "$out"
             '';
           triggers-errors = pkgs.runCommand "rig-triggers-errors"
-            { unknownOk = builtins.toJSON unknownTrigger.success; }
+            {
+              unknownOk = builtins.toJSON unknownTrigger.success;
+              unsignedTimeOk = builtins.toJSON unsignedTimestamp.success;
+            }
             ''
               test "$unknownOk" = false
+              test "$unsignedTimeOk" = false
               touch "$out"
             '';
           secret-guard-behavior = pkgs.runCommand "rig-secret-guard-behavior"
