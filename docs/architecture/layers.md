@@ -175,9 +175,25 @@ real env and no preload.
 ## Triggers
 
 Agents and layers both declare triggers, many per agent or layer. Vendor layers
-(`slack-triggers`, `gitlab-triggers`, `github-triggers`) own auth and the trigger kinds they
+(`slack-triggers`, `gitlab-triggers`, `github-triggers`, `heckle-triggers`) own auth and the trigger kinds they
 expose, and the webhook endpoint shape is theirs. An optional Mustache `session` names the
 upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Specs:
 [layer triggers](../superpowers/specs/2026-09-12-layer-triggers-design.md),
 [trigger session identity](../superpowers/specs/2026-09-13-trigger-session-identity-design.md).
+
+A provider that signs the time of sending sets `auth.hmac.timestamp` (`header`, in Unix seconds;
+`toleranceSeconds`, default 300). The runtime then refuses a request dated further from its own
+clock with the same `401` as a bad signature, before any session exists. Composition fails when
+`hmac.message` does not contain that header, because a time nobody signed can be rewritten.
+Replays inside the window are the kind's `dedup`.
+
+`heckle-triggers` and `heckle-moderator` ([agent](../../agents/heckle-moderator/default.nix)) judge
+website comments that Heckle held. The agent has no harness: `layers/heckle-moderator` is an ACP
+service that takes the raw webhook body as its prompt, makes one tool-less call to the composed
+`openai-compatible` model with the comment as a JSON value, and accepts only an exact
+`{ action, confidence, reason }` object (anything else is `leave`). The service, not the model,
+adds the comment id from the webhook, signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
+The session is archived about a minute after the verdict and recycled a minute later. Its
+`context.json` and transcript hold the comment, so `lifecycle.retentionMs` deletes the whole
+session 30 days after its turn ([aging](./sessions.md)).
 

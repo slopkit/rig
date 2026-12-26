@@ -367,6 +367,7 @@ pub(crate) mod test_support {
         record.lifecycle = Some(SessionLifecycle {
             idle_timeout_ms: 1,
             recycle_after_ms: 1,
+            retention_ms: 0,
             keep_paths: keep,
             persistent_home: false,
         });

@@ -593,4 +593,111 @@ mod tests {
         assert!(!lowered.contains_key(SESSION_ENV_HEADER));
         assert_eq!(lowered.get("x-gitlab-token").map(String::as_str), Some("t"));
     }
+
+    /// A pulled agent whose provider signs `<x-time>.<body>` and dedups on the
+    /// signature, with its secret in the layer.
+    fn seed_signed_agent(dir: &std::path::Path) {
+        use rig_core::core::card::ArtifactCard;
+        use rig_core::core::image_ref::ImageKind;
+        use rig_core::registry::local_images::{record_pulled_image, PulledImage};
+
+        let layer = dir.join("store/nix/store/signed-materialize");
+        std::fs::create_dir_all(layer.join("triggers")).expect("layer");
+        for (name, text) in [
+            (
+                "trigger-providers.json",
+                r#"{"providers":{"signed":{"id":"signed","auth":{"env":"SIGNED_SECRET","header":null,"hmac":{"header":"x-sig","algorithm":"sha256","prefix":"sha256=","message":"{{headers.x-time}}.{{body}}","timestamp":{"header":"x-time","toleranceSeconds":300}}},"routes":[{"path":"webhooks/signed"}],"kinds":{"event":{"match":{},"dedup":{"header":"x-sig","payload":null},"respond":null}}}}}"#,
+            ),
+            (
+                "triggers.json",
+                r#"{"triggers":[{"name":"t","provider":"signed","kind":"event","prompt":"triggers/t.md","handler":null,"session":"{{payload.id}}"}]}"#,
+            ),
+            ("triggers/t.md", "{{body}}"),
+            (
+                "secretspec.toml",
+                "[project]\nname = \"x\"\nrevision = \"1.0\"\n[profiles.default]\nSIGNED_SECRET = { description = \"s\", required = true }\n[profiles.development]\nSIGNED_SECRET = { description = \"s\", required = false }\n",
+            ),
+            (".env", "SIGNED_SECRET=s3cret\n"),
+        ] {
+            std::fs::write(layer.join(name), text).expect("layer file");
+        }
+        let mut db = open_rig_db(dir).expect("db");
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: "https://127.0.0.1:1/agents/signed/tags/latest".into(),
+                card: ArtifactCard {
+                    kind: ImageKind::Agent,
+                    name: "signed".into(),
+                    tag: "latest".into(),
+                    ..Default::default()
+                },
+                store_path: None,
+                materialize_store_path: Some("/nix/store/signed-materialize".into()),
+            },
+        )
+        .expect("image");
+    }
+
+    fn signed_request(
+        secret: &str,
+        signed_at: i64,
+        body: &str,
+    ) -> axum::http::Request<axum::body::Body> {
+        let signature = rig_core::core::digest::hmac_sha256_hex(
+            secret.as_bytes(),
+            format!("{signed_at}.{body}").as_bytes(),
+        );
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/agents/signed/webhooks/signed")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-Time", signed_at.to_string())
+            .header("X-Sig", format!("sha256={signature}"))
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn only_a_fresh_signed_request_reaches_a_session_and_only_once() {
+        use crate::test_support::{call_raw, tempdir, test_state};
+
+        let dir = tempdir().expect("temp dir");
+        let state = test_state(dir.path());
+        seed_signed_agent(dir.path());
+        let body = r#"{"id":"c1"}"#;
+        let now = chrono::Utc::now().timestamp();
+
+        let mut tampered = signed_request("s3cret", now, body);
+        *tampered.body_mut() = axum::body::Body::from(r#"{"id":"c2"}"#);
+        let mut redated = signed_request("s3cret", now - 600, body);
+        redated
+            .headers_mut()
+            .insert("X-Time", HeaderValue::from(now));
+        let mut unsigned = signed_request("s3cret", now, body);
+        unsigned.headers_mut().remove("X-Sig");
+        for (what, request) in [
+            ("bad signature", signed_request("wrong", now, body)),
+            ("tampered body", tampered),
+            ("stale", signed_request("s3cret", now - 600, body)),
+            ("redated replay", redated),
+            ("unsigned", unsigned),
+        ] {
+            let (status, _) = call_raw(state.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}");
+            assert!(state.registry.list().expect("list").is_empty(), "{what}");
+        }
+
+        // The fixture has no session root to start, so the accepted request
+        // ends in 409; what counts is that it got as far as a session.
+        let (status, text) = call_raw(state.clone(), signed_request("s3cret", now, body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        let sessions = state.registry.list().expect("list");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].name.as_deref(), Some("signed-c1"));
+
+        let (status, _) = call_raw(state.clone(), signed_request("s3cret", now, body)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "replay");
+        assert_eq!(state.registry.list().expect("list").len(), 1);
+    }
 }
