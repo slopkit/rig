@@ -428,6 +428,10 @@ rec {
         lifecycle = {
           inherit (cfg.lifecycle) idleTimeoutMs recycleAfterMs persistentHome;
           inherit keepPaths;
+        }
+        # Only when set, so an agent without a limit keeps its artifact as is.
+        // lib.optionalAttrs (cfg.lifecycle.retentionMs != 0) {
+          inherit (cfg.lifecycle) retentionMs;
         };
         generatedLayers = lib.genAttrs compose
           (n:

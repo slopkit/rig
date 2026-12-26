@@ -103,6 +103,11 @@
         default = 82800000;
         description = "Recycle an archived session after this many milliseconds parked. 0 never recycles it.";
       };
+      retentionMs = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        description = "Delete an ended session (state, transcript and logs, no tombstone) this many milliseconds after its last turn. 0 leaves it to the runtime's RIG_RECYCLE_RETENTION_MS and RIG_TRANSCRIPT_RETENTION_MS.";
+      };
       persistentHome = lib.mkOption {
         type = lib.types.bool;
         default = false;

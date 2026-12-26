@@ -193,5 +193,7 @@ service that takes the raw webhook body as its prompt, makes one tool-less call 
 `openai-compatible` model with the comment as a JSON value, and accepts only an exact
 `{ action, confidence, reason }` object (anything else is `leave`). The service, not the model,
 adds the comment id from the webhook, signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
-The session is archived about a minute after the verdict and recycled a minute later.
+The session is archived about a minute after the verdict and recycled a minute later. Its
+`context.json` and transcript hold the comment, so `lifecycle.retentionMs` deletes the whole
+session 30 days after its turn ([aging](./sessions.md)).
 

@@ -413,6 +413,9 @@ impl SessionRegistry {
             now_rfc3339_millis(),
         );
         record.workdir = old.workdir.clone();
+        // A start-over that fails keeps the limit on what `state/` and the
+        // transcript hold; one that succeeds reads the policy again.
+        record.lifecycle = old.lifecycle.clone();
         record.env = old.env.clone();
         record.workspace = old.workspace.clone();
         record.avatar_url = old.avatar_url.clone();
@@ -699,6 +702,7 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
     let mut lc = SessionLifecycle {
         idle_timeout_ms: defaults.idle_timeout_ms,
         recycle_after_ms: defaults.recycle_after_ms,
+        retention_ms: 0,
         keep_paths: Vec::new(),
         persistent_home: false,
     };
@@ -716,6 +720,9 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
     }
     if let Some(n) = lifecycle.get("recycleAfterMs").and_then(Value::as_u64) {
         lc.recycle_after_ms = n;
+    }
+    if let Some(n) = lifecycle.get("retentionMs").and_then(Value::as_u64) {
+        lc.retention_ms = n;
     }
     if let Some(keep) = lifecycle.get("persistentHome").and_then(Value::as_bool) {
         lc.persistent_home = keep;
@@ -1219,6 +1226,7 @@ mod tests {
         );
         assert_eq!(lc.idle_timeout_ms, 5);
         assert_eq!(lc.recycle_after_ms, 7);
+        assert_eq!(lc.retention_ms, 0, "a manifest without it has no limit");
         assert!(lc.keep_paths.is_empty());
     }
 
@@ -1227,7 +1235,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("runtime.json"),
-            r#"{"path":"/p","lifecycle":{"idleTimeoutMs":11,"recycleAfterMs":22,"keepPaths":["a","b"],"persistentHome":true}}"#,
+            r#"{"path":"/p","lifecycle":{"idleTimeoutMs":11,"recycleAfterMs":22,"retentionMs":33,"keepPaths":["a","b"],"persistentHome":true}}"#,
         )
         .unwrap();
         let lc = read_lifecycle(
@@ -1239,6 +1247,7 @@ mod tests {
         );
         assert_eq!(lc.idle_timeout_ms, 11);
         assert_eq!(lc.recycle_after_ms, 22);
+        assert_eq!(lc.retention_ms, 33);
         assert_eq!(lc.keep_paths, vec!["a".to_string(), "b".to_string()]);
         assert!(lc.persistent_home);
     }
@@ -1389,6 +1398,7 @@ mod tests {
             record.lifecycle = Some(SessionLifecycle {
                 idle_timeout_ms: 60000,
                 recycle_after_ms: 1,
+                retention_ms: 0,
                 keep_paths: vec![],
                 persistent_home: false,
             });
@@ -1551,6 +1561,13 @@ mod tests {
             context: None,
         });
         old.recycled_at = Some("2026-10-05T00:00:00.000Z".into());
+        old.lifecycle = Some(SessionLifecycle {
+            idle_timeout_ms: 1,
+            recycle_after_ms: 1,
+            retention_ms: 33,
+            keep_paths: vec![],
+            persistent_home: false,
+        });
         old.set_bag(Some(&crate::session::SessionBag {
             jti: "j1".into(),
             values: [("GITLAB_TOKEN".to_string(), "glpat-bag".to_string())].into(),
@@ -1566,6 +1583,10 @@ mod tests {
         assert_eq!(record.status, SessionStatus::Creating);
         assert_eq!(record.name.as_deref(), Some("review-mr-42"));
         assert!(record.recycled_at.is_none());
+        assert_eq!(
+            record.lifecycle, old.lifecycle,
+            "a start-over that fails still ages out"
+        );
         assert_eq!(spec.agent, old.agent);
         assert_eq!(spec.workdir, old.workdir);
         assert!(spec.work.is_none(), "initial work is not replayed");

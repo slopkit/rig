@@ -23,10 +23,12 @@
       session = "{{payload.id}}";
     };
 
-    # A session serves one comment: end it a minute after its verdict.
+    # A session serves one comment: end it a minute after its verdict, and
+    # delete it with every copy of the comment 30 days after that turn.
     lifecycle = {
       idleTimeoutMs = 60000;
       recycleAfterMs = 60000;
+      retentionMs = 2592000000;
     };
   };
 }

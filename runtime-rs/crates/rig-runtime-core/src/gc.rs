@@ -18,6 +18,10 @@ pub struct GcReport {
     pub workdirs: usize,
     pub store_paths: usize,
     pub recycled: usize,
+    /// Sessions deleted because their agent's `lifecycle.retentionMs` ended.
+    /// Left out of the JSON when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub expired: usize,
     /// Per-session Nix overlays dropped from sessions recycled before recycle
     /// removed them. Left out of the JSON when zero.
     #[serde(skip_serializing_if = "is_zero")]
@@ -340,6 +344,8 @@ impl SessionRegistry {
         }
         report.t3_versions += removed.len();
 
+        report.expired = self.delete_expired(&records, now.into());
+
         if !retention.is_zero() {
             let old: Vec<String> = records
                 .iter()
@@ -410,6 +416,56 @@ impl SessionRegistry {
             )),
         }
         report
+    }
+
+    /// Delete every session past its agent's own `lifecycle.retentionMs`, with
+    /// its files, transcript and logs, whatever `RIG_TRANSCRIPT_RETENTION_MS`
+    /// says: no tombstone. Files go first, so a pass cut short leaves the row
+    /// and the next one finishes.
+    fn delete_expired(
+        &self,
+        records: &[SessionRecord],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> usize {
+        let mut deleted = 0;
+        for record in records {
+            if !crate::lifecycle::is_expired(record, now) {
+                continue;
+            }
+            // A busy lock means a resume, a delete or a turn's start holds the
+            // session; the next pass looks again.
+            let id = record.id.as_str();
+            let lock = self.runtime_lock(id);
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let fresh = match self.db.get(id) {
+                Ok(Some(fresh)) if crate::lifecycle::is_expired(&fresh, now) => fresh,
+                _ => continue,
+            };
+            if crate::session_processes::session_has_processes(id)
+                || crate::session_services::session_has_agent_process(id)
+                || crate::harness_runner::turn_in_flight(id)
+            {
+                continue;
+            }
+            self.remove_session_dirs(&fresh);
+            let session_dir = self.data_dir.join("sessions").join(id);
+            remove_contained(&session_dir, protected_workdir(&fresh).as_deref());
+            crate::session_logs::session_log_store().clear(id);
+            crate::acp::acp_bridge().clear(id);
+            match self.db.delete(id) {
+                Ok(_) => {
+                    deleted += 1;
+                    runtime_log(format!("gc: deleted session {id}: its agent's limit ended"));
+                }
+                Err(err) => runtime_log(format!(
+                    "gc: failed to delete expired session {id}: {}",
+                    err.message
+                )),
+            }
+        }
+        deleted
     }
 
     /// Store basenames to keep: session roots plus every store path the local
@@ -1853,6 +1909,156 @@ mod tests {
 
         assert!(!orphan.exists());
         assert_eq!(report.sessions, 1);
+    }
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// A session whose last turn was `age` ago, of an agent with a 30 day
+    /// limit (`limited`) or none, holding `comment text` everywhere one does.
+    fn aged(
+        dir: &std::path::Path,
+        store: &SessionStore,
+        id: &str,
+        status: SessionStatus,
+        age: Duration,
+        limited: bool,
+    ) {
+        let at = (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let session = dir.join("sessions").join(id);
+        let workdir = dir.join("workdirs").join(id);
+        for path in [session.join("state"), session.join("home"), workdir.clone()] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("context.json"), "comment text").unwrap();
+        }
+        let mut fs = fs_for(&workdir.to_string_lossy(), "");
+        fs.home_dir = session.join("home").to_string_lossy().into_owned();
+        let mut record = record(id, status, Some(&at), Some(fs));
+        record.workdir = Some(crate::schemas::WorkdirSpec::Persistent { name: id.into() });
+        record.created_at = at.clone();
+        record.last_active_at = Some(at.clone());
+        record.lifecycle = Some(crate::session::SessionLifecycle {
+            idle_timeout_ms: 60_000,
+            recycle_after_ms: 60_000,
+            retention_ms: if limited { 2_592_000_000 } else { 0 },
+            keep_paths: vec![],
+            persistent_home: false,
+        });
+        store.upsert(&record).unwrap();
+        store.append_session_update(id, &at, &update()).unwrap();
+        let log = (at, "process".to_string(), "{}".to_string());
+        store.import_session_rows(id, &[], &[log]).unwrap();
+    }
+
+    fn log_rows(store: &SessionStore, id: &str) -> usize {
+        store.tail_session_log_frames(id, usize::MAX).unwrap().len()
+    }
+
+    /// Nothing of the session is left on disk.
+    fn assert_gone(dir: &std::path::Path, store: &SessionStore, id: &str) {
+        assert!(!dir.join("sessions").join(id).exists(), "{id}: files");
+        assert!(!dir.join("workdirs").join(id).exists(), "{id}: workdir");
+        assert!(store.transcript(id).unwrap().is_none(), "{id}: row");
+        assert!(!store.is_tombstone(id).unwrap(), "{id}: tombstone");
+        assert!(store.session_updates(id).unwrap().is_empty(), "{id}");
+        assert_eq!(log_rows(store, id), 0, "{id}: logs");
+    }
+
+    #[test]
+    fn an_agents_own_limit_deletes_its_ended_sessions_without_a_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(30 * DAY);
+        // `running` is what a crash leaves when the restart cannot recover it.
+        let ends = [
+            ("limit-recycled", SessionStatus::Recycled),
+            ("limit-archived", SessionStatus::Archived),
+            ("limit-stopped", SessionStatus::Stopped),
+            ("limit-failed", SessionStatus::Failed),
+            ("limit-running", SessionStatus::Running),
+        ];
+        for (id, status) in ends {
+            aged(dir.path(), &store, id, status, 30 * DAY, true);
+        }
+
+        // Neither the orphan grace nor the global limit does this.
+        let report = reg.gc_pass(DAY, Duration::ZERO);
+
+        assert_eq!(report.expired, ends.len());
+        assert_eq!((report.recycled, report.transcripts), (0, 0));
+        for (id, _) in ends {
+            assert_gone(dir.path(), &store, id);
+        }
+    }
+
+    #[test]
+    fn a_session_under_its_limit_and_one_of_another_agent_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(30 * DAY);
+        let under = 30 * DAY - Duration::from_secs(60);
+        let recycled = SessionStatus::Recycled;
+        aged(dir.path(), &store, "stay-under", recycled, under, true);
+        aged(dir.path(), &store, "stay-other", recycled, 30 * DAY, false);
+        aged(dir.path(), &store, "stay-old", recycled, 400 * DAY, false);
+
+        let report = reg.gc_pass(DAY, Duration::ZERO);
+
+        assert_eq!(report.expired, 0);
+        for id in ["stay-under", "stay-other", "stay-old"] {
+            let state = dir.path().join("sessions").join(id).join("state");
+            assert!(state.join("context.json").exists(), "{id}: state");
+            assert!(store.get(id).unwrap().is_some(), "{id}: row");
+            assert_eq!(store.session_updates(id).unwrap().len(), 1, "{id}");
+            assert_eq!(log_rows(&store, id), 1, "{id}: logs");
+        }
+    }
+
+    /// Deleting by hand keeps the transcript for the runtime's window, but not
+    /// past the agent's own limit.
+    #[tokio::test]
+    async fn a_tombstone_ends_with_the_agents_own_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(30 * DAY);
+        let recycled = SessionStatus::Recycled;
+        aged(dir.path(), &store, "tomb-past", recycled, 30 * DAY, true);
+        aged(dir.path(), &store, "tomb-under", recycled, 29 * DAY, true);
+        aged(dir.path(), &store, "tomb-other", recycled, 30 * DAY, false);
+        for id in ["tomb-past", "tomb-under", "tomb-other"] {
+            assert!(reg.delete(id).await.unwrap());
+            assert!(store.is_tombstone(id).unwrap());
+        }
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert_eq!(report.transcripts, 1);
+        assert_gone(dir.path(), &store, "tomb-past");
+        for id in ["tomb-under", "tomb-other"] {
+            assert!(store.is_tombstone(id).unwrap(), "{id}");
+            assert_eq!(store.session_updates(id).unwrap().len(), 1, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_with_a_turn_in_flight_outlives_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let running = SessionStatus::Running;
+        aged(dir.path(), &store, "limit-busy", running, 31 * DAY, true);
+
+        let report = crate::harness_runner::enqueue_session_work("limit-busy", || async {
+            reg.gc_pass(DAY, Duration::ZERO)
+        })
+        .await;
+        assert_eq!(report.expired, 0);
+        assert!(store.get("limit-busy").unwrap().is_some());
+
+        assert_eq!(reg.gc_pass(DAY, Duration::ZERO).expired, 1);
+        assert_gone(dir.path(), &store, "limit-busy");
     }
 
     #[test]

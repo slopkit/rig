@@ -311,24 +311,24 @@ impl SessionStore {
     /// It does not skip tombstones: given a tombstone's id it removes the row
     /// and the transcript it keeps. Callers pass live ids only.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        let conn = self.lock();
-        let changed = conn
+        // One transaction: a row deleted without its transcript would leave
+        // the text behind with nothing to find it by.
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        let changed = tx
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-            .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
+            .map_err(err)?;
         if changed > 0 {
-            let _ = conn.execute(
-                "DELETE FROM session_updates WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_logs WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_usage WHERE session_id = ?1",
-                params![id],
-            );
+            for table in ["session_updates", "session_logs", "session_usage"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                    params![id],
+                )
+                .map_err(err)?;
+            }
         }
+        tx.commit().map_err(err)?;
         Ok(changed > 0)
     }
 
@@ -336,24 +336,35 @@ impl SessionStore {
     /// [`Self::get`], [`Self::get_by_name`] and [`Self::list`]. It has
     /// `deleted_at` set and status `stopped`, gives its name up for reuse,
     /// and keeps only that name in its record: the sealed env and the work spec
-    /// go. Its process logs go now; its `session_updates` stay until
-    /// [`Self::purge_tombstones`]. `false` when no live session has this id.
+    /// go. A session with its own `lifecycle.retentionMs` also keeps when that
+    /// ends (`purgeAt`), so the delete never extends it. Its process logs go
+    /// now; its `session_updates` stay until [`Self::purge_tombstones`].
+    /// `false` when no live session has this id.
     pub fn tombstone(&self, id: &str, deleted_at: &str) -> Result<bool, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let name: Option<Option<String>> = tx
+        let row: Option<(Option<String>, String)> = tx
             .query_row(
-                "SELECT name FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT name, record_json FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(err)?;
-        let Some(name) = name else {
+        let Some((name, record_json)) = row else {
             return Ok(false);
         };
-        let kept = serde_json::json!({ "name": name }).to_string();
+        let mut kept = serde_json::json!({ "name": name });
+        if let Some(at) = serde_json::from_str::<SessionRecord>(&record_json)
+            .ok()
+            .and_then(|record| crate::lifecycle::expires_at(&record))
+        {
+            kept["purgeAt"] = at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into();
+        }
+        let kept = kept.to_string();
         tx.execute(
             "UPDATE sessions SET deleted_at = ?2, name = NULL, status = 'stopped',
                  work_json = NULL, record_json = ?3
@@ -375,28 +386,31 @@ impl SessionStore {
         Ok(true)
     }
 
-    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms),
+    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms), or
+    /// whose own `purgeAt` has come ([`Self::tombstone`]),
     /// with its transcript and any log rows written after the delete, in one
     /// transaction. Returns how many sessions were purged.
     pub fn purge_tombstones(&self, cutoff: &str) -> Result<usize, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot purge deleted sessions: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1";
+        let now = rig_core::core::time::now_rfc3339_millis();
+        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL
+             AND (deleted_at <= ?1 OR json_extract(record_json, '$.purgeAt') <= ?2)";
         tx.execute(
             &format!("DELETE FROM session_updates WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         tx.execute(
             &format!("DELETE FROM session_logs WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         let purged = tx
             .execute(
-                "DELETE FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-                params![cutoff],
+                &format!("DELETE FROM sessions WHERE id IN ({expired})"),
+                params![cutoff, now],
             )
             .map_err(err)?;
         tx.commit().map_err(err)?;

@@ -131,7 +131,7 @@
             ''
               test -f "$agent/runtime.json"
               jq -e '.lifecycle.idleTimeoutMs == 900000' "$agent/runtime.json" >/dev/null
-              jq -e '.lifecycle.recycleAfterMs == 82800000' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.recycleAfterMs == 82800000 and (.lifecycle | has("retentionMs") | not)' "$agent/runtime.json" >/dev/null
               jq -e '.lifecycle.keepPaths | type == "array"' "$agent/runtime.json" >/dev/null
               # The claude harness contributes its conversation-state paths to
               # every agent; the opencode layer contributes its data dir.
@@ -349,7 +349,7 @@
                 command: ["python3", "-I", "./harness/heckle-moderator/moderate.py"],
                 env: { HECKLE_ORIGIN: "https://heckle.slopkit.dev" }, privileged: false, work: { kind: "acp" } } }' "$agent/services.json" >/dev/null
               jq -e '.mcpServers == {}' "$agent/mcp.json" >/dev/null
-              jq -e '.lifecycle | .idleTimeoutMs == 60000 and .recycleAfterMs == 60000 and (.persistentHome | not)' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle | .idleTimeoutMs == 60000 and .recycleAfterMs == 60000 and .retentionMs == 2592000000 and (.persistentHome | not)' "$agent/runtime.json" >/dev/null
               test "$(cat "$agent/triggers/prompts/moderate.md")" = '{{body}}'
 
               cp -a "$agent" home
