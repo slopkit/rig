@@ -174,6 +174,18 @@
               agent.compose = [ layers.worktrunk layers.opencode ];
             };
           };
+          # The shipped ponytail demo, built by the engine from its own layers.
+          ponytailMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              git = import ../../layers/git/default.nix;
+              ponytail = import ../../layers/ponytail/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+              python = import ../../layers/python/default.nix;
+            };
+            agentModule = import ../../agents/ponytail-demo/default.nix;
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -597,6 +609,35 @@
               MJS
               HOOK_LOG="$PWD/hooks.log" node hooks-check.mjs
               test "$(sort hooks.log)" = "$(printf 'after completed\nend\nidle\nprompt\nstart\n')"
+              touch "$out"
+            '';
+          # What the home holds, not what upstream wrote: four pinned skills,
+          # the four OpenCode command files from the same tree, and the
+          # AGENTS.md line in compose order. bundled-ponytail-layer proves
+          # OpenCode reads the commands.
+          ponytail-layer = pkgs.runCommand "rig-ponytail-layer"
+            { mat = ponytailMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              for name in ponytail ponytail-review ponytail-audit ponytail-debt; do
+                test -f "$mat/skills/$name/SKILL.md"
+                jq -e --arg name "$name" '.repo == "DietrichGebert/ponytail" and .skill == $name
+                  and .rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  and .hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8="' \
+                  "$mat/skills/$name/skill-ref.json" >/dev/null
+                cmd="$mat/.opencode/command/$name.md"
+                test -f "$cmd"
+                case "$(readlink -f "$cmd")" in
+                  /nix/store/*-source/.opencode/command/"$name".md) ;;
+                  *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                esac
+              done
+              test "$(ls "$mat/.opencode/command" | wc -l)" = 4
+              test ! -e "$mat/.claude/commands"
+              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                = '<!-- rig:layer:ponytail --> <!-- rig:layer:openrouter --> '
+              grep -A1 '^<!-- rig:layer:ponytail -->' "$mat/AGENTS.md" | grep -q '`ponytail` skill at `full` level.*`ponytail-review`'
+              grep -q '^OpenRouter is a model provider' "$mat/AGENTS.md"
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
               touch "$out"
             '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"

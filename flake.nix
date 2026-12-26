@@ -246,6 +246,55 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # Ponytail is skills, one AGENTS.md line and command files: it grants
+          # nothing, and only its demo composes it. The demo's model is set on
+          # the agent, so openrouter's other agents keep theirs. Then OpenCode
+          # in the demo's home, offline, offers each command with its command
+          # file's description: a skill of the same name would carry its own.
+          bundled-ponytail-layer =
+            let
+              ponytail = workspace.rig.layers.ponytail;
+              skillNames = [ "ponytail" "ponytail-review" "ponytail-audit" "ponytail-debt" ];
+              composers = builtins.filter
+                (n: builtins.elem "ponytail" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              onFreeModel = builtins.filter
+                (n: catalog.agents.${n}.models.default == "openrouter/z-ai/glm-5.3:free")
+                (builtins.attrNames catalog.agents);
+            in
+            pkgs.runCommand "rig-bundled-ponytail-layer"
+              {
+                agent = workspace.packages.${system}.agents-ponytail-demo;
+                nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," ponytail.compose}" = git
+                test '${builtins.toJSON (map (s: s.name) ponytail.skills)}' = '${builtins.toJSON skillNames}'
+                test "${builtins.toJSON (builtins.all (s: s.skill == s.name && s.repo == "DietrichGebert/ponytail"
+                  && s.rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  && s.hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8=") ponytail.skills)}" = true
+                test '${builtins.toJSON { inherit (ponytail) packages hooks mcp secrets services tools privileged; }}' \
+                  = '{"hooks":[],"mcp":{},"packages":[],"privileged":[],"secrets":{},"services":{},"tools":{}}'
+                test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
+                test "${builtins.concatStringsSep "," composers}" = ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = ponytail-demo
+                test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
+                test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
+                test ! -e "$agent/.claude/commands"
+
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                cp -a "$agent/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+                export PATH="$agent/packages/bin:$PATH" OPENROUTER_API_KEY=sk-fake
+                cd "$HOME"
+                python3 -I ${./tests/opencode/acp-commands.py} .opencode/command ${builtins.concatStringsSep " " skillNames}
+                touch "$out"
+              '';
           # The memory-services layer's scripts (the service env and the ask
           # service), the memory layer's composition, and the memory-ask
           # agent: no tool may be allowed, since the agent only answers from
