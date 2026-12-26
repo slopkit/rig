@@ -78,30 +78,34 @@
     };
 
     mcp = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
-        options = {
-          command = lib.mkOption {
-            type = lib.types.str;
-            description = "Executable that speaks MCP over stdio.";
-          };
-          args = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-          };
-          secretsScope = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-          };
-          env = lib.mkOption {
-            type = lib.types.attrsOf lib.types.str;
-            default = { };
-          };
-          description = lib.mkOption {
-            type = lib.types.str;
-            default = "";
-          };
-        };
-      }));
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { ... }: {
+            options = {
+              command = lib.mkOption {
+                type = lib.types.str;
+                description = "Executable that speaks MCP over stdio.";
+              };
+              args = lib.mkOption {
+                type = lib.types.listOf lib.types.str;
+                default = [ ];
+              };
+              secretsScope = lib.mkOption {
+                type = lib.types.nullOr lib.types.str;
+                default = null;
+              };
+              env = lib.mkOption {
+                type = lib.types.attrsOf lib.types.str;
+                default = { };
+              };
+              description = lib.mkOption {
+                type = lib.types.str;
+                default = "";
+              };
+            };
+          }
+        )
+      );
       default = { };
     };
 
@@ -118,40 +122,42 @@
     };
 
     secrets = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule {
-        options = {
-          description = lib.mkOption {
-            type = lib.types.str;
-            description = "Human-readable purpose of this secret.";
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            description = lib.mkOption {
+              type = lib.types.str;
+              description = "Human-readable purpose of this secret.";
+            };
+            required = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Required on the layer default profile.";
+            };
+            default = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Optional default value (non-secret config such as a host).";
+            };
+            secret = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "When the secret-guard layer is composed, fake this value in unprivileged processes. Layers should only set true when secret-guard is in layerModules.";
+            };
+            file = lib.mkOption {
+              type = lib.types.nullOr (lib.types.strMatching "[^/].*");
+              default = null;
+              example = ".codex/auth.json";
+              description = "Deliver this secret as a file at this path under the session home instead of an env var. The runtime writes the winning value (runner secrets < token bag < create-time env) at every start and resume; a tool may refresh the file, and a refreshed file is not written back.";
+            };
+            mode = lib.mkOption {
+              type = lib.types.strMatching "0?[0-7]{3}";
+              default = "0600";
+              description = "Permission bits of a file secret.";
+            };
           };
-          required = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = "Required on the layer default profile.";
-          };
-          default = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Optional default value (non-secret config such as a host).";
-          };
-          secret = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = "When the secret-guard layer is composed, fake this value in unprivileged processes. Layers should only set true when secret-guard is in layerModules.";
-          };
-          file = lib.mkOption {
-            type = lib.types.nullOr (lib.types.strMatching "[^/].*");
-            default = null;
-            example = ".codex/auth.json";
-            description = "Deliver this secret as a file at this path under the session home instead of an env var. The runtime writes the winning value (runner secrets < token bag < create-time env) at every start and resume; a tool may refresh the file, and a refreshed file is not written back.";
-          };
-          mode = lib.mkOption {
-            type = lib.types.strMatching "0?[0-7]{3}";
-            default = "0600";
-            description = "Permission bits of a file secret.";
-          };
-        };
-      });
+        }
+      );
       default = { };
       description = "SecretSpec catalog for this layer. Materialize generates TOML for the SecretSpec SDK.";
     };
@@ -186,53 +192,65 @@
     };
 
     files = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
-        options = {
-          source = lib.mkOption {
-            type = lib.types.path;
-            description = "Source file content path.";
-          };
-          mergeable = lib.mkOption {
-            type = lib.types.bool;
-            default = false;
-            description = "If true, concatenate with other layers (e.g. AGENTS.md).";
-          };
-        };
-      }));
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { ... }: {
+            options = {
+              source = lib.mkOption {
+                type = lib.types.path;
+                description = "Source file content path.";
+              };
+              mergeable = lib.mkOption {
+                type = lib.types.bool;
+                default = false;
+                description = "If true, concatenate with other layers (e.g. AGENTS.md).";
+              };
+            };
+          }
+        )
+      );
       default = { };
       description = "Files to materialize; non-mergeable path conflicts error unless identical.";
     };
 
     hooks = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule ({ ... }: {
-        options = {
-          id = lib.mkOption {
-            type = lib.types.str;
-            description = "Portable hook id (session.start, tool.before, …).";
-          };
-          command = lib.mkOption {
-            type = lib.types.str;
-            description = "Shell command to run for this hook.";
-          };
-        };
-      }));
+      type = lib.types.listOf (
+        lib.types.submodule (
+          { ... }: {
+            options = {
+              id = lib.mkOption {
+                type = lib.types.str;
+                description = "Portable hook id (session.start, tool.before, …).";
+              };
+              command = lib.mkOption {
+                type = lib.types.str;
+                description = "Shell command to run for this hook.";
+              };
+            };
+          }
+        )
+      );
       default = [ ];
       description = "Portable hooks; harness modules and vendor layers such as opencode map supported ids into vendor config.";
     };
 
     tools = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
-        options = {
-          description = lib.mkOption {
-            type = lib.types.str;
-            description = "What the tool does (shown to the harness).";
-          };
-          source = lib.mkOption {
-            type = lib.types.path;
-            description = "TypeScript implementation: `export default { description, input, execute }`, an OpenCode 2.x tool without `name` (`input` is JSON Schema; `execute(input, context)` returns a string or `{ content }`). No npm imports. Keep this a path (not `toString`) so materialize can `cp` it.";
-          };
-        };
-      }));
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { ... }: {
+            options = {
+              description = lib.mkOption {
+                type = lib.types.str;
+                description = "What the tool does (shown to the harness).";
+              };
+              source = lib.mkOption {
+                type = lib.types.path;
+                description = "TypeScript implementation: `export default { description, input, execute }`, an OpenCode 2.x tool without `name` (`input` is JSON Schema; `execute(input, context)` returns a string or `{ content }`). No npm imports. Keep this a path (not `toString`) so materialize can `cp` it.";
+              };
+            };
+          }
+        )
+      );
       default = { };
       description = ''
         Harness tools this layer contributes. Later compose entries win on the
@@ -301,12 +319,16 @@
     };
 
     scripts = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
-        options.exec = lib.mkOption {
-          type = lib.types.str;
-          description = "Script body for devenv scripts.<name>.exec";
-        };
-      }));
+      type = lib.types.attrsOf (
+        lib.types.submodule (
+          { ... }: {
+            options.exec = lib.mkOption {
+              type = lib.types.str;
+              description = "Script body for devenv scripts.<name>.exec";
+            };
+          }
+        )
+      );
       default = { };
       description = "devenv scripts contributed when this layer is enabled.";
     };
