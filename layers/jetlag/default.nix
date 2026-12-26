@@ -2,7 +2,7 @@
 # Fetched from its GitLab repo at a pinned revision; bump jetlagRev when jetlag
 # changes. Jetlag builds against the slopkit/epochd fork, a public GitLab
 # project that its package fetches by tag and commit.
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   # The jetlag 0.1.0 release (tag 0.1.0 on main).
   jetlagRev = "a176b8bbba72e8caa68a13c2089c9b0be9336c44";

@@ -1,6 +1,6 @@
 # Layer submodule — one composable agent capability pack.
 { lib }:
-{ name, config, ... }:
+{ ... }:
 {
   options = {
     description = lib.mkOption {

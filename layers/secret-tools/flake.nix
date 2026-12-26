@@ -1,6 +1,6 @@
 {
   description = "rig layer: secret-tools — sops, age, vals";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

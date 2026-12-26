@@ -1,5 +1,5 @@
 # Hunt agent — writes and runs end-to-end tests with SlopKit Hunt.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "hunt";

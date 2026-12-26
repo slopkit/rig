@@ -5,7 +5,7 @@
 # and the question. It answers from that text alone, so it gets no tools:
 # `disableNativeTools` denies every OpenCode tool (a `"*"` deny rule, shell,
 # files and web included), and it composes no layer that adds one back.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "memory-ask";

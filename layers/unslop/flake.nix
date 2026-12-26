@@ -1,6 +1,6 @@
 {
   description = "rig layer: unslop — pstack skill (pinned)";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }
