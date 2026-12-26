@@ -711,6 +711,67 @@ mod tests {
         );
     }
 
+    /// A session keeps its image when the tag moves on, and with it the
+    /// repository its secrets are granted to.
+    #[test]
+    fn a_root_the_tag_moved_on_from_keeps_its_repository() {
+        use rig_core::registry::local_images as images;
+        use rig_core::registry::store_trust::{PathSource, StoreTarget};
+        let data = tempfile::tempdir().unwrap();
+        let old = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kit-agent-x";
+        let new = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-kit-agent-x";
+        let mut db = images::open_rig_db(data.path()).unwrap();
+        let pulled = |home: &str, digest: &str| images::PulledImage {
+            image: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
+            card: serde_json::from_value(serde_json::json!({
+                "name": "x", "tag": "latest", "kind": "agent",
+                "description": format!("mentions {old}"),
+                "system": "x86_64-linux", "digest": digest,
+                "materializeStorePath": home,
+            }))
+            .unwrap(),
+            store_path: None,
+            materialize_store_path: Some(home.into()),
+        };
+        images::record_pulled_image(&mut db, &pulled(old, "sha256:old")).unwrap();
+        images::record_pulled_image(&mut db, &pulled(new, "sha256:new")).unwrap();
+        let origin = |path: &str| {
+            let root = data.path().join("store").join(&path[1..]);
+            LayerOrigin::of_root(&root, "spoofed", vec!["operator".into()])
+        };
+        // The history alone grants nothing: the store has to know the pull.
+        assert!(origin(old).pulls.is_empty());
+        let store = StoreTarget::chroot(&data.path().join("store"));
+        let image = "https://repo.slopkit.dev/agents/x/tags/latest";
+        store.record([old], PathSource::Trusted, image).unwrap();
+        let replaced = origin(old);
+        assert_eq!(replaced.pulls.len(), 1, "{replaced:?}");
+        assert_eq!(replaced.pulls[0].repository, "repo.slopkit.dev/x");
+        assert_eq!(
+            replaced.pulls[0].digests,
+            ["sha256:old"],
+            "only the digest whose card names the path, not one that mentions it"
+        );
+        let list = "operator|repo.slopkit.dev/x=KEY";
+        let names = |origin: &LayerOrigin| allowed_names(Some(list), origin, true, false);
+        assert!(names(&replaced).unwrap().contains("KEY"));
+        assert_eq!(origin(new).pulls.len(), 1);
+        // A path no pull ever named has no repository.
+        assert!(
+            origin("/nix/store/2123456789abcdfghijklmnpqrsvwxyz-kit-agent-x")
+                .pulls
+                .is_empty()
+        );
+        // Nor has a replaced one another repository, trusted or not, put
+        // (back) into the store.
+        let other = "https://repo.slopkit.dev/agents/y/tags/latest";
+        store.record([old], PathSource::Trusted, other).unwrap();
+        assert!(origin(old).pulls.is_empty());
+        store.record([old], PathSource::Trusted, image).unwrap();
+        store.claim_untrusted([old], "upload").unwrap();
+        assert!(origin(old).pulls.is_empty());
+    }
+
     #[test]
     fn a_manifest_the_agent_writes_never_names_a_host_variable() {
         // The home's manifest is not the layer's: a recorded materialized

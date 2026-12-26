@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use rig_core::registry::local_images::PulledFrom;
+use rig_core::registry::store_trust::StoreTarget;
 
 use crate::token_bags::TokenTree;
 
@@ -76,7 +77,8 @@ pub fn session_tenants(
 /// Where a materialized root came from and who runs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LayerOrigin {
-    /// Registry pulls that installed the root.
+    /// Registry pulls that installed the root, as the tag's newest version or
+    /// as one it has moved on from.
     pub pulls: Vec<PulledFrom>,
     /// The agent name, honoured only on a runtime that is not root.
     pub agent: Option<String>,
@@ -87,12 +89,32 @@ pub struct LayerOrigin {
 impl LayerOrigin {
     /// Read from the runtime's image inventory: `root` is
     /// `<data>/store/nix/store/<base>`, recorded as `/nix/store/<base>`.
+    /// A session outlives its image's tag, so a version the tag has moved on
+    /// from still counts as pulled, but only from the repository whose
+    /// trusted pull the store records for the path: a tag's history says what
+    /// a card once named, not what the store holds under that name today.
     pub fn of_root(root: &Path, agent: &str, tenants: Vec<String>) -> Self {
         let agent = (!crate::session_ns::runtime_is_root()).then(|| agent.to_string());
         let pulls = data_dir_of_store_path(root)
             .and_then(|(data_dir, logical)| {
-                let db = rig_core::registry::local_images::open_rig_db(&data_dir).ok()?;
-                rig_core::registry::local_images::pulls_of_materialize(&db, &logical).ok()
+                use rig_core::registry::local_images as images;
+                let db = images::open_rig_db(&data_dir).ok()?;
+                let mut pulls = images::pulls_of_materialize(&db, &logical).ok()?;
+                let store = StoreTarget::chroot(&data_dir.join("store"));
+                let installed_by = store
+                    .trusted_pull(&logical)
+                    .ok()
+                    .flatten()
+                    .and_then(|image| images::pulled_repository(&image));
+                if let Some(repository) = installed_by {
+                    pulls.extend(
+                        images::replaced_pulls_of_materialize(&db, &logical)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|pull| pull.repository == repository),
+                    );
+                }
+                Some(pulls)
             })
             .unwrap_or_default();
         Self {
