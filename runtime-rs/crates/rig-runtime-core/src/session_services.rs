@@ -537,6 +537,7 @@ async fn start_each(
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     for (name, service) in &bound.services {
         let env = service_env(session, &opts.env, service);
+        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
@@ -546,6 +547,12 @@ async fn start_each(
             env: env.into_iter().collect(),
             raw: false,
         })?;
+        let mcp_servers = if is_acp {
+            let harness_env = guard.env.iter().cloned().collect();
+            crate::session_mcp::acp_mcp_servers(&fs.home_dir, &harness_env)
+        } else {
+            Vec::new()
+        };
         let session_ns = guard.session_ns(&session.id);
         let net_session = guard.net_session(&session.id);
         let no_workspace_env = guard.privileged;
@@ -599,7 +606,6 @@ async fn start_each(
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
 
         // Non-ACP: stdout is a plain process stream.
         if !is_acp {
@@ -706,6 +712,7 @@ async fn start_each(
                 stdout,
                 opts.acp_handshake_timeout_ms,
                 &guest_workdir,
+                &mcp_servers,
                 resume.as_deref(),
             )
             .await?;

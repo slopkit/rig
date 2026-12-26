@@ -419,6 +419,8 @@ rec {
         skills = collectSkills layersExport compose;
         hooks = collectHooks layersExport compose;
         models = collectModels layersExport compose (exportModels cfg.models);
+        # Later layers win on the same server name, as in materialize.nix.
+        mcp = lib.foldl' (acc: n: acc // layersExport.${n}.mcp) { } compose;
         disableNativeTools =
           collectDisableNativeTools layersExport compose cfg.disableNativeTools;
         keepPaths = lib.unique (lib.concatMap
@@ -441,7 +443,7 @@ rec {
               generated =
                 if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; links = { }; copies = { }; initCapture = [ ]; }
                 else generator {
-                  inherit lib hooks models tools disableNativeTools;
+                  inherit lib hooks models tools mcp disableNativeTools;
                   inherit (cfg) conversation;
                 };
               textFiles = lib.mapAttrsToList

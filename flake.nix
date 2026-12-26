@@ -298,7 +298,7 @@
           # Diagram-design declares its own Python, one pinned skill, the MCP
           # server from the same tree and the two Google Fonts hosts, and only
           # its demo composes it. Then the MCP entry, run as mcp.json says,
-          # answers tools/list; and the store paths the config text names (the
+          # answers tools/list, and OpenCode calls it; and the store paths the config text names (the
           # browsers default, the MCP args' tree) are in the closure of the
           # root a remote runtime copies, not only on the build host.
           bundled-diagram-design-layer =
@@ -315,7 +315,7 @@
               {
                 agent = workspace.packages.${system}.agents-diagram-design-demo;
                 closure = pkgs.closureInfo { rootPaths = [ root ]; };
-                nativeBuildInputs = [ pkgs.jq ];
+                nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
               }
               ''
                 test "${toString (builtins.length dd.packages)}" -gt 0
@@ -336,7 +336,7 @@
                 test "${builtins.concatStringsSep "," catalog.agents.diagram-design-demo.compose}" = "base,diagram-design,opencode,openrouter"
                 test "${catalog.agents.diagram-design-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
 
-                # tools/list on the entry the runtime starts, offline.
+                # tools/list on the declared entry, offline.
                 command=$(jq -r '.mcpServers."diagram-design".command' "$agent/mcp.json")
                 mapfile -t args < <(jq -r '.mcpServers."diagram-design".args[]' "$agent/mcp.json")
                 printf '%s\n' \
@@ -362,6 +362,47 @@
                   grep -qx "$path" "$closure/store-paths" || { echo "$path is not in the root's closure" >&2; exit 1; }
                   echo "in root closure: $path"
                 done
+
+                # OpenCode, handed the entry as the runtime hands it over, calls
+                # the server's check in a turn.
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                cp -a "$agent/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+                export PATH="$agent/packages/bin:$PATH" OPENROUTER_API_KEY=sk-fake
+                port=18558
+                jq --arg url "http://127.0.0.1:$port/v1" '.providers.openrouter.settings.baseURL = $url' \
+                  "$agent/opencode.json" > "$HOME/opencode.json"
+                cd "$HOME"
+                # A server OpenCode also finds in its config would start twice.
+                opencode api --standalone GET /api/config > config.json
+                jq -e 'length > 0 and ([.[].info.mcp.servers? // empty] == [])' config.json >/dev/null \
+                  || { cat config.json >&2; exit 1; }
+                python3 -I ${./tests/opencode/acp-mcp.py} "$port" \
+                  "$HOME/skills/diagram-design/assets/example-architecture.html" "$(command -v bash)"
+
+                # `rig attach`: the terminal's OpenCode has the server too, on
+                # top of the home's config. A stub asks it instead of the TUI.
+                mkdir "$TMPDIR/stub"
+                printf '#!%s\nexec %s api --standalone GET /api/config\n' \
+                  "$(command -v bash)" "$agent/packages/bin/opencode" > "$TMPDIR/stub/opencode"
+                chmod +x "$TMPDIR/stub/opencode"
+                # A variable the session sets beats the server's own value.
+                # What the sandbox itself sets (PATH) does not, and the
+                # session's own inline config stays.
+                jq '.mcp.servers."diagram-design".environment = {FROM_SESSION: "layer", FROM_LAYER: "layer", PATH: "/layer"}' \
+                  "$agent/harness/opencode/tty.json" > "$HOME/harness/opencode/tty.json"
+                OPENCODE_CONFIG_CONTENT='{"model":"openrouter/inline"}' FROM_SESSION=session \
+                  PATH="$TMPDIR/stub:$PATH" bash "$HOME/harness/opencode/tty.sh" > tty.json
+                jq -e '[.[].info.mcp.servers? // empty | ."diagram-design".environment] == [{FROM_LAYER: "layer", PATH: "/layer"}]
+                  and any(.[]; .info.model?.model? == "inline")' tty.json >/dev/null \
+                  || { cat tty.json >&2; exit 1; }
+                jq -e --arg command "$command" --arg arg "''${args[0]}" \
+                  '[.[].info.mcp.servers? // empty | ."diagram-design".command] == [[$command, $arg]]' tty.json >/dev/null \
+                  || { cat tty.json >&2; exit 1; }
+                jq -e 'any(.[]; .info.providers.openrouter? != null)' tty.json >/dev/null
                 touch "$out"
               '';
           # The memory-services layer's scripts (the service env and the ask

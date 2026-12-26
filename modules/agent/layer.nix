@@ -159,7 +159,7 @@
     privileged = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Process ids (`harness:`/`service:`/`mcp:`) that get real secret env. Only `agent.layers.secret-guard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
+      description = "Process ids (`harness:`/`service:`) that get real secret env. Only `agent.layers.secret-guard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
     };
 
     sandbox = {

@@ -3,6 +3,7 @@
   hooks,
   models,
   tools,
+  mcp,
   disableNativeTools,
   conversation,
 }:
@@ -240,6 +241,17 @@ let
     // lib.optionalAttrs (agents != { }) { inherit agents; }
     // lib.optionalAttrs (!conversation.autoCompact) { compaction.auto = false; }
   );
+
+  # The terminal's own config layer (`tty.sh` passes it on). The
+  # ACP service gets the same servers from the runtime in `session/new`; listed
+  # in `opencode.json` too, each would start twice there.
+  ttyConfig = builtins.toJSON {
+    mcp.servers = lib.mapAttrs (_: m: {
+      type = "local";
+      command = [ m.command ] ++ m.args;
+      environment = m.env;
+    }) mcp;
+  };
 in
 {
   files = {
@@ -256,6 +268,9 @@ in
   }
   // lib.optionalAttrs (kitToolsPlugin != null) {
     ".opencode/plugins/kit-tools.ts" = kitToolsPlugin;
+  }
+  // lib.optionalAttrs (mcp != { }) {
+    "harness/opencode/tty.json" = ttyConfig + "\n";
   };
   sourceFiles = lib.mapAttrs' (name: tool: {
     name = ".opencode/tools/${name}.ts";

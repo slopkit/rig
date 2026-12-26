@@ -29,6 +29,7 @@ pub mod session_fs;
 pub mod session_git;
 pub mod session_lifecycle;
 pub mod session_logs;
+pub mod session_mcp;
 pub mod session_names;
 pub mod session_net;
 pub mod session_ns;

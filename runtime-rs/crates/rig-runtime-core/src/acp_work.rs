@@ -21,6 +21,11 @@ use crate::version::runtime_version;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 
+/// What each MCP server adds to the limit of `session/new` and `session/load`.
+/// OpenCode answers them only after it has started the servers, one after the
+/// other, and gives up on a hung one after about 37 seconds.
+const MCP_SERVER_START_MS: u64 = 45_000;
+
 pub type UpdateCallback = Arc<dyn Fn(&Value) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
@@ -312,12 +317,13 @@ impl AcpWorkClient {
         &self,
         previous: &str,
         guest_workdir: &str,
+        mcp_servers: &[Value],
         timeout: u64,
     ) -> Result<Option<(String, Value)>, RigError> {
         let (_id, rx) = self
             .request(
                 "session/load",
-                json!({"sessionId": previous, "cwd": guest_workdir, "mcpServers": []}),
+                json!({"sessionId": previous, "cwd": guest_workdir, "mcpServers": mcp_servers}),
             )
             .await;
         let loaded = AcpWorkClient::await_response(rx, timeout).await?;
@@ -447,11 +453,15 @@ impl AcpWorkClient {
 /// restarted harness (deploy, crash, resume) continues the agent's context
 /// rather than silently beginning a new conversation. A harness without the
 /// capability, or a load the harness refuses, falls back to `session/new`.
+///
+/// `mcp_servers` goes with both calls ([`crate::session_mcp::acp_mcp_servers`]):
+/// a harness keeps no server of a conversation it loads.
 pub async fn connect_acp_work(
     stdin: ChildStdin,
     stdout: ChildStdout,
     handshake_timeout_ms: Option<u64>,
     guest_workdir: &str,
+    mcp_servers: &[Value],
     resume: Option<&str>,
 ) -> Result<AcpWorkClient, RigError> {
     let inner = Arc::new(Inner {
@@ -494,12 +504,13 @@ pub async fn connect_acp_work(
         ));
     }
 
+    let timeout = timeout + MCP_SERVER_START_MS * mcp_servers.len() as u64;
     let can_load = initialize["result"]["agentCapabilities"]["loadSession"]
         .as_bool()
         .unwrap_or(false);
     let resumed = match resume.map(str::trim).filter(|id| !id.is_empty()) {
         Some(previous) if can_load => client
-            .load_session(previous, guest_workdir, timeout)
+            .load_session(previous, guest_workdir, mcp_servers, timeout)
             .await
             .unwrap_or_else(|err| {
                 runtime_log(format!(
@@ -525,7 +536,7 @@ pub async fn connect_acp_work(
     let (_id, rx) = client
         .request(
             "session/new",
-            json!({"cwd": guest_workdir, "mcpServers": []}),
+            json!({"cwd": guest_workdir, "mcpServers": mcp_servers}),
         )
         .await;
     let created = match AcpWorkClient::await_response(rx, timeout).await {
@@ -753,6 +764,23 @@ mod tests {
     /// One ACP agent on a real child process: it answers `initialize`, then
     /// either `session/load` or `session/new` depending on `script`.
     async fn connect(script: &str, resume: Option<&str>) -> (AcpWorkClient, tokio::process::Child) {
+        connect_with(script, &[], resume).await
+    }
+
+    async fn connect_with(
+        script: &str,
+        mcp_servers: &[Value],
+        resume: Option<&str>,
+    ) -> (AcpWorkClient, tokio::process::Child) {
+        connect_within(5_000, script, mcp_servers, resume).await
+    }
+
+    async fn connect_within(
+        timeout_ms: u64,
+        script: &str,
+        mcp_servers: &[Value],
+        resume: Option<&str>,
+    ) -> (AcpWorkClient, tokio::process::Child) {
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -763,9 +791,16 @@ mod tests {
             .expect("spawn stub ACP agent");
         let stdin = child.stdin.take().expect("stub stdin");
         let stdout = child.stdout.take().expect("stub stdout");
-        let client = connect_acp_work(stdin, stdout, Some(5_000), "/home/agent/workdir", resume)
-            .await
-            .expect("connect");
+        let client = connect_acp_work(
+            stdin,
+            stdout,
+            Some(timeout_ms),
+            "/home/agent/workdir",
+            mcp_servers,
+            resume,
+        )
+        .await
+        .expect("connect");
         (client, child)
     }
 
@@ -829,6 +864,54 @@ done
         let (client, _child) = connect(AGENT_REFUSES_LOAD, Some("previous-1")).await;
         assert_eq!(client.session_id(), "fresh");
         client.close();
+    }
+
+    #[tokio::test]
+    async fn the_mcp_servers_go_with_a_new_and_a_loaded_conversation() {
+        // Refuses the load, so one connection makes both calls; keeps them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("requests");
+        let script = AGENT_REFUSES_LOAD.replace(
+            "do\n",
+            &format!("do\n  printf '%s\\n' \"$line\" >> '{}'\n", log.display()),
+        );
+        let servers =
+            [json!({"name": "diagram", "command": "/bin/diagram", "args": ["-u"], "env": []})];
+        let (client, _child) = connect_with(&script, &servers, Some("previous-1")).await;
+        client.close();
+        let requests: Vec<Value> = std::fs::read_to_string(&log)
+            .expect("requests")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        for method in ["session/load", "session/new"] {
+            let request = requests
+                .iter()
+                .find(|request| request["method"] == method)
+                .unwrap_or_else(|| panic!("no {method}"));
+            assert_eq!(request["params"]["mcpServers"], json!(servers), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_mcp_server_does_not_cost_the_conversation() {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *'"method":"session/load"'*) sleep 3; printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+  esac
+done
+"#;
+        let servers = [json!({"name": "slow", "command": "/bin/slow", "args": [], "env": []})];
+        // The load takes longer than the handshake limit, not than the server's.
+        for (servers, expected) in [(&servers[..], "previous-1"), (&[], "fresh")] {
+            let (client, _child) = connect_within(2_000, script, servers, Some("previous-1")).await;
+            assert_eq!(client.session_id(), expected);
+            client.close();
+        }
     }
 
     /// Offers two models in a `model` select and accepts a switch to either;
