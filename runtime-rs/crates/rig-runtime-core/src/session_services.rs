@@ -146,9 +146,7 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
 }
 
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|e| RigError::new(format!("services.json: {e}")))?;
-    write_home_file(home_dir, "services.json", format!("{json}\n").as_bytes())
+    write_home_json(home_dir, "services.json", file)
 }
 
 /// File the runtime keeps in the session home with the ACP conversation its
@@ -175,9 +173,14 @@ pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
 }
 
 pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))?;
-    write_home_file(home_dir, ACP_SESSION_FILE, format!("{json}\n").as_bytes())
+    write_home_json(home_dir, ACP_SESSION_FILE, file)
+}
+
+/// Write `value` as pretty JSON plus a newline to `name` in the session home.
+fn write_home_json<T: Serialize>(home_dir: &str, name: &str, value: &T) -> Result<(), RigError> {
+    let json =
+        serde_json::to_string_pretty(value).map_err(|e| RigError::new(format!("{name}: {e}")))?;
+    write_home_file(home_dir, name, format!("{json}\n").as_bytes())
 }
 
 /// Replace `name` in the session home by descriptor: never through a link the
