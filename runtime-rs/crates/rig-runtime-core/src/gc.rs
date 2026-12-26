@@ -771,13 +771,6 @@ fn is_store_name(name: &str) -> bool {
     !name.starts_with('.') && !name.ends_with(".lock")
 }
 
-/// Seconds since the epoch of an RFC 3339 timestamp.
-fn rfc3339_secs(text: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|time| time.timestamp())
-}
-
 /// The latest time the record shows the session working: created, last
 /// active or stopped; now for one that is running.
 fn session_pin_secs(record: &SessionRecord) -> i64 {
@@ -799,7 +792,7 @@ fn session_pin_secs(record: &SessionRecord) -> i64 {
     ]
     .into_iter()
     .flatten()
-    .filter_map(rfc3339_secs)
+    .filter_map(|text| crate::lifecycle::parse_time(text).map(|time| time.timestamp()))
     .max()
     .unwrap_or(i64::MAX)
 }
