@@ -23,7 +23,7 @@ use crate::core::error::RigError;
 use crate::oci::image::BlobStore;
 use crate::oci::layer::base_header;
 use crate::oci::manifest::{
-    canonical_json, Descriptor, ImageIndex, ImageManifest, Platform, INDEX_MEDIA_TYPE,
+    canonical_json, parse_json, Descriptor, ImageIndex, ImageManifest, Platform, INDEX_MEDIA_TYPE,
     MANIFEST_MEDIA_TYPE,
 };
 
@@ -319,7 +319,7 @@ pub fn read_archive_with<R: Read>(
             entry
                 .read_to_end(&mut bytes)
                 .map_err(|e| RigError::new(format!("unreadable index.json: {e}")))?;
-            state.top = Some(parse(&bytes, "index.json")?);
+            state.top = Some(parse_json(&bytes, "index.json")?);
         } else if let Some(hex) = name.strip_prefix("blobs/sha256/") {
             if hex.is_empty() {
                 continue;
@@ -426,7 +426,7 @@ impl ReadState {
             };
             if let Some(bytes) = self.small.get(&entry.digest) {
                 self.ref_name = entry.annotations.get(ANNOTATION_REF_NAME).cloned();
-                self.index = Some(parse(bytes, "the image index")?);
+                self.index = Some(parse_json(bytes, "the image index")?);
             }
         }
         if self.card.is_none() {
@@ -435,7 +435,7 @@ impl ReadState {
                     && d.artifact_type.as_deref() == Some(CARD_ARTIFACT_TYPE)
             });
             if let Some(bytes) = card_manifest.and_then(|d| self.small.get(&d.digest)) {
-                let manifest: ImageManifest = parse(bytes, "the card manifest")?;
+                let manifest: ImageManifest = parse_json(bytes, "the card manifest")?;
                 if let Some(card) = manifest
                     .layers
                     .first()
@@ -451,7 +451,7 @@ impl ReadState {
                     return Err(self.missing_manifest(system));
                 };
                 if let Some(bytes) = self.small.get(&entry.digest) {
-                    let manifest: ImageManifest = parse(bytes, "the image manifest")?;
+                    let manifest: ImageManifest = parse_json(bytes, "the image manifest")?;
                     for layer in &manifest.layers {
                         self.layers.insert(layer.digest.clone(), layer.clone());
                     }
@@ -533,8 +533,4 @@ fn read_verified(input: &mut dyn Read, digest: &str) -> Result<Vec<u8>, RigError
         )));
     }
     Ok(bytes)
-}
-
-fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, RigError> {
-    serde_json::from_slice(bytes).map_err(|e| RigError::new(format!("{what} is invalid: {e}")))
 }

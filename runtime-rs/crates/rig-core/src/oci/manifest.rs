@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::error::RigError;
 use crate::oci::layer::{sha256_digest, LAYER_MEDIA_TYPE};
 
 pub const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -248,6 +249,14 @@ impl ImageIndex {
                 == Some(system)
         })
     }
+}
+
+/// Parse one OCI JSON document, naming it in the error.
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    what: &str,
+) -> Result<T, RigError> {
+    serde_json::from_slice(bytes).map_err(|e| RigError::new(format!("{what} is invalid: {e}")))
 }
 
 /// Serialize with sorted object keys and no whitespace.

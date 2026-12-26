@@ -364,11 +364,7 @@ pub fn agent_pull_completed(input: &AgentPullCompletedInput) -> Result<Analytics
         properties.insert("repository".into(), Value::from(repository));
     }
     properties.insert("trigger".into(), Value::from(input.trigger.as_str()));
-    properties.insert("result".into(), Value::from(input.result.as_str()));
-    properties.insert(
-        "errorCategory".into(),
-        Value::from(input.error_category.as_str()),
-    );
+    result_props(&mut properties, input.result, input.error_category);
     properties.insert("durationMs".into(), Value::from(input.duration_ms));
     properties.insert(metric::PULL_COUNT.into(), Value::from(1));
     properties.insert(
@@ -391,11 +387,7 @@ pub fn agent_build_completed(input: &AgentBuildCompletedInput) -> Result<Analyti
     let mut properties = Map::new();
     properties.insert("name".into(), Value::from(name));
     properties.insert("tag".into(), Value::from(tag));
-    properties.insert("result".into(), Value::from(input.result.as_str()));
-    properties.insert(
-        "errorCategory".into(),
-        Value::from(input.error_category.as_str()),
-    );
+    result_props(&mut properties, input.result, input.error_category);
     properties.insert("durationMs".into(), Value::from(input.duration_ms));
     properties.insert(metric::BUILD_COUNT.into(), Value::from(1));
     properties.insert(
@@ -417,11 +409,7 @@ pub fn agent_publish_completed(
     properties.insert("name".into(), Value::from(name));
     properties.insert("kind".into(), Value::from(input.kind.as_str()));
     properties.insert("tag".into(), Value::from(tag));
-    properties.insert("result".into(), Value::from(input.result.as_str()));
-    properties.insert(
-        "errorCategory".into(),
-        Value::from(input.error_category.as_str()),
-    );
+    result_props(&mut properties, input.result, input.error_category);
     properties.insert("durationMs".into(), Value::from(input.duration_ms));
     properties.insert(metric::PUBLISH_COUNT.into(), Value::from(1));
     properties.insert(
@@ -585,6 +573,53 @@ fn session_failure_count(status: &str) -> i64 {
     }
 }
 
+/// Record an outcome and its error category, which always travel together.
+fn result_props(
+    properties: &mut Map<String, Value>,
+    result: AnalyticsResult,
+    error_category: AnalyticsErrorCategory,
+) {
+    properties.insert("result".into(), Value::from(result.as_str()));
+    properties.insert("errorCategory".into(), Value::from(error_category.as_str()));
+}
+
+/// The turn counts and durations both completed-session events report, as
+/// properties and as metrics with their own names.
+fn session_turn_props(
+    properties: &mut Map<String, Value>,
+    prompt_count: i64,
+    response_count: i64,
+    prompt_to_first_response_duration_ms: i64,
+    response_duration_ms: i64,
+) {
+    properties.insert("promptCount".into(), Value::from(prompt_count));
+    properties.insert("responseCount".into(), Value::from(response_count));
+    properties.insert(
+        "promptToFirstResponseDurationMs".into(),
+        Value::from(prompt_to_first_response_duration_ms),
+    );
+    properties.insert(
+        "responseDurationMs".into(),
+        Value::from(response_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_PROMPT_COUNT.into(),
+        Value::from(prompt_count),
+    );
+    properties.insert(
+        metric::SESSION_RESPONSE_COUNT.into(),
+        Value::from(response_count),
+    );
+    properties.insert(
+        metric::SESSION_PROMPT_TO_FIRST_RESPONSE_DURATION_MS.into(),
+        Value::from(prompt_to_first_response_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_RESPONSE_DURATION_MS.into(),
+        Value::from(response_duration_ms),
+    );
+}
+
 fn agent_props(properties: &mut Map<String, Value>, name: &str, tag: &str, backend: &str) {
     properties.insert("agentName".into(), Value::from(name));
     properties.insert("agentTag".into(), Value::from(tag));
@@ -602,11 +637,7 @@ pub fn session_created(input: &SessionCreatedInput) -> Result<AnalyticsEvent, Ri
         "runtimeVersion".into(),
         Value::from(sanitize_version(Some(&input.runtime_version))),
     );
-    properties.insert("result".into(), Value::from(input.result.as_str()));
-    properties.insert(
-        "errorCategory".into(),
-        Value::from(input.error_category.as_str()),
-    );
+    result_props(&mut properties, input.result, input.error_category);
     properties.insert(
         "launchDurationMs".into(),
         Value::from(input.launch_duration_ms),
@@ -661,37 +692,18 @@ pub fn session_completed(input: &SessionCompletedInput) -> Result<AnalyticsEvent
         Value::from(sanitize_session_status(Some(&input.status))),
     );
     properties.insert("runDurationMs".into(), Value::from(input.run_duration_ms));
-    properties.insert("promptCount".into(), Value::from(input.prompt_count));
-    properties.insert("responseCount".into(), Value::from(input.response_count));
-    properties.insert(
-        "promptToFirstResponseDurationMs".into(),
-        Value::from(input.prompt_to_first_response_duration_ms),
-    );
-    properties.insert(
-        "responseDurationMs".into(),
-        Value::from(input.response_duration_ms),
+    session_turn_props(
+        &mut properties,
+        input.prompt_count,
+        input.response_count,
+        input.prompt_to_first_response_duration_ms,
+        input.response_duration_ms,
     );
     properties.insert("idleDurationMs".into(), Value::from(input.idle_duration_ms));
     properties.insert(metric::SESSION_COUNT.into(), Value::from(1));
     properties.insert(
         metric::SESSION_RUN_DURATION_MS.into(),
         Value::from(input.run_duration_ms),
-    );
-    properties.insert(
-        metric::SESSION_PROMPT_COUNT.into(),
-        Value::from(input.prompt_count),
-    );
-    properties.insert(
-        metric::SESSION_RESPONSE_COUNT.into(),
-        Value::from(input.response_count),
-    );
-    properties.insert(
-        metric::SESSION_PROMPT_TO_FIRST_RESPONSE_DURATION_MS.into(),
-        Value::from(input.prompt_to_first_response_duration_ms),
-    );
-    properties.insert(
-        metric::SESSION_RESPONSE_DURATION_MS.into(),
-        Value::from(input.response_duration_ms),
     );
     properties.insert(
         metric::SESSION_IDLE_DURATION_MS.into(),
@@ -711,33 +723,14 @@ pub fn session_turn_completed(
     let mut properties = Map::new();
     agent_props(&mut properties, &name, &tag, &input.backend);
     properties.insert("result".into(), Value::from(input.result.as_str()));
-    properties.insert("promptCount".into(), Value::from(input.prompt_count));
-    properties.insert("responseCount".into(), Value::from(input.response_count));
-    properties.insert(
-        "promptToFirstResponseDurationMs".into(),
-        Value::from(input.prompt_to_first_response_duration_ms),
-    );
-    properties.insert(
-        "responseDurationMs".into(),
-        Value::from(input.response_duration_ms),
+    session_turn_props(
+        &mut properties,
+        input.prompt_count,
+        input.response_count,
+        input.prompt_to_first_response_duration_ms,
+        input.response_duration_ms,
     );
     properties.insert(metric::SESSION_TURN_COUNT.into(), Value::from(1));
-    properties.insert(
-        metric::SESSION_PROMPT_COUNT.into(),
-        Value::from(input.prompt_count),
-    );
-    properties.insert(
-        metric::SESSION_RESPONSE_COUNT.into(),
-        Value::from(input.response_count),
-    );
-    properties.insert(
-        metric::SESSION_PROMPT_TO_FIRST_RESPONSE_DURATION_MS.into(),
-        Value::from(input.prompt_to_first_response_duration_ms),
-    );
-    properties.insert(
-        metric::SESSION_RESPONSE_DURATION_MS.into(),
-        Value::from(input.response_duration_ms),
-    );
     create_event(&input.anonymous_id, "session.turn.completed", properties)
 }
 
@@ -775,11 +768,7 @@ pub fn trigger_handled(input: &TriggerHandledInput) -> Result<AnalyticsEvent, Ri
         "kind".into(),
         Value::from(sanitize_trigger_token(Some(&input.kind))),
     );
-    properties.insert("result".into(), Value::from(input.result.as_str()));
-    properties.insert(
-        "errorCategory".into(),
-        Value::from(input.error_category.as_str()),
-    );
+    result_props(&mut properties, input.result, input.error_category);
     properties.insert(metric::TRIGGER_COUNT.into(), Value::from(1));
     properties.insert(
         metric::TRIGGER_FAILURE_COUNT.into(),
