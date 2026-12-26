@@ -24,6 +24,11 @@ pub fn token_id(secret: &str) -> String {
     sha256_hex(secret.as_bytes())[..16].to_string()
 }
 
+/// `sha256:<hex>` of a finished SHA-256 hasher, for streaming callers.
+pub fn sha256_finalize(hasher: Sha256) -> String {
+    format!("sha256:{}", hex::encode(Digest::finalize(hasher)))
+}
+
 /// Raw HMAC-SHA256 tag. HMAC accepts any key length.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");

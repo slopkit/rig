@@ -497,7 +497,7 @@ impl ReadState {
         on_layer(layer, &mut verified)?;
         io::copy(&mut verified, &mut io::sink())
             .map_err(|e| RigError::new(format!("unreadable archive: {e}")))?;
-        let got = format!("sha256:{}", hex::encode(verified.hasher.finalize()));
+        let got = crate::core::digest::sha256_finalize(verified.hasher);
         if got != layer.digest {
             return Err(RigError::new(format!(
                 "layer blob {} is corrupt: its bytes hash to {got}",
