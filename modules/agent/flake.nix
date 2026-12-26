@@ -176,9 +176,21 @@
           };
           nodeLayerModule = import ../../layers/node/default.nix;
           nodeLayer = nodeLayerModule { inherit lib pkgs; };
-          # The marketing-skills layer composes node itself; the agent names
-          # only the layer, so this also proves its compose edge.
+          # The shipped marketing-skills demo, built from its own declaration.
+          # The agent names only marketing-skills, so this also proves the
+          # layer's compose edge to node.
           marketingSkillsMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              node = nodeLayerModule;
+              "marketing-skills" = import ../../layers/marketing-skills/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+            };
+            agentModule = import ../../agents/marketing-skills-demo/default.nix;
+          };
+          # The layer alone on node, to prove it adds no egress of its own.
+          marketingSkillsOnlyMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
               node = nodeLayerModule;
@@ -797,9 +809,11 @@
           marketing-skills-layer = pkgs.runCommand "rig-marketing-skills-layer"
             {
               mat = marketingSkillsMat;
-              nativeBuildInputs = [ pkgs.jq pkgs.nodejs ];
+              only = marketingSkillsOnlyMat;
+              nativeBuildInputs = [ pkgs.jq ];
             }
             ''
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
               for skill in product-marketing copywriting copy-editing seo-audit ai-seo schema site-architecture launch; do
                 test -f "$mat/skills/$skill/SKILL.md"
               done
@@ -810,10 +824,12 @@
               # The layer adds no egress: the session allowlist is node's alone.
               jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
                 '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
-                "$mat/sandbox.json" >/dev/null
+                "$only/sandbox.json" >/dev/null
+              # The crawler runs on the node that marketing-skills composes.
+              test -x "$mat/packages/bin/node"
               # The crawler checks a local robots.txt fixture with no network.
               printf 'User-agent: OAI-SearchBot\nDisallow: /\n' > robots.txt
-              node "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
+              "$mat/packages/bin/node" "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
               grep -q 'OAI-SearchBot.*robots=disallowed' report.txt
               touch "$out"
             '';
