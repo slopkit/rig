@@ -319,7 +319,7 @@ pub fn store_path_base(store_path: &str) -> io::Result<&str> {
 
 /// `sha256:<hex>` of a byte slice.
 pub fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    format!("sha256:{}", crate::core::digest::sha256_hex(bytes))
 }
 
 /// `sha256:<hex>` of everything a reader yields.

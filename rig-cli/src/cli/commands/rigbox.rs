@@ -649,15 +649,7 @@ fn write_service_env(path: &Path, entries: &[(&str, &str)]) -> std::io::Result<b
     let Some(next) = t3_settings::upsert_service_env(&contents, entries) else {
         return Ok(false);
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::core::atomic::write(path, next)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    crate::core::atomic::write_private(path, next)?;
     Ok(true)
 }
 

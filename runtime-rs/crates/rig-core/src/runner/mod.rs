@@ -18,9 +18,8 @@ pub fn runtime_socket_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     if direct.as_os_str().len() < 100 {
         return direct;
     }
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
-    let tag: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let digest = crate::core::digest::sha256_hex(data_dir.as_os_str().as_encoded_bytes());
+    let tag = &digest[..12];
     let base = crate::core::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);

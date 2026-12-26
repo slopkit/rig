@@ -901,7 +901,7 @@ pub fn durable_id(secret: &str) -> String {
 /// the first 16 hex characters of the SHA-256 of the secret. A holder computes
 /// it without asking the runner (`rig runner rm`).
 pub fn token_id(secret: &str) -> String {
-    durable_id(secret)[..16].to_string()
+    rig_core::core::digest::token_id(secret)
 }
 
 /// The OAuth device authorization grant (RFC 8628), on top of this store: a

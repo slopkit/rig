@@ -257,7 +257,7 @@ fn runner_rm_revokes_a_jwt_login_by_its_own_id() {
         stderr.contains("removed runner box and revoked its token"),
         "{stderr}"
     );
-    let id = rig_core::core::digest::sha256_hex(login.as_bytes())[..16].to_string();
+    let id = rig_core::core::digest::token_id(login);
     let recorded = seen.0.lock().unwrap().last().cloned().unwrap();
     assert_eq!(recorded["revoke"], json!(id));
     assert_eq!(recorded["bearer"], json!(format!("Bearer {login}")));
