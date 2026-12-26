@@ -185,7 +185,7 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<bool, RigError> {
         fs::create_dir_all(parent)
             .map_err(|err| RigError::new(format!("cannot create {}: {err}", parent.display())))?;
     }
-    fs::write(path, next)
+    crate::core::atomic::write(path, next)
         .map_err(|err| RigError::new(format!("cannot write {}: {err}", path.display())))?;
     Ok(enabled)
 }

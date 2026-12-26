@@ -238,7 +238,6 @@ fn token_commands_round_trip_against_a_stub_runtime() {
 /// runtime also accepts for a token revoking itself.
 #[test]
 fn runner_rm_revokes_a_jwt_login_by_its_own_id() {
-    use sha2::{Digest, Sha256};
     let seen = Seen::default();
     let (url, _runtime) = start_stub(seen.clone());
     let dir = common::temp_dir("stub-runner-rm");
@@ -258,10 +257,7 @@ fn runner_rm_revokes_a_jwt_login_by_its_own_id() {
         stderr.contains("removed runner box and revoked its token"),
         "{stderr}"
     );
-    let id: String = Sha256::digest(login.as_bytes())[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let id = rig_core::core::digest::sha256_hex(login.as_bytes())[..16].to_string();
     let recorded = seen.0.lock().unwrap().last().cloned().unwrap();
     assert_eq!(recorded["revoke"], json!(id));
     assert_eq!(recorded["bearer"], json!(format!("Bearer {login}")));

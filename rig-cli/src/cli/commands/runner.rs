@@ -7,8 +7,6 @@
 use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
 use crate::cli::args::RunnerCmd;
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
@@ -307,7 +305,7 @@ fn rm(out: &Output, name: &str, keep_token: bool) -> Result<i32, RigError> {
     if !keep_token {
         // A durable token's id is a prefix of its hash, so the token can
         // revoke itself without the runner listing anything.
-        let id = hex_prefix(&Sha256::digest(removed.token.as_bytes()), 8);
+        let id = token_id(&removed.token);
         if let Ok(client) = RuntimeClient::new(endpoint_for(&removed.url, &removed.token)) {
             revoked = block_on(client.revoke_token(&id)).unwrap_or(false);
         }
@@ -374,8 +372,8 @@ fn show(out: &Output, name: &str) -> Result<i32, RigError> {
     Ok(if changed { 1 } else { 0 })
 }
 
-fn hex_prefix(bytes: &[u8], n: usize) -> String {
-    bytes.iter().take(n).map(|b| format!("{b:02x}")).collect()
+fn token_id(secret: &str) -> String {
+    rig_core::core::digest::sha256_hex(secret.as_bytes())[..16].to_string()
 }
 
 /// A runner the address names but the book lacks. In a terminal, offer to add
@@ -504,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_durable_token_id_is_its_hash_prefix() {
-        let id = hex_prefix(&Sha256::digest(b"secret"), 8);
+        let id = token_id("secret");
         assert_eq!(id.len(), 16);
         assert!(id.starts_with("2bb80d53"));
     }

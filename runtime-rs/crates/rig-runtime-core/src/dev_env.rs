@@ -365,9 +365,7 @@ fn evaluate_in_session(
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), RigError> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)
-        .and_then(|()| std::fs::rename(&tmp, path))
+    rig_core::core::atomic::write(path, bytes)
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
 }
 

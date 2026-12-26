@@ -107,7 +107,7 @@ impl BlobStore {
         let descriptor = Descriptor::of(media_type, bytes);
         let path = self.blob_path(&descriptor.digest);
         if !path.is_file() {
-            write_atomic(&path, |file| io::Write::write_all(file, bytes))?;
+            crate::core::atomic::write(&path, bytes)?;
         }
         Ok(descriptor)
     }
@@ -148,9 +148,7 @@ impl BlobStore {
             size: encoded.size,
             diff_id: encoded.diff_id.clone(),
         };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
+        crate::core::atomic::write(&entry, serde_json::to_vec(&cached).expect("json"))?;
         Ok(encoded)
     }
 
@@ -192,9 +190,7 @@ impl BlobStore {
             size: encoded.size,
             diff_id: encoded.diff_id.clone(),
         };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
+        crate::core::atomic::write(&entry, serde_json::to_vec(&cached).expect("json"))?;
         Ok(encoded)
     }
 
@@ -226,25 +222,6 @@ impl BlobStore {
         fs::rename(&staging, &blob)?;
         Ok(encoded)
     }
-}
-
-fn write_atomic(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
-    let parent = path.parent().expect("blob path has a parent");
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        write(&mut file)?;
-        file.sync_all()?;
-    }
-    fs::rename(tmp, path)
 }
 
 /// Where a store path's files are: under `real_root` for a chroot store

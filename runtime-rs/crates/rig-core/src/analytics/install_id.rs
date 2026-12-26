@@ -5,7 +5,6 @@
 //! read-only data directory must never prevent rig from running.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -50,18 +49,7 @@ fn load_with(path: &Path, print: bool) -> String {
 }
 
 fn write_install_id(path: &Path, value: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    writeln!(file, "{value}")
+    crate::core::atomic::write_private(path, format!("{value}\n"))
 }
 
 /// The four-line first-run notice, in order.
