@@ -1,4 +1,4 @@
-{ lib, layers ? { }, ... }:
+{ layers ? { }, ... }:
 let
   ref = name: layers.${name} or { inherit name; };
 in

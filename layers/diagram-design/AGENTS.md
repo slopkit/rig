@@ -1,0 +1,1 @@
+Draw diagrams with the `diagram-design` skill and run its checks (the `check` tool of the `diagram-design` MCP server, or `self_check.py` and `verify_geometry.py`) until they report no problems before handing a file over; in an unattended session, take the default skin without asking and say so.

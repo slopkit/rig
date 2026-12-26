@@ -1,6 +1,6 @@
 # Claude Code harness — project skills + settings.json hooks from native entities.
 { lib }:
-{ agent, skills, hooks, models }:
+{ hooks, ... }:
 let
   # Portable hook id → Claude Code hook event name.
   claudeEvent = {

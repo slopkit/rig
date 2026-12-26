@@ -1,6 +1,6 @@
 {
   description = "rig layer: unix-tools — general Unix CLI utilities";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

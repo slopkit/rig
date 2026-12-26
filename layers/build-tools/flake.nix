@@ -1,6 +1,6 @@
 {
   description = "rig layer: build-tools — make, gcc, pkg-config, shellcheck, shfmt";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

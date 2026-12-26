@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ lib, ... }:
 { self, rig, nixpkgs, ... }@args:
 let
   root = if builtins.isAttrs self && self ? outPath then self.outPath else self;

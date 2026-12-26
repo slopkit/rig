@@ -1,5 +1,5 @@
 # Git layer — shared VCS tooling for forge layers.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 {
     description = "Git CLI and base VCS conventions.";
   compose = [ layers.base ];

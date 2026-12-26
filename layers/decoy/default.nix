@@ -1,7 +1,7 @@
 # Layer: the `decoy` CLI (DNS server and HTTP(S) proxy that answers
 # third-party traffic with Rules) and its Handler SDK. Fetched from its GitLab
 # repo at a pinned revision; bump decoyRev when decoy changes.
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   # The decoy 0.1.0 release (tag 0.1.0 on main).
   decoyRev = "af596a1000d78f0c7448332ee36f1053f772db4e";
