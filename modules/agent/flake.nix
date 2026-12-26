@@ -186,6 +186,16 @@
             };
             agentModule = import ../../agents/ponytail-demo/default.nix;
           };
+          # The shipped diagram-design demo, built by the engine from its own layers.
+          diagramDesignMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              "diagram-design" = import ../../layers/diagram-design/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+            };
+            agentModule = import ../../agents/diagram-design-demo/default.nix;
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -638,6 +648,67 @@
               grep -A1 '^<!-- rig:layer:ponytail -->' "$mat/AGENTS.md" | grep -q '`ponytail` skill at `full` level.*`ponytail-review`'
               grep -q '^OpenRouter is a model provider' "$mat/AGENTS.md"
               jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+              touch "$out"
+            '';
+          # What the home holds and that the skill's scripts run in it, not
+          # what upstream wrote: the pinned skill, the five command files from
+          # the same tree under both harness directories, the AGENTS.md line,
+          # and the packaged python3 importing Playwright. Then, with only the
+          # session's secret defaults and no network (so no Google Fonts), the
+          # skill's self-check passes and its exporter writes a PNG from a
+          # writable copy of the upstream example.
+          diagram-design-layer = pkgs.runCommand "rig-diagram-design-layer"
+            { mat = diagramDesignMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              skill="$mat/skills/diagram-design"
+              test -f "$skill/SKILL.md"
+              test -d "$skill/references" && test -d "$skill/scripts" && test -d "$skill/assets"
+              jq -e '.repo == "cathrynlavery/diagram-design" and .skill == "diagram-design"
+                and .rev == "aadb0331b392a43329d6bae45f5976e22a519a24"
+                and .hash == "sha256-rWbYda9aQUssgVOplubY/MIyKg6yhypVV5dS2iOspgA="' \
+                "$skill/skill-ref.json" >/dev/null
+              for dir in .claude/commands .opencode/command; do
+                for name in export-diagram import-mermaid import-drawio import-excalidraw import-plantuml; do
+                  cmd="$mat/$dir/$name.md"
+                  test -f "$cmd"
+                  case "$(readlink -f "$cmd")" in
+                    /nix/store/*-source/commands/"$name".md) ;;
+                    *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                  esac
+                done
+                test "$(ls "$mat/$dir" | wc -l)" = 5
+              done
+              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                = '<!-- rig:layer:diagram-design --> <!-- rig:layer:openrouter --> '
+              grep -A1 '^<!-- rig:layer:diagram-design -->' "$mat/AGENTS.md" | grep -q '`diagram-design` skill.*checks.*default skin'
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+
+              # A session with no env set: both Playwright variables come from
+              # their non-required defaults, and nothing else is required.
+              spec="$mat/secrets/diagram-design.secretspec.toml"
+              test "$(grep -c '^PLAYWRIGHT_[A-Z_]* = .*required = false, default = ' "$spec")" = 4
+              test "$(grep -c 'required = true' "$spec")" = 0
+              python3="$mat/packages/bin/python3"
+              eval "$("$python3" -I -c '
+              import shlex, sys, tomllib
+              for k, v in tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"].items():
+                  print("export %s=%s" % (k, shlex.quote(v["default"])))
+              ' "$spec")"
+              test -d "$PLAYWRIGHT_BROWSERS_PATH"
+              test "$PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS" = true
+              "$python3" -c 'import playwright.sync_api'
+
+              # Chromium wants a writable HOME and TMPDIR; the exporter writes
+              # beside its source, so work on a writable copy.
+              export HOME="$TMPDIR/home" TMPDIR="$TMPDIR/tmp"
+              mkdir -p "$HOME" "$TMPDIR"
+              cp -rL "$skill" "$HOME/diagram-design"
+              chmod -R u+w "$HOME/diagram-design"
+              cd "$HOME/diagram-design"
+              "$python3" scripts/self_check.py assets/example-architecture.html
+              "$python3" scripts/export_png.py assets/example-architecture.html "$HOME/architecture.png"
+              test -s "$HOME/architecture.png"
+              echo "exported $HOME/architecture.png ($(wc -c < "$HOME/architecture.png") bytes) with HOME=$HOME TMPDIR=$TMPDIR"
               touch "$out"
             '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
