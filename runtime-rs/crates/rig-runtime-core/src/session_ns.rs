@@ -829,37 +829,6 @@ fn chown_entry(base: &Path, path: &Path, identity: Identity) -> std::io::Result<
     chown_fd(&fd, &stat, identity)
 }
 
-/// The names in the directory `dir` (not `.` and `..`).
-fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
-    // SAFETY: dup of an open descriptor; fdopendir takes the copy and
-    // closedir closes it; readdir's entries are read before the next call.
-    unsafe {
-        let copy = libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
-        if copy < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let stream = libc::fdopendir(copy);
-        if stream.is_null() {
-            let e = std::io::Error::last_os_error();
-            libc::close(copy);
-            return Err(e);
-        }
-        let mut names = Vec::new();
-        loop {
-            let entry = libc::readdir(stream);
-            if entry.is_null() {
-                break;
-            }
-            let name = CStr::from_ptr((*entry).d_name.as_ptr());
-            if name != c"." && name != c".." {
-                names.push(name.to_owned());
-            }
-        }
-        libc::closedir(stream);
-        Ok(names)
-    }
-}
-
 /// Chown every entry under `root` that the identity does not own yet. Works on
 /// descriptors only: each entry is opened `O_PATH | O_NOFOLLOW` relative to its
 /// parent's descriptor, checked, and chowned through that descriptor, and a
@@ -893,7 +862,7 @@ fn chown_tree_within(
     }
     let device = stat.st_dev;
     let dir = open_at(Some(&top), c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let names = list_dir(&dir)?;
+    let names = crate::beneath::list_dir_names(&dir)?;
     let mut stack: Vec<(OwnedFd, Vec<CString>)> = vec![(dir, names)];
     let mut too_deep = false;
     while let Some((dir, names)) = stack.last_mut() {
@@ -922,7 +891,7 @@ fn chown_tree_within(
             continue;
         }
         let sub = open_at(Some(&entry), c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let names = list_dir(&sub)?;
+        let names = crate::beneath::list_dir_names(&sub)?;
         stack.push((sub, names));
     }
     if too_deep {

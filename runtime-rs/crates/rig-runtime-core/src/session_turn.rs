@@ -142,13 +142,7 @@ impl SessionRegistry {
             context: None,
         };
         if let Err(err) = self.refuse_when_draining(&session, "prompt") {
-            return crate::harness_runner::HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: err.message,
-                transient: true,
-                ..Default::default()
-            };
+            return HarnessRunResult::failed(err.message, true);
         }
         let mut session = session;
         // `POST /v1/sessions` returns before the create finishes, so a prompt
@@ -161,49 +155,37 @@ impl SessionRegistry {
                 .await;
             match session.status {
                 SessionStatus::Failed => {
-                    return crate::harness_runner::HarnessRunResult {
-                        code: 1,
-                        stop_reason: "error".into(),
-                        output: session
+                    return HarnessRunResult::failed(
+                        session
                             .error
                             .clone()
                             .unwrap_or_else(|| "session creation failed".to_string()),
-                        ..Default::default()
-                    };
+                        false,
+                    );
                 }
                 SessionStatus::Creating => {
-                    return crate::harness_runner::HarnessRunResult {
-                        code: 1,
-                        stop_reason: "error".into(),
-                        output: "session is still starting; try again in a moment".to_string(),
-                        transient: true,
-                        ..Default::default()
-                    };
+                    return HarnessRunResult::failed(
+                        "session is still starting; try again in a moment",
+                        true,
+                    );
                 }
                 _ => {}
             }
         }
         if !self.ensure_session_runtime(&mut session).await {
-            return crate::harness_runner::HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: format!("session '{}' not found", session.id),
-                ..Default::default()
-            };
+            return HarnessRunResult::failed(format!("session '{}' not found", session.id), false);
         }
         // A create that failed before the session got a filesystem can never
         // run a turn. Report why the create failed; "has no filesystem" hides
         // the cause and reads like a runtime bug.
         if session.fs.is_none() && session.status == SessionStatus::Failed {
-            return crate::harness_runner::HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: session
+            return HarnessRunResult::failed(
+                session
                     .error
                     .clone()
                     .unwrap_or_else(|| "session creation failed".to_string()),
-                ..Default::default()
-            };
+                false,
+            );
         }
         // Drain an orphaned in-flight turn first so the conversation keeps its
         // admitted order and the old outcome is recorded.
@@ -389,13 +371,7 @@ pub(crate) async fn run_and_settle(
             let result =
                 run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update), turn)
                     .await
-                    .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                        code: 1,
-                        stop_reason: "error".into(),
-                        output: err.message,
-                        transient: true,
-                        ..Default::default()
-                    });
+                    .unwrap_or_else(|err| HarnessRunResult::failed(err.message, true));
             set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
             touch_last_active(&status_db, &session_for_run.id);
             result

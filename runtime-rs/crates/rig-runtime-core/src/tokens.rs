@@ -512,18 +512,7 @@ impl TokenStore {
     /// it (`rig on laptop`), for listing and revoking.
     pub fn mint_durable(&self, spec: TokenSpec, label: &str) -> Result<MintedToken, RigError> {
         let token = random_token();
-        let record = Token {
-            session_id: spec.session_id,
-            scopes: spec.scopes,
-            expires_at: if spec.ttl_ms == 0 {
-                0
-            } else {
-                now_millis() + spec.ttl_ms
-            },
-            opaque_id: Some(token_id(&token)),
-            manages: Vec::new(),
-            ..Token::default()
-        };
+        let record = new_token_record(&spec, &token);
         let id = durable_id(&token);
         let mut durable = self.durable.lock().expect("token store");
         durable.insert(
@@ -685,18 +674,7 @@ impl TokenStore {
     /// is measured from now.
     pub fn mint(&self, spec: TokenSpec) -> MintedToken {
         let token = random_token();
-        let record = Token {
-            session_id: spec.session_id,
-            scopes: spec.scopes,
-            expires_at: if spec.ttl_ms == 0 {
-                0
-            } else {
-                now_millis() + spec.ttl_ms
-            },
-            opaque_id: Some(token_id(&token)),
-            manages: Vec::new(),
-            ..Token::default()
-        };
+        let record = new_token_record(&spec, &token);
         self.entries.lock().expect("token store").insert(
             token.clone(),
             Entry {
@@ -1091,6 +1069,23 @@ fn random_token() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+/// The record a newly minted opaque token is stored under: its spec's session
+/// and scopes, expiry from its TTL, and the id derived from its secret.
+fn new_token_record(spec: &TokenSpec, token: &str) -> Token {
+    Token {
+        session_id: spec.session_id.clone(),
+        scopes: spec.scopes.clone(),
+        expires_at: if spec.ttl_ms == 0 {
+            0
+        } else {
+            now_millis() + spec.ttl_ms
+        },
+        opaque_id: Some(token_id(token)),
+        manages: Vec::new(),
+        ..Token::default()
+    }
 }
 
 #[cfg(test)]
