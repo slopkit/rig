@@ -72,7 +72,6 @@
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/node/flake.nix"; digest = "5d49ce4dc494a0f32e08c537650030be22edb450880f8af54cf3da38a8f937cd"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/opencode/default.nix"; digest = "951341f0347487c3e42cd348bd7034bfdf655ffce49c96963314bfc079fb5a5e"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/opencode/flake.nix"; digest = "9ed038d7aeafc0758ba0553b99bdf63beb3ab588cc6c8dc82f6ac12ee0a198cc"; }
-    { policy = "deadnix/unused-lambda-pattern"; subject = "layers/openrouter/default.nix"; digest = "fae123bf3b4fa6b8c120dfb5e7edcc312f7a75859c18ae542b5806d5a28fb6ab"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/openrouter/flake.nix"; digest = "0acc4c59a7ad4579462db0f53dbb7d10b831b0c1ee64c1f3b00466d112e27418"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/python/default.nix"; digest = "e19d3b8a3e47c69449f50faa695fd2f28e27018f220b519b4a52387cc07312b1"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/python/flake.nix"; digest = "b4f92034cb239a2f6bc2c05e3be5edfac07b5a14ae2d6939609d3551b9e9ea52"; }
@@ -148,7 +147,6 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/kubernetes/default.nix"; digest = "db6d539c6e69f079ceec8ba5cbec7a5dcb415e2a72692ae60b8512faaf4bbd2e"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/node/default.nix"; digest = "871e71ab1de9a2fbea1578698a3effe0d47ee051df5973d2e4b17050e6623722"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/opencode/default.nix"; digest = "eafec699763ac1a8bb5326c8bb66d741bdb51c36c6226de4997a2acd8b57f916"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/openrouter/default.nix"; digest = "f5f14ef911bcbcf9b267d50cbef2ae50b3b27b2bc69a216f7da0aeee72ea475b"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/python/default.nix"; digest = "cbf4891f1ccaf3916545fa1c2812a37fb9e70a64dfbc2094e9d2fce842702df7"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/rust/default.nix"; digest = "262b68860454132390452e1ee0854d394e9be088c0f95233a7edb32d13bb7405"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/secret-guard/default.nix"; digest = "a67df24b0659fb4cbcf2a83f20810f54e108198b3674be7b4d2a9b26d526c8d8"; }

@@ -174,6 +174,21 @@
               agent.compose = [ layers.worktrunk layers.opencode ];
             };
           };
+          nodeLayerModule = import ../../layers/node/default.nix;
+          nodeLayer = nodeLayerModule { inherit lib pkgs; };
+          # The marketing-skills layer composes node itself; the agent names
+          # only the layer, so this also proves its compose edge.
+          marketingSkillsMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              node = nodeLayerModule;
+              "marketing-skills" = import ../../layers/marketing-skills/default.nix;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "marketing-skills-smoke";
+              agent.compose = [ layers."marketing-skills" ];
+            };
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -663,6 +678,29 @@
               cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
               HOME="$mat" node plugin-hook-check.mjs
 
+              touch "$out"
+            '';
+          marketing-skills-layer = pkgs.runCommand "rig-marketing-skills-layer"
+            {
+              mat = marketingSkillsMat;
+              nativeBuildInputs = [ pkgs.jq pkgs.nodejs ];
+            }
+            ''
+              for skill in product-marketing copywriting copy-editing seo-audit ai-seo schema site-architecture launch; do
+                test -f "$mat/skills/$skill/SKILL.md"
+              done
+              test -f "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs"
+              grep -q '\.agents/product-marketing\.md' "$mat/AGENTS.md"
+              grep -q '`product-marketing` first' "$mat/AGENTS.md"
+              grep -q 'optional' "$mat/AGENTS.md"
+              # The layer adds no egress: the session allowlist is node's alone.
+              jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
+                '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
+                "$mat/sandbox.json" >/dev/null
+              # The crawler checks a local robots.txt fixture with no network.
+              printf 'User-agent: OAI-SearchBot\nDisallow: /\n' > robots.txt
+              node "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
+              grep -q 'OAI-SearchBot.*robots=disallowed' report.txt
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"
