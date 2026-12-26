@@ -18,7 +18,6 @@ pub mod jwt;
 pub mod lifecycle;
 pub mod log;
 pub mod sandbox;
-pub mod schemas;
 pub mod secret_guard;
 pub mod session;
 pub mod session_context;

@@ -1252,7 +1252,7 @@ pub fn session_work_is_resumable(session: &SessionRecord) -> bool {
 
 pub async fn run_session_harness(
     session: &SessionRecord,
-    work: Option<&crate::session::SessionWork>,
+    work: Option<&rig_core::session_wire::SessionWork>,
     on_update: Option<UpdateCallback>,
     turn: Option<TurnDelivery>,
 ) -> Result<HarnessRunResult, RigError> {
@@ -1535,7 +1535,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::session::SessionWork;
+    use rig_core::session_wire::SessionWork;
 
     #[test]
     fn resolves_harness_run_paths() {

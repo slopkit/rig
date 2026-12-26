@@ -459,7 +459,7 @@ async fn create_from_form(
         name,
         agent,
         backend: "nix".to_string(),
-        work: (!prompt.is_empty()).then_some(rig_runtime_core::session::SessionWork {
+        work: (!prompt.is_empty()).then_some(rig_core::session_wire::SessionWork {
             prompt: Some(prompt),
             context: None,
         }),
@@ -538,7 +538,7 @@ async fn prompt(
         .registry
         .enqueue_turn(
             session.clone(),
-            rig_runtime_core::session::SessionWork {
+            rig_core::session_wire::SessionWork {
                 prompt: Some(prompt),
                 context: None,
             },

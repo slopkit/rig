@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bwrap::nix_store_source;
 use crate::log::runtime_log;
-use crate::schemas::WorkdirSpec;
+use rig_core::session_wire::WorkdirSpec;
 
 #[derive(Debug, Clone)]
 pub struct SessionFsLayout {

@@ -12,8 +12,8 @@ use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::BUILD_INFO;
 use crate::runtime::endpoint::{self, RuntimeEndpoint};
-use crate::runtime::session::WorkdirSpec;
 use crate::runtime::supervisor;
+use rig_core::session_wire::WorkdirSpec;
 
 pub fn run(
     out: &Output,
@@ -313,7 +313,7 @@ mod tests {
             workdir_from_flag(Some("clone:https://git.example/app#main"), Some(0)).expect("clone"),
             Some(WorkdirSpec::Clone {
                 url: "https://git.example/app".to_string(),
-                r#ref: Some("main".to_string()),
+                git_ref: Some("main".to_string()),
                 depth: Some(0),
             })
         );

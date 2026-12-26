@@ -17,8 +17,8 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
-use rig_runtime_core::schemas::parse_workdir_spec;
-use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use rig_core::session_wire::{parse_workdir_spec, SessionWork};
+use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
 use serde::Deserialize;
 use serde_json::json;
@@ -121,7 +121,7 @@ async fn create_session(
     let workdir = body.workdir.as_ref().and_then(parse_workdir_spec);
     if matches!(
         workdir,
-        Some(rig_runtime_core::schemas::WorkdirSpec::Host { .. })
+        Some(rig_core::session_wire::WorkdirSpec::Host { .. })
     ) {
         let administrative = caller.as_ref().is_none_or(Token::is_administrative);
         if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
@@ -533,7 +533,8 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
 #[cfg(test)]
 mod manager_view_tests {
     use super::view_for;
-    use rig_runtime_core::session::{SessionRecord, SessionWork};
+    use rig_core::session_wire::SessionWork;
+    use rig_runtime_core::session::SessionRecord;
     use rig_runtime_core::tokens::Token;
     use serde_json::json;
 
@@ -1278,5 +1279,583 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+/// Characterization pins for today's session wire JSON. Each test drives the
+/// assembled router or the body parser, so a serde or key change fails here
+/// before a later task moves any of these shapes.
+#[cfg(test)]
+mod wire_pins {
+    use super::{view_for, CreateSessionBody};
+    use crate::test_support::{call, call_raw, get, post, tempdir, test_state};
+    use axum::http::StatusCode;
+    use rig_runtime_core::session::SessionRecord;
+    use rig_runtime_core::store::SessionStore;
+    use rig_runtime_core::tokens::Token;
+    use serde_json::json;
+
+    fn upsert_record(dir: &std::path::Path, record: &SessionRecord) {
+        let store = SessionStore::open(dir).expect("store");
+        store.upsert(record).expect("upsert");
+    }
+
+    /// Deserialize a fixture and check that only the fixture's intended
+    /// flattened keys land in `SessionRecord::extra`. A renamed or removed
+    /// named field would otherwise fall into `extra` and serialize back under
+    /// its old key, hiding the change from the equality pin.
+    fn parse_record(expected: &serde_json::Value, flattened: &[&str]) -> SessionRecord {
+        let record: SessionRecord = serde_json::from_value(expected.clone()).expect("fixture");
+        let mut keys: Vec<String> = record.extra.keys().cloned().collect();
+        keys.sort();
+        let mut want: Vec<String> = flattened.iter().map(|key| key.to_string()).collect();
+        want.sort();
+        assert_eq!(
+            keys, want,
+            "unexpected keys in SessionRecord::extra for {expected}; a named field may have moved"
+        );
+        record
+    }
+
+    #[tokio::test]
+    async fn session_response_and_list_envelope_json_is_pinned() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let minimal = json!({
+            "id": "s-min",
+            "agent": "echo",
+            "backend": "nix",
+            "status": "idle",
+            "createdAt": "2026-12-01T00:00:00.000Z"
+        });
+        let full = json!({
+            "id": "s-full",
+            "name": "full",
+            "agent": "echo",
+            "backend": "nix",
+            "status": "running",
+            "createdAt": "2026-12-01T00:00:01.000Z",
+            "progress": "halfway",
+            "work": {"prompt": "do it", "context": {"mr": 7}},
+            "tokenJti": "jti-1",
+            "creatorToken": "tok-1",
+            "handedTo": ["tok-2"],
+            "triggerKey": "echo:gitlab:route",
+            "homeTokenJti": "jti-home",
+            "workdir": {
+                "kind": "clone",
+                "url": "https://gitlab.com/a/b.git",
+                "ref": "main",
+                "depth": 12
+            },
+            "attachUrl": "/v1/sessions/s-full/attach",
+            "acpUrl": "/v1/sessions/s-full/acp",
+            "webUrl": "/sessions/full",
+            "avatarUrl": "https://example.invalid/avatar.png",
+            "error": "boom",
+            "sandbox": {
+                "mode": "enforce",
+                "backend": "bwrap",
+                "policyPath": "/data/policies/s-full.json",
+                "policy": {"fs": {"write": ["/work"]}},
+                "gaps": ["net"]
+            },
+            "fs": {
+                "homeDir": "/data/sessions/s-full/home",
+                "workdirHostPath": "/data/workdirs/full",
+                "guestWorkdir": "/home/dev/project",
+                "rootStorePath": "/data/sessions/s-full/root",
+                "nixUpper": "/data/sessions/s-full/nix/upper",
+                "nixWork": "/data/sessions/s-full/nix/work",
+                "nixState": "/data/sessions/s-full/nix/state",
+                "nixBin": "/nix/store/nix-1/bin",
+                "materializePath": "/data/materialize/full"
+            },
+            "pendingTurn": {
+                "key": "turn-1",
+                "work": {"prompt": "hello", "context": {"conversationId": "c1"}},
+                "receipt": {"submissionId": "sub-1"},
+                "started": true,
+                "cursor": {"batch": 7, "index": 2}
+            },
+            "lastActiveAt": "2026-12-01T00:01:00.000Z",
+            "stoppedAt": "2026-12-01T00:02:00.000Z",
+            "archivedAt": "2026-12-01T00:03:00.000Z",
+            "recycledAt": "2026-12-01T00:04:00.000Z",
+            "lifecycle": {
+                "idleTimeoutMs": 900000,
+                "recycleAfterMs": 82800000,
+                "keepPaths": ["~/.cache/echo"],
+                "persistentHome": true
+            },
+            "workspace": "/home/dev/project",
+            "imageDigest": "sha256:abc",
+            "acp": {
+                "selectable": true,
+                "innerModel": "model-a",
+                "guestWorkdir": "/home/dev/other"
+            },
+            "title": "flattened extra",
+            "custom": {"nested": [1, 2, 3]}
+        });
+        for expected in [&minimal, &full] {
+            let flattened: &[&str] = if expected["id"] == "s-min" {
+                &[]
+            } else {
+                &["title", "custom"]
+            };
+            upsert_record(dir.path(), &parse_record(expected, flattened));
+        }
+
+        for expected in [&minimal, &full] {
+            let id = expected["id"].as_str().unwrap();
+            let (status, body) = call(
+                state.clone(),
+                get(&format!("/v1/sessions/{id}"), Some("global-token")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(&body, expected, "single session response for {id}");
+        }
+
+        let (status, body) = call(state.clone(), get("/v1/sessions", Some("global-token"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"sessions": [minimal, full]}));
+    }
+
+    #[tokio::test]
+    async fn session_response_never_carries_secret_fields() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let expected = json!({
+            "id": "s-secret",
+            "name": "secret",
+            "agent": "echo",
+            "backend": "nix",
+            "status": "idle",
+            "createdAt": "2026-12-01T00:00:00.000Z"
+        });
+        let mut record = parse_record(&expected, &[]);
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-env-secret".into());
+        record.env_sealed = Some("env-sealed-secret".into());
+        record
+            .bag
+            .insert("GITHUB_TOKEN".into(), "ghp-bag-secret".into());
+        record.bag_sealed = Some("bag-sealed-secret".into());
+        record.home_token = Some("home-token-secret".into());
+        record.home_token_sealed = Some("home-token-sealed-secret".into());
+
+        let direct = serde_json::to_value(&record).unwrap();
+        for key in [
+            "env",
+            "envSealed",
+            "bag",
+            "bagSealed",
+            "homeToken",
+            "homeTokenSealed",
+        ] {
+            assert!(direct.get(key).is_none(), "{key} serialized: {direct}");
+        }
+        for secret in [
+            "glpat-env-secret",
+            "env-sealed-secret",
+            "ghp-bag-secret",
+            "bag-sealed-secret",
+            "home-token-secret",
+            "home-token-sealed-secret",
+        ] {
+            assert!(!direct.to_string().contains(secret), "{secret} serialized");
+        }
+
+        upsert_record(dir.path(), &record);
+        let (status, body) = call(
+            state.clone(),
+            get("/v1/sessions/s-secret", Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, expected);
+        for key in [
+            "env",
+            "envSealed",
+            "bag",
+            "bagSealed",
+            "homeToken",
+            "homeTokenSealed",
+        ] {
+            assert!(body.get(key).is_none(), "{key} leaked: {body}");
+        }
+        for secret in [
+            "glpat-env-secret",
+            "env-sealed-secret",
+            "ghp-bag-secret",
+            "bag-sealed-secret",
+            "home-token-secret",
+            "home-token-sealed-secret",
+        ] {
+            assert!(!body.to_string().contains(secret), "{secret} leaked");
+        }
+
+        let (_, list) = call(state, get("/v1/sessions", Some("global-token"))).await;
+        assert_eq!(list, json!({"sessions": [expected]}));
+    }
+
+    #[test]
+    fn manager_redacted_session_shape_is_pinned() {
+        let visible = json!({
+            "id": "s1",
+            "name": "acme",
+            "agent": "a",
+            "backend": "nix",
+            "status": "idle",
+            "createdAt": "t",
+            "creatorToken": "abc"
+        });
+        let full = json!({
+            "id": "s1",
+            "name": "acme",
+            "agent": "a",
+            "backend": "nix",
+            "status": "idle",
+            "createdAt": "t",
+            "creatorToken": "abc",
+            "progress": "the private diff",
+            "work": {"prompt": "the private prompt", "context": {"mr": "secret context"}},
+            "pendingTurn": {
+                "key": "turn-1",
+                "work": {"prompt": "the private prompt"}
+            },
+            "title": "private title"
+        });
+        let record = parse_record(&full, &["title"]);
+        let manager = Token {
+            manages: vec!["token:abc".into()],
+            ..Token::default()
+        };
+        assert_eq!(
+            serde_json::to_value(view_for(Some(&manager), record.clone())).unwrap(),
+            visible
+        );
+        assert_eq!(
+            serde_json::to_value(view_for(None, record.clone())).unwrap(),
+            full
+        );
+        assert_eq!(
+            serde_json::to_value(view_for(Some(&Token::administrative()), record)).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn create_body_parser_reads_every_today_field_and_each_workdir_kind() {
+        for workdir in [
+            json!({"kind": "host", "path": "/host/project"}),
+            json!({
+                "kind": "clone",
+                "url": "https://gitlab.com/a/b.git",
+                "ref": "main",
+                "depth": 12
+            }),
+            json!({"kind": "persistent", "name": "notes"}),
+        ] {
+            let raw = json!({
+                "name": "s1",
+                "agent": "echo",
+                "backend": "nix",
+                "work": {"prompt": "do it", "context": {"mr": 7}},
+                "workdir": workdir,
+                "guestWorkdir": "/home/dev/project",
+                "env": {"GITLAB_TOKEN": "glpat-secret"},
+                "workspace": "/home/dev/project",
+                "pull": "always"
+            });
+            let body: CreateSessionBody = serde_json::from_value(raw).unwrap();
+            assert_eq!(body.name.as_deref(), Some("s1"));
+            assert_eq!(body.agent, "echo");
+            assert_eq!(body.backend.as_deref(), Some("nix"));
+            assert_eq!(
+                serde_json::to_value(&body.work).unwrap(),
+                json!({"prompt": "do it", "context": {"mr": 7}})
+            );
+            assert_eq!(body.workdir, Some(workdir));
+            assert_eq!(body.guest_workdir.as_deref(), Some("/home/dev/project"));
+            assert_eq!(body.env.as_ref().unwrap()["GITLAB_TOKEN"], "glpat-secret");
+            assert_eq!(body.workspace.as_deref(), Some("/home/dev/project"));
+            assert_eq!(serde_json::to_value(body.pull).unwrap(), json!("always"));
+        }
+    }
+
+    #[tokio::test]
+    async fn create_route_turns_each_workdir_kind_and_body_field_into_the_session() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        for (name, workdir) in [
+            ("host", json!({"kind": "host", "path": "/host/project"})),
+            (
+                "clone",
+                json!({
+                    "kind": "clone",
+                    "url": "https://gitlab.com/a/b.git",
+                    "ref": "main",
+                    "depth": 12
+                }),
+            ),
+            ("persistent", json!({"kind": "persistent", "name": "notes"})),
+        ] {
+            let raw = json!({
+                "name": name,
+                "agent": "echo",
+                "backend": "nix",
+                "work": {"prompt": "do it", "context": {"mr": 7}},
+                "workdir": workdir,
+                "guestWorkdir": "/home/dev/project",
+                "env": {"GITLAB_TOKEN": "glpat-secret"},
+                "workspace": "/home/dev/project",
+                "pull": "always"
+            });
+            let (status, created) = call(
+                state.clone(),
+                post("/v1/sessions", Some("global-token"), &raw.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            let keys: std::collections::BTreeSet<&str> = created
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    "agent",
+                    "backend",
+                    "createdAt",
+                    "id",
+                    "name",
+                    "status",
+                    "work",
+                    "workdir",
+                    "workspace"
+                ]
+                .into_iter()
+                .collect(),
+                "{created}"
+            );
+            assert_eq!(created["name"], json!(name));
+            assert_eq!(created["agent"], json!("echo"));
+            assert_eq!(created["backend"], json!("nix"));
+            assert_eq!(created["status"], json!("creating"));
+            assert_eq!(
+                created["work"],
+                json!({"prompt": "do it", "context": {"mr": 7}})
+            );
+            assert_eq!(created["workdir"], workdir);
+            assert_eq!(created["workspace"], json!("/home/dev/project"));
+            assert!(!created.to_string().contains("glpat-secret"));
+
+            let id = created["id"].as_str().unwrap();
+            let record = state.registry.get(id).unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(&record.work).unwrap(),
+                json!({"prompt": "do it", "context": {"mr": 7}})
+            );
+            assert_eq!(serde_json::to_value(&record.workdir).unwrap(), workdir);
+            assert_eq!(
+                record.env.get("GITLAB_TOKEN").map(String::as_str),
+                Some("glpat-secret")
+            );
+            assert_eq!(record.workspace.as_deref(), Some("/home/dev/project"));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_workdir_still_answers_201_with_no_workdir() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        for (name, workdir) in [
+            ("bad-kind", json!({"kind": "nope"})),
+            (
+                "bad-field",
+                json!({"kind": "host", "path": "/x", "extra": 1}),
+            ),
+        ] {
+            let raw = json!({
+                "name": name,
+                "agent": "echo",
+                "workdir": workdir
+            });
+            let (status, created) = call(
+                state.clone(),
+                post("/v1/sessions", Some("global-token"), &raw.to_string()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            assert!(
+                created.get("workdir").is_none(),
+                "a refused workdir is dropped from the response: {created}"
+            );
+            let id = created["id"].as_str().unwrap();
+            let record = state.registry.get(id).unwrap().unwrap();
+            assert!(
+                record.workdir.is_none(),
+                "the stored row carries no workdir; a real backend create is not reached here"
+            );
+        }
+    }
+
+    fn seed_attach_session(
+        dir: &std::path::Path,
+        id: &str,
+        name: Option<&str>,
+        status: &str,
+        tty: bool,
+    ) {
+        let home = dir.join("sessions").join(id).join("home");
+        let workdir = dir.join("sessions").join(id).join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        if tty {
+            std::fs::write(
+                home.join("runtime.json"),
+                json!({"tty": {"command": ["bash", "-l"]}}).to_string(),
+            )
+            .unwrap();
+        }
+        let mut raw = json!({
+            "id": id,
+            "agent": "echo",
+            "backend": "nix",
+            "status": status,
+            "createdAt": "2026-12-01T00:00:00.000Z",
+            "fs": {
+                "homeDir": home.to_string_lossy().into_owned(),
+                "workdirHostPath": workdir.to_string_lossy().into_owned(),
+                "guestWorkdir": rig_runtime_core::bwrap::GUEST_WORKDIR,
+                "rootStorePath": "/nix/store/does-not-exist"
+            }
+        });
+        if let Some(name) = name {
+            raw["name"] = json!(name);
+        }
+        let record: SessionRecord = serde_json::from_value(raw).unwrap();
+        upsert_record(dir, &record);
+    }
+
+    #[tokio::test]
+    async fn attach_and_shell_bodies_are_pinned() {
+        // Live session with a tty and a name.
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = "s-attach-tty";
+        seed_attach_session(dir.path(), id, Some("attach-named"), "idle", true);
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/attach"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "mode": "tty",
+                "status": "idle",
+                "sessionId": id,
+                "name": "attach-named",
+                "websocketPath": format!("/v1/sessions/{id}/attach/ws"),
+                "live": true,
+                "note": "no agent process",
+                "tty": format!("/v1/sessions/{id}/tty/ws")
+            })
+        );
+        // The shell route always sends a null tty and note.
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/shell"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "mode": "tty",
+                "status": "idle",
+                "sessionId": id,
+                "name": "attach-named",
+                "websocketPath": format!("/v1/sessions/{id}/shell/ws"),
+                "live": true,
+                "note": null,
+                "tty": null
+            })
+        );
+
+        // Live session with no tty and no name.
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = "s-attach-plain";
+        seed_attach_session(dir.path(), id, None, "idle", false);
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/attach"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "mode": "tty",
+                "status": "idle",
+                "sessionId": id,
+                "name": null,
+                "websocketPath": format!("/v1/sessions/{id}/attach/ws"),
+                "live": true,
+                "note": "no agent process",
+                "tty": null
+            })
+        );
+
+        // A suspended session is still live enough to answer 200, not 409.
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = "s-attach-suspended";
+        seed_attach_session(dir.path(), id, None, "suspended", false);
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/attach"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "mode": "tty",
+                "status": "suspended",
+                "sessionId": id,
+                "name": null,
+                "websocketPath": format!("/v1/sessions/{id}/attach/ws"),
+                "live": false,
+                "note": "no agent process",
+                "tty": null
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_and_shell_answer_409_plain_text_for_a_stopped_session() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = "s-stopped";
+        seed_attach_session(dir.path(), id, None, "stopped", false);
+        for route in ["attach", "shell"] {
+            let (status, body) = call_raw(
+                state.clone(),
+                get(&format!("/v1/sessions/{id}/{route}"), Some("global-token")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{route}: {body:?}");
+            assert_eq!(body, format!("session {id} is stopped"), "{route}");
+        }
     }
 }
