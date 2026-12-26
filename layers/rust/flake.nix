@@ -1,6 +1,6 @@
 {
   description = "rig layer: rust — Rust toolchain";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

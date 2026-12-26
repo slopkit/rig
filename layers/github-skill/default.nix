@@ -1,5 +1,5 @@
 # Example layer: GitHub skill pinned by rev + sha256 (Nix fetchFromGitHub).
-{ lib, ... }:
+{ ... }:
 {
 
     description = "Pinned GitHub skill via pkgs.fetchFromGitHub (rev + sha256).";

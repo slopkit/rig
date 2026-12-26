@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
     description = "Kubernetes CLI tooling: kubectl, helm, kustomize, k9s.";
 

@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
     description = "Build toolchain and linters: GNU make, gcc, pkg-config, shellcheck, shfmt.";
 

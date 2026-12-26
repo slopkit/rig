@@ -1,5 +1,5 @@
 # GitLab layer — skill, MCP, secrets, sandbox, depends on git.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 {
     description = "GitLab forge integration: workflow skill, MCP server, and GITLAB_* secrets.";
   compose = [ layers.git ];

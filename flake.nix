@@ -1,7 +1,7 @@
 {
   description = "SlopKit Rig monorepo";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  outputs = { self, nixpkgs }:
+  outputs = { nixpkgs, ... }:
     let
       engine = (import ./modules/agent/flake.nix).outputs { self = ./modules/agent; inherit nixpkgs; };
       bundledRig = engine // {
@@ -246,6 +246,124 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # Ponytail is skills, one AGENTS.md line and command files: it grants
+          # nothing, and only its demo composes it. The demo's model is set on
+          # the agent, so openrouter's other agents keep theirs. Then OpenCode
+          # in the demo's home, offline, offers each command with its command
+          # file's description: a skill of the same name would carry its own.
+          bundled-ponytail-layer =
+            let
+              ponytail = workspace.rig.layers.ponytail;
+              skillNames = [ "ponytail" "ponytail-review" "ponytail-audit" "ponytail-debt" ];
+              composers = builtins.filter
+                (n: builtins.elem "ponytail" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              onFreeModel = builtins.filter
+                (n: catalog.agents.${n}.models.default == "openrouter/z-ai/glm-5.3:free")
+                (builtins.attrNames catalog.agents);
+            in
+            pkgs.runCommand "rig-bundled-ponytail-layer"
+              {
+                agent = workspace.packages.${system}.agents-ponytail-demo;
+                nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," ponytail.compose}" = git
+                test '${builtins.toJSON (map (s: s.name) ponytail.skills)}' = '${builtins.toJSON skillNames}'
+                test "${builtins.toJSON (builtins.all (s: s.skill == s.name && s.repo == "DietrichGebert/ponytail"
+                  && s.rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  && s.hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8=") ponytail.skills)}" = true
+                test '${builtins.toJSON { inherit (ponytail) packages hooks mcp secrets services tools privileged; }}' \
+                  = '{"hooks":[],"mcp":{},"packages":[],"privileged":[],"secrets":{},"services":{},"tools":{}}'
+                test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
+                test "${builtins.concatStringsSep "," composers}" = ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = diagram-design-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
+                test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
+                test ! -e "$agent/.claude/commands"
+
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                cp -a "$agent/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+                export PATH="$agent/packages/bin:$PATH" OPENROUTER_API_KEY=sk-fake
+                cd "$HOME"
+                python3 -I ${./tests/opencode/acp-commands.py} .opencode/command ${builtins.concatStringsSep " " skillNames}
+                touch "$out"
+              '';
+          # Diagram-design declares its own Python, one pinned skill, the MCP
+          # server from the same tree and the two Google Fonts hosts, and only
+          # its demo composes it. Then the MCP entry, run as mcp.json says,
+          # answers tools/list; and the store paths the config text names (the
+          # browsers default, the MCP args' tree) are in the closure of the
+          # root a remote runtime copies, not only on the build host.
+          bundled-diagram-design-layer =
+            let
+              dd = workspace.rig.layers.diagram-design;
+              skill = builtins.head dd.skills;
+              server = dd.mcp.diagram-design;
+              composers = builtins.filter
+                (n: builtins.elem "diagram-design" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              root = workspace.packages.${system}.agents-diagram-design-demo-root;
+            in
+            pkgs.runCommand "rig-bundled-diagram-design-layer"
+              {
+                agent = workspace.packages.${system}.agents-diagram-design-demo;
+                closure = pkgs.closureInfo { rootPaths = [ root ]; };
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                test "${toString (builtins.length dd.packages)}" -gt 0
+                test "${toString (builtins.length dd.skills)}" = 1
+                test '${builtins.toJSON { inherit (skill) name repo rev hash; skill = skill.skill; }}' \
+                  = '{"hash":"sha256-rWbYda9aQUssgVOplubY/MIyKg6yhypVV5dS2iOspgA=","name":"diagram-design","repo":"cathrynlavery/diagram-design","rev":"aadb0331b392a43329d6bae45f5976e22a519a24","skill":"diagram-design"}'
+                test '${builtins.toJSON (builtins.attrNames dd.mcp)}' = '["diagram-design"]'
+                case "${builtins.concatStringsSep " " server.args}" in
+                  /nix/store/*-source/skills/diagram-design/scripts/mcp_server.py) ;;
+                  *) echo "unexpected MCP args: ${builtins.concatStringsSep " " server.args}" >&2; exit 1 ;;
+                esac
+                test '${builtins.toJSON (builtins.attrNames dd.secrets)}' \
+                  = '["PLAYWRIGHT_BROWSERS_PATH","PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"]'
+                test "${builtins.toJSON (builtins.any (s: s.required) (builtins.attrValues dd.secrets))}" = false
+                test '${builtins.toJSON dd.sandbox}' \
+                  = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[{"domain":"fonts.googleapis.com"},{"domain":"fonts.gstatic.com"}],"networkDeny":[]}'
+                test "${builtins.concatStringsSep "," composers}" = diagram-design-demo
+                test "${builtins.concatStringsSep "," catalog.agents.diagram-design-demo.compose}" = "base,diagram-design,opencode,openrouter"
+                test "${catalog.agents.diagram-design-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+
+                # tools/list on the entry the runtime starts, offline.
+                command=$(jq -r '.mcpServers."diagram-design".command' "$agent/mcp.json")
+                mapfile -t args < <(jq -r '.mcpServers."diagram-design".args[]' "$agent/mcp.json")
+                printf '%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rig","version":"0"}}}' \
+                  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+                  | timeout 30 env -i HOME="$TMPDIR" "$command" "''${args[@]}" > reply
+                jq -c 'select(.id == 2)' reply
+                if ! jq -se 'map(select(.id == 2))[0].result.tools
+                  | map(.name)
+                  | (index("check") != null) and (index("render") != null) and (index("export") != null)' reply >/dev/null; then
+                  echo "tools/list did not name check, render and export:" >&2
+                  cat reply >&2
+                  exit 1
+                fi
+
+                # The browsers store the default names, and the tree the MCP
+                # args name, ride in the root's closure.
+                browsers=$(grep '^PLAYWRIGHT_BROWSERS_PATH = ' "$agent/secrets/diagram-design.secretspec.toml" | head -1 | sed 's/.*default = "\([^"]*\)".*/\1/')
+                tree=''${args[0]%/skills/diagram-design/scripts/mcp_server.py}
+                for path in "$browsers" "$tree"; do
+                  case "$path" in /nix/store/*) ;; *) echo "not a store path: $path" >&2; exit 1 ;; esac
+                  grep -qx "$path" "$closure/store-paths" || { echo "$path is not in the root's closure" >&2; exit 1; }
+                  echo "in root closure: $path"
+                done
+                touch "$out"
+              '';
           # The memory-services layer's scripts (the service env and the ask
           # service), the memory layer's composition, and the memory-ask
           # agent: no tool may be allowed, since the agent only answers from

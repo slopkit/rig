@@ -1,5 +1,5 @@
 # GitHub layer — skill, MCP, secrets, sandbox, depends on git.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 {
     description = "GitHub forge integration: workflow skill, MCP server, and GITHUB_* secrets.";
   compose = [ layers.git ];

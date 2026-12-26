@@ -1,5 +1,5 @@
 # Agent: DeepSeek OpenCode writer with pstack unslop + git over SSH.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "deepwriter";

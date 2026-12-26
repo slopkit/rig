@@ -1,5 +1,5 @@
 # DevOps agent — GitLab + GitHub forge layers on the base runtime.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "devops";

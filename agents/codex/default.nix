@@ -1,5 +1,5 @@
 # Agent: Codex on the common development layers (the same set as claude-code).
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "codex";

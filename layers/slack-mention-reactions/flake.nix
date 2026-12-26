@@ -1,6 +1,6 @@
 {
   description = "rig layer: slack-mention-reactions — eyes emoji on Slack app_mention";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

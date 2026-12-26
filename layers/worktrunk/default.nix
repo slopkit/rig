@@ -1,5 +1,5 @@
 # Worktrunk layer — `wt`, the upstream worktrunk skill, and a raw `git worktree` guard.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 {
   description = "Worktrunk (`wt`) worktree workflows: the pinned upstream skill plus a portable tool.before guard that blocks raw `git worktree`.";
 

@@ -1,6 +1,6 @@
 {
   description = "rig layer: base — shared agent runtime conventions";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

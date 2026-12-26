@@ -1,5 +1,5 @@
 # Base layer — shared agent runtime conventions.
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   # argv0-dispatch: only expose `vi`, not the rest of busybox (would collide
   # with coreutils on the session root).

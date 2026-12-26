@@ -1,6 +1,6 @@
 {
   description = "rig layer: slack-chat — OpenCode tool slack-send-message";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

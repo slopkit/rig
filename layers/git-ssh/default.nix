@@ -1,5 +1,5 @@
 # Layer: git + OpenSSH; private key supplied as secretspec secret.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 {
 
     description = "Git with SSH; GIT_SSH_PRIVATE_KEY from secretspec.";

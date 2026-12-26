@@ -1,6 +1,6 @@
 {
   description = "rig layer: jetlag";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }
