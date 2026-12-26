@@ -739,6 +739,11 @@ mod tests {
             let root = data.path().join("store").join(&path[1..]);
             LayerOrigin::of_root(&root, "spoofed", vec!["operator".into()])
         };
+        // The history alone grants nothing: the store has to know the pull.
+        assert!(origin(old).pulls.is_empty());
+        let store = StoreTarget::chroot(&data.path().join("store"));
+        let image = "https://repo.slopkit.dev/agents/x/tags/latest";
+        store.record([old], PathSource::Trusted, image).unwrap();
         let replaced = origin(old);
         assert_eq!(replaced.pulls.len(), 1, "{replaced:?}");
         assert_eq!(replaced.pulls[0].repository, "repo.slopkit.dev/x");
@@ -757,16 +762,14 @@ mod tests {
                 .pulls
                 .is_empty()
         );
-        // Nor has a replaced one an upload put (back) into the store.
-        let store = StoreTarget::chroot(&data.path().join("store"));
-        store
-            .record([old], PathSource::Untrusted, "upload")
-            .unwrap();
+        // Nor has a replaced one another repository, trusted or not, put
+        // (back) into the store.
+        let other = "https://repo.slopkit.dev/agents/y/tags/latest";
+        store.record([old], PathSource::Trusted, other).unwrap();
         assert!(origin(old).pulls.is_empty());
-        store
-            .record([old], PathSource::Trusted, "https://repo.slopkit.dev/x")
-            .unwrap();
-        assert_eq!(origin(old).pulls.len(), 1);
+        store.record([old], PathSource::Trusted, image).unwrap();
+        store.claim_untrusted([old], "upload").unwrap();
+        assert!(origin(old).pulls.is_empty());
     }
 
     #[test]

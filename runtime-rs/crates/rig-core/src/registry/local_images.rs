@@ -270,7 +270,7 @@ pub fn pulls_of_materialize(
 /// `image_digests` the card of each. Every entry carries only the digests of
 /// cards that name the path. What a card says of a path is not what the store
 /// holds under that name now, so a caller that grants something on it also
-/// asks who installed the path (`StoreTarget::source`).
+/// asks who installed the path (`StoreTarget::trusted_pull`).
 pub fn replaced_pulls_of_materialize(
     db: &Connection,
     materialize_store_path: &str,

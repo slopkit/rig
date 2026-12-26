@@ -31,7 +31,8 @@
 //! existed have none and fail closed on a conflict; an operator removes them.
 //! A trusted pull marks every closure path it checked trusted (an untrusted
 //! record with the same content is upgraded); an untrusted install records
-//! only the paths it copied, and never downgrades a record.
+//! only the paths it copied. A path it reuses keeps its record; one it copies
+//! in was absent, so an older record of that name is replaced.
 
 use std::path::{Path, PathBuf};
 
@@ -239,6 +240,46 @@ impl StoreTarget {
             db.execute(sql, [logical.as_str(), label])?;
         }
         Ok(())
+    }
+
+    /// Record that an untrusted install is about to copy `paths`, none of
+    /// which the store holds: whatever was recorded for an earlier content of
+    /// that name no longer applies, trusted or not. Call it before the copy,
+    /// so one cut short never leaves its content under an older record.
+    pub fn claim_untrusted<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        label: &str,
+    ) -> Result<(), RigError> {
+        let Some(db) = self.sources_db()? else {
+            return Ok(());
+        };
+        for path in paths {
+            db.execute(
+                "INSERT INTO path_source (path, trusted, source) VALUES (?1, 0, ?2)
+                 ON CONFLICT(path) DO UPDATE SET trusted = 0, source = excluded.source",
+                [&format!("/nix/store/{}", basename(path)), label],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The image ref whose trusted pull installed `store_path`; `None` when
+    /// anything else did, or nothing is recorded.
+    pub fn trusted_pull(&self, store_path: &str) -> Result<Option<String>, RigError> {
+        if !self.sources.as_ref().is_some_and(|path| path.is_file()) {
+            return Ok(None);
+        }
+        let Some(db) = self.sources_db()? else {
+            return Ok(None);
+        };
+        Ok(db
+            .query_row(
+                "SELECT source FROM path_source WHERE path = ? AND trusted = 1",
+                [&format!("/nix/store/{}", basename(store_path))],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Who installed `store_path`, when the store recorded it.
@@ -506,6 +547,25 @@ pub(crate) mod tests {
             .record([gone], PathSource::Untrusted, "upload")
             .unwrap();
         assert_eq!(store.source(gone).unwrap(), Some(PathSource::Untrusted));
+        assert_eq!(store.trusted_pull(gone).unwrap(), None);
+        assert_eq!(
+            store.trusted_pull(kept).unwrap().as_deref(),
+            Some("https://repo")
+        );
+    }
+
+    #[test]
+    fn a_path_an_upload_copies_in_loses_an_older_trusted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-home";
+        fake_store(dir.path(), &[]);
+        let store = StoreTarget::chroot(dir.path());
+        store
+            .record([path], PathSource::Trusted, "https://repo")
+            .unwrap();
+        store.claim_untrusted([path], "upload").unwrap();
+        assert_eq!(store.source(path).unwrap(), Some(PathSource::Untrusted));
+        assert_eq!(store.trusted_pull(path).unwrap(), None);
     }
 
     #[test]
