@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::core::error::RigError;
+use crate::core::fs::read_text_or_empty;
 use crate::core::paths::Paths;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,16 +130,7 @@ fn toml_string(value: &str) -> String {
 /// Set `[analytics] enabled`, preserving every other section. Returns the new
 /// enabled value.
 pub fn set_enabled(path: &Path, enabled: bool) -> Result<bool, RigError> {
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => {
-            return Err(RigError::new(format!(
-                "cannot read {}: {err}",
-                path.display()
-            )))
-        }
-    };
+    let existing = read_text_or_empty(path)?;
 
     // Validate the existing document before rewriting it.
     let current = parse(&existing)?;

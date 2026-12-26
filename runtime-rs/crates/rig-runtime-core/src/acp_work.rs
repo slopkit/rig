@@ -168,6 +168,14 @@ struct UpdateSlot {
     on_update: Option<UpdateCallback>,
 }
 
+/// Replace the models the session knows while keeping the one the harness
+/// started with: a bare agent pick goes back to it after a switch.
+fn update_models(inner: &Inner, fresh: HarnessModels) {
+    let mut slot = inner.models.lock().expect("acp models");
+    let initial = slot.as_ref().and_then(|known| known.initial.clone());
+    *slot = Some(HarnessModels { initial, ..fresh });
+}
+
 struct Inner {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     /// Requests waiting for a reply. `None` once the harness's stdout has
@@ -235,9 +243,7 @@ impl AcpWorkClient {
         }
         // A set_config_option answer carries the full option set again.
         if let Some(fresh) = HarnessModels::from_result(&answer["result"]) {
-            let mut slot = self.inner.models.lock().expect("acp models");
-            let initial = slot.as_ref().and_then(|known| known.initial.clone());
-            *slot = Some(HarnessModels { initial, ..fresh });
+            update_models(&self.inner, fresh);
         }
         runtime_log(format!("ACP harness model set to {model} via {method}"));
         Ok(())
@@ -595,9 +601,7 @@ async fn dispatch(inner: &Arc<Inner>, message: Value) {
             // Keep the models current and leave the update out of the turn.
             if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
                 if let Some(fresh) = HarnessModels::from_result(&update) {
-                    let mut slot = inner.models.lock().expect("acp models");
-                    let initial = slot.as_ref().and_then(|known| known.initial.clone());
-                    *slot = Some(HarnessModels { initial, ..fresh });
+                    update_models(inner, fresh);
                 }
                 return;
             }
