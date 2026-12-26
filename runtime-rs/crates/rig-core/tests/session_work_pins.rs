@@ -1,7 +1,6 @@
 //! Characterization pins for the `SessionWork` wire JSON: prompt and context
-//! omit when absent, and an unknown key inside the object is ignored. These
-//! assertions move unchanged when the declaration moves into
-//! `rig_core::session_wire`.
+//! omit when absent, and an unknown key inside the object is ignored. They
+//! live beside the shared declaration in `rig_core::session_wire`.
 
 use rig_core::session_wire::SessionWork;
 use serde_json::json;

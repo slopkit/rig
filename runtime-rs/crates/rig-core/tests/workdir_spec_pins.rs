@@ -1,7 +1,7 @@
 //! Characterization pins for the workdir wire JSON: the exact serialized
 //! shape of every kind, the strict parse, and the refusal of unknown kinds
-//! and unknown kind fields. These assertions move unchanged when the
-//! declaration moves into `rig_core::session_wire`.
+//! and unknown kind fields. They live beside the shared declaration in
+//! `rig_core::session_wire`.
 
 use rig_core::session_wire::{parse_workdir_spec, WorkdirSpec};
 use serde_json::json;

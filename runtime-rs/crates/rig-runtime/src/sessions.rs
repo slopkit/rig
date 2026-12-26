@@ -1300,6 +1300,23 @@ mod wire_pins {
         store.upsert(record).expect("upsert");
     }
 
+    /// Deserialize a fixture and check that only the fixture's intended
+    /// flattened keys land in `SessionRecord::extra`. A renamed or removed
+    /// named field would otherwise fall into `extra` and serialize back under
+    /// its old key, hiding the change from the equality pin.
+    fn parse_record(expected: &serde_json::Value, flattened: &[&str]) -> SessionRecord {
+        let record: SessionRecord = serde_json::from_value(expected.clone()).expect("fixture");
+        let mut keys: Vec<String> = record.extra.keys().cloned().collect();
+        keys.sort();
+        let mut want: Vec<String> = flattened.iter().map(|key| key.to_string()).collect();
+        want.sort();
+        assert_eq!(
+            keys, want,
+            "unexpected keys in SessionRecord::extra for {expected}; a named field may have moved"
+        );
+        record
+    }
+
     #[tokio::test]
     async fn session_response_and_list_envelope_json_is_pinned() {
         let dir = tempdir().unwrap();
@@ -1382,8 +1399,12 @@ mod wire_pins {
             "custom": {"nested": [1, 2, 3]}
         });
         for expected in [&minimal, &full] {
-            let record: SessionRecord = serde_json::from_value(expected.clone()).unwrap();
-            upsert_record(dir.path(), &record);
+            let flattened: &[&str] = if expected["id"] == "s-min" {
+                &[]
+            } else {
+                &["title", "custom"]
+            };
+            upsert_record(dir.path(), &parse_record(expected, flattened));
         }
 
         for expected in [&minimal, &full] {
@@ -1414,7 +1435,7 @@ mod wire_pins {
             "status": "idle",
             "createdAt": "2026-12-01T00:00:00.000Z"
         });
-        let mut record: SessionRecord = serde_json::from_value(expected.clone()).unwrap();
+        let mut record = parse_record(&expected, &[]);
         record
             .env
             .insert("GITLAB_TOKEN".into(), "glpat-env-secret".into());
@@ -1508,7 +1529,7 @@ mod wire_pins {
             },
             "title": "private title"
         });
-        let record: SessionRecord = serde_json::from_value(full.clone()).unwrap();
+        let record = parse_record(&full, &["title"]);
         let manager = Token {
             manages: vec!["token:abc".into()],
             ..Token::default()
@@ -1674,13 +1695,13 @@ mod wire_pins {
             assert_eq!(status, StatusCode::CREATED, "{created}");
             assert!(
                 created.get("workdir").is_none(),
-                "a refused workdir leaves the field unset for the backend's default: {created}"
+                "a refused workdir is dropped from the response: {created}"
             );
             let id = created["id"].as_str().unwrap();
             let record = state.registry.get(id).unwrap().unwrap();
             assert!(
                 record.workdir.is_none(),
-                "the backend gives an unset workdir the default persistent workdir"
+                "the stored row carries no workdir; a real backend create is not reached here"
             );
         }
     }
