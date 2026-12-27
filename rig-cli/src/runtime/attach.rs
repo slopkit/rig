@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::core::error::RigError;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::AttachInfo;
+use rig_core::session_wire::AttachInfo;
 
 /// ASCII RS, the resize control marker.
 pub const RESIZE_KIND: u8 = 0x1E;

@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::constant_time;
 
@@ -210,6 +209,21 @@ impl Token {
         }
         if self.session_id.is_some() {
             return None;
+        }
+        self.jti.clone().or_else(|| self.opaque_id.clone())
+    }
+
+    /// This token itself, as the creator of an ACP session: the JWT's `jti`,
+    /// the opaque token's id, or [`ADMIN_OWNER`]. Unlike [`Self::owner_id`], a
+    /// home token is not its owner here, so a client in a home that opens a
+    /// session its owner started elsewhere is not that session's creator.
+    /// `None` for a session-bound token, which creates nothing.
+    pub fn creator_id(&self) -> Option<String> {
+        if self.session_id.is_some() {
+            return None;
+        }
+        if self.is_administrative() {
+            return Some(ADMIN_OWNER.to_string());
         }
         self.jti.clone().or_else(|| self.opaque_id.clone())
     }
@@ -513,18 +527,7 @@ impl TokenStore {
     /// it (`rig on laptop`), for listing and revoking.
     pub fn mint_durable(&self, spec: TokenSpec, label: &str) -> Result<MintedToken, RigError> {
         let token = random_token();
-        let record = Token {
-            session_id: spec.session_id,
-            scopes: spec.scopes,
-            expires_at: if spec.ttl_ms == 0 {
-                0
-            } else {
-                now_millis() + spec.ttl_ms
-            },
-            opaque_id: Some(token_id(&token)),
-            manages: Vec::new(),
-            ..Token::default()
-        };
+        let record = new_token_record(&spec, &token);
         let id = durable_id(&token);
         let mut durable = self.durable.lock().expect("token store");
         durable.insert(
@@ -656,7 +659,7 @@ impl TokenStore {
             return Ok(());
         };
         let bytes = serde_json::to_vec_pretty(durable).expect("json");
-        write_private(path, &bytes)
+        rig_core::core::atomic::write_private(path, &bytes)
             .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
     }
 
@@ -686,18 +689,7 @@ impl TokenStore {
     /// is measured from now.
     pub fn mint(&self, spec: TokenSpec) -> MintedToken {
         let token = random_token();
-        let record = Token {
-            session_id: spec.session_id,
-            scopes: spec.scopes,
-            expires_at: if spec.ttl_ms == 0 {
-                0
-            } else {
-                now_millis() + spec.ttl_ms
-            },
-            opaque_id: Some(token_id(&token)),
-            manages: Vec::new(),
-            ..Token::default()
-        };
+        let record = new_token_record(&spec, &token);
         self.entries.lock().expect("token store").insert(
             token.clone(),
             Entry {
@@ -895,30 +887,14 @@ impl DurableEntry {
 /// SHA-256 of a token secret, hex: the key durable tokens and JWT records are
 /// stored under.
 pub fn durable_id(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
+    rig_core::core::digest::sha256_hex(secret.as_bytes())
 }
 
 /// A token's id as listings show it and `DELETE /v1/tokens/{id}` takes it:
 /// the first 16 hex characters of the SHA-256 of the secret. A holder computes
 /// it without asking the runner (`rig runner rm`).
 pub fn token_id(secret: &str) -> String {
-    durable_id(secret)[..16].to_string()
-}
-
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension("partial");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&partial, path)
+    rig_core::core::digest::token_id(secret)
 }
 
 /// The OAuth device authorization grant (RFC 8628), on top of this store: a
@@ -1108,6 +1084,23 @@ fn random_token() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+/// The record a newly minted opaque token is stored under: its spec's session
+/// and scopes, expiry from its TTL, and the id derived from its secret.
+fn new_token_record(spec: &TokenSpec, token: &str) -> Token {
+    Token {
+        session_id: spec.session_id.clone(),
+        scopes: spec.scopes.clone(),
+        expires_at: if spec.ttl_ms == 0 {
+            0
+        } else {
+            now_millis() + spec.ttl_ms
+        },
+        opaque_id: Some(token_id(token)),
+        manages: Vec::new(),
+        ..Token::default()
+    }
 }
 
 #[cfg(test)]

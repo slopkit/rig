@@ -10,7 +10,9 @@ use agent_client_protocol::schema::v1::{
     LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest, PromptRequest,
     SessionCapabilities, SessionCloseCapabilities, SessionId, SessionInfo, SessionListCapabilities,
 };
-use agent_client_protocol::{on_receive_request, Agent, ConnectTo, JsonRpcRequest};
+use agent_client_protocol::{
+    on_receive_request, Agent, Client, ConnectTo, ConnectionTo, JsonRpcRequest,
+};
 use rig_core::session_wire::WorkdirSpec;
 use rig_runtime_core::acp_catalog::{same_agent, MODEL_CONFIG_ID};
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
@@ -19,17 +21,17 @@ use rig_runtime_core::store::SessionUsage;
 use rig_runtime_core::tokens::{scope, Token, TokenStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::workdir_authority::{home_mapping, MappedWorkdir};
 
 use super::admission::{
-    allowed_session, authorized_session, caller_bag, caller_of, reaches, reseal, token_scope,
-    SharedScope, META_SESSION_TOKEN,
+    adopt_acp_creator, allowed_session, authorized_session, caller_bag, caller_of, creator_of,
+    reaches, reseal, token_scope, SharedScope, META_SESSION_TOKEN,
 };
 use super::notifications::{
-    expired_notice, relay_session_updates, run_prompt_turn, send_rig_notifications,
-    transcript_notifications, LiveSessions, RelayBarrier, TurnRegistry,
+    expired_notice, relay_session_updates, run_prompt_turn, send_ext, send_rig_notifications,
+    transcript_notifications, turn_event_json, LiveSessions, RelayBarrier, TurnRegistry,
 };
 use super::options::{
     apply_model, catalog_for, config_options_json, rig_fs_meta, session_answer, session_choices,
@@ -80,6 +82,23 @@ struct SetModel {
 #[serde(transparent)]
 struct ListAgents(Value);
 
+/// `_rig/cancel_turn`: stop a turn whoever started it. `session/cancel` stops
+/// only what this connection asked for. Answers `{ "cancelled": bool }`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_rig/cancel_turn", response = Value)]
+#[serde(rename_all = "camelCase")]
+struct CancelTurn {
+    session_id: SessionId,
+    turn_id: String,
+}
+
+/// `_rig/follow_turns`: from now on this connection receives a `_rig/turn`
+/// notification for every turn that starts or ends in a session it reaches.
+/// Answers the turns running now.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "_rig/follow_turns", response = Value)]
+#[serde(transparent)]
+struct FollowTurns(Value);
 #[derive(Clone)]
 struct ConnectionContext {
     registry: Arc<SessionRegistry>,
@@ -112,6 +131,8 @@ pub(super) fn build_agent(
     let config_context = context.clone();
     let model_context = context.clone();
     let agents_context = context.clone();
+    let cancel_turn_context = context.clone();
+    let follow_context = context.clone();
     let close_context = context.clone();
     let load_context = context.clone();
     let list_context = context.clone();
@@ -148,8 +169,9 @@ pub(super) fn build_agent(
                 let mut capabilities = AgentCapabilities::new().load_session(true);
                 capabilities.session_capabilities = SessionCapabilities::new()
                     .list(SessionListCapabilities::new())
-                    // Closing stops the session's processes and keeps it
-                    // loadable, which is what an editor's thread teardown wants.
+                    // Closing stops a session this client created and keeps it
+                    // loadable, which is what an editor's thread teardown
+                    // wants. Any other session is only let go of.
                     .close(SessionCloseCapabilities::new());
                 responder.respond(
                     InitializeResponse::new(req.protocol_version).agent_capabilities(capabilities),
@@ -240,6 +262,9 @@ pub(super) fn build_agent(
                             record = adopted;
                         }
                     }
+                    if let Some(adopted) = adopt_acp_creator(&registry, &new_context.scope, &id)? {
+                        record = adopted;
+                    }
                     return responder.respond(session_answer(
                         json!({"sessionId": id}),
                         &registry,
@@ -260,10 +285,13 @@ pub(super) fn build_agent(
                 // a build. The record exists as `creating` right away; the first
                 // prompt waits for it to settle, and the paths arrive as a
                 // `_rig/session_fs` notification once they exist.
-                let record = registry
+                let mut record = registry
                     .begin_create(&mut spec)
                     .map_err(|err| internal_error(err.message))?;
                 let id = record.id.clone();
+                if let Some(adopted) = adopt_acp_creator(&registry, &new_context.scope, &id)? {
+                    record = adopted;
+                }
                 let registry_for_create = registry.clone();
                 tokio::spawn(async move {
                     registry_for_create.run_create(spec).await;
@@ -359,16 +387,92 @@ pub(super) fn build_agent(
             on_receive_request!(),
         )
         .on_receive_request(
+            async move |req: CancelTurn, responder, _cx| {
+                let session = authorized_session(
+                    &cancel_turn_context.scope,
+                    &cancel_turn_context.registry,
+                    &req.session_id,
+                )?;
+                let cancelled = cancel_turn_context
+                    .registry
+                    .bridge()
+                    .cancel_turn(&session.id, &req.turn_id);
+                responder.respond(json!({ "cancelled": cancelled }))
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_req: FollowTurns, responder, cx: ConnectionTo<Client>| {
+                allowed_session(&follow_context.scope)?;
+                let mut events = follow_context.registry.bridge().turn_events();
+                let running: Vec<Value> = follow_context
+                    .registry
+                    .list()
+                    .map_err(|err| internal_error(err.message))?
+                    .iter()
+                    .filter(|record| {
+                        authorized_session(
+                            &follow_context.scope,
+                            &follow_context.registry,
+                            &SessionId::from(record.id.clone()),
+                        )
+                        .is_ok()
+                    })
+                    .filter_map(|record| {
+                        let turn = follow_context.registry.bridge().active_turn(&record.id)?;
+                        Some(json!({"sessionId": record.id, "turnId": turn}))
+                    })
+                    .collect();
+                responder.respond(json!({ "running": running }))?;
+                let relay = cx.clone();
+                let registry = follow_context.registry.clone();
+                let scope = follow_context.scope.clone();
+                cx.spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = relay.incoming_closed() => break,
+                            event = events.recv() => match event {
+                                Ok(event) => {
+                                    let id = SessionId::from(event.session_id.clone());
+                                    if authorized_session(&scope, &registry, &id).is_ok() {
+                                        send_ext(&relay, "_rig/turn", turn_event_json(&event));
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            },
+                        }
+                    }
+                    Ok::<(), agent_client_protocol::Error>(())
+                })
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
             async move |req: CloseSessionRequest, responder, _cx| {
                 let registry = close_context.registry.clone();
                 let requested = req.session_id.clone();
                 let session = authorized_session(&close_context.scope, &registry, &requested)?;
-                // Closing stops the processes and keeps the session loadable:
-                // the editor's thread is gone, its work is not.
-                registry
-                    .stop(&session.id)
-                    .await
-                    .map_err(|err| internal_error(err.message))?;
+                // This connection stops following the session either way.
+                let relay = close_context
+                    .live_sessions
+                    .lock()
+                    .expect("acp live sessions")
+                    .remove(&session.id);
+                if let Some(relay) = relay {
+                    relay.end();
+                }
+                // A client that opened a session someone else started (a
+                // trigger, the API, another editor) lets go of it, and its
+                // work goes on. The one that created it is done with it:
+                // closing stops the processes and keeps the session loadable.
+                let created_by = session.acp.as_ref().and_then(|acp| acp.created_by.clone());
+                if created_by.is_some() && created_by == creator_of(&close_context.scope) {
+                    registry
+                        .stop(&session.id)
+                        .await
+                        .map_err(|err| internal_error(err.message))?;
+                }
                 responder.respond(CloseSessionResponse::new())?;
                 Ok(())
             },
@@ -384,24 +488,14 @@ pub(super) fn build_agent(
                 let id = session.id.clone();
                 // A recycled session lost its home, not its thread: start it
                 // over under the same id and say so once.
-                let renewed = session.status == SessionStatus::Recycled;
-                if renewed {
-                    session = renew_recycled(&registry, &id).await?;
-                }
                 // An editor reopens a thread long after the session settled.
                 // Attaching to a dead session would answer prompts into
-                // nothing, so bring it back first. An unbound session has
-                // nothing to bring back: it waits for its agent.
-                if !session.status.is_live() && session.status != SessionStatus::Unbound {
-                    match registry.resume(&id).await {
-                        Ok(resumed) => session = resumed,
-                        Err(err) => {
-                            return Err(internal_error(format!(
-                                "cannot resume session {id}: {}",
-                                err.message
-                            )));
-                        }
-                    }
+                // nothing, so bring it back first, unless the client only
+                // reads until it prompts.
+                let resume = rig_meta(&req.meta)?.resume.unwrap_or(true);
+                let renewed = resume && session.status == SessionStatus::Recycled;
+                if resume {
+                    session = bring_back(&registry, session).await?;
                 }
                 // Subscribe before taking the snapshot, under one bridge lock:
                 // everything that already happened is replayed, everything after
@@ -419,9 +513,10 @@ pub(super) fn build_agent(
                         let _ = cx.send_notification(notice);
                     }
                 }
-                let answer =
+                let mut answer =
                     serde_json::to_value(LoadSessionResponse::new().meta(rig_fs_meta(&session)))
                         .unwrap_or_else(|_| json!({}));
+                answer["_meta"]["rig"]["activeTurn"] = json!(bridge.active_turn(&id));
                 responder.respond(session_answer(answer, &registry, &session, caller.as_ref()))?;
                 if renewed {
                     // Like `session/new`: the fresh home's paths arrive once
@@ -522,8 +617,18 @@ pub(super) fn build_agent(
                         ))
                     )));
                 }
+                // A client that loaded with `resume: false` may prompt a session
+                // no turn can wake by itself.
+                let session = if session.status.is_resumable() {
+                    session
+                } else {
+                    bring_back(&registry, session).await?
+                };
                 let prompt = prompt_text(&req);
-                let turn_id = uuid::Uuid::new_v4().to_string();
+                let turn_id = rig_meta(&req.meta)?
+                    .turn_id
+                    .unwrap_or_else(uuid::Uuid::new_v4)
+                    .to_string();
                 let cancellation = responder.cancellation();
                 let cancels = prompt_context.cancels.clone();
                 let live = prompt_context.live_sessions.clone();
@@ -573,6 +678,26 @@ pub(super) fn build_agent(
             },
             agent_client_protocol::on_receive_notification!(),
         )
+}
+
+/// Start a session that is not live again: a recycled one over under the same
+/// id, any other from where it stopped. An unbound session has nothing to
+/// bring back, it waits for its agent.
+async fn bring_back(
+    registry: &Arc<SessionRegistry>,
+    session: SessionRecord,
+) -> Result<SessionRecord, agent_client_protocol::Error> {
+    match session.status {
+        SessionStatus::Recycled => renew_recycled(registry, &session.id).await,
+        SessionStatus::Unbound => Ok(session),
+        status if status.is_live() => Ok(session),
+        _ => registry.resume(&session.id).await.map_err(|err| {
+            internal_error(format!(
+                "cannot resume session {}: {}",
+                session.id, err.message
+            ))
+        }),
+    }
 }
 
 /// Start a recycled session over under its own id and begin its create in the
@@ -728,6 +853,13 @@ struct RigMeta {
     /// creates by name and looks the session up with `session/list`, whose
     /// `title` is the name. Without it the runner allocates one.
     name: Option<String>,
+    /// On `session/load`: `false` attaches to a session without starting it
+    /// (or starting a recycled one over). A prompt does that when it comes.
+    resume: Option<bool>,
+    /// On `session/prompt`: the turn's id, a UUID the client picked, so it
+    /// recognizes its own turn from the first event. Without it the runtime
+    /// picks one.
+    turn_id: Option<uuid::Uuid>,
 }
 
 fn rig_meta(meta: &Option<Meta>) -> Result<RigMeta, agent_client_protocol::Error> {
@@ -755,7 +887,7 @@ fn prompt_text(req: &PromptRequest) -> String {
 mod tests {
     use super::*;
     use crate::acp_transport::admission::ws_scope;
-    use crate::acp_transport::test_support::{bound_record, upgrade_headers};
+    use crate::acp_transport::test_support::{bound_record, frame_text, upgrade_headers};
     use crate::acp_transport::AcpScope;
     use crate::test_support::{seed_session_as, test_state};
     use agent_client_protocol::{Channel, RawJsonRpcMessage, TransportFrame};
@@ -763,6 +895,7 @@ mod tests {
     use axum::http::header::HeaderValue;
     use futures_util::StreamExt as _;
     use rig_runtime_core::store::SessionStore;
+    use rig_runtime_core::tokens::ADMIN_OWNER;
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -844,6 +977,7 @@ mod tests {
                 name: "editor".to_string(),
             }),
             name: None,
+            ..Default::default()
         };
         let (workdir, guest) =
             session_target(&new_request("/home/dev/project"), &rig, None).expect("target");
@@ -1037,6 +1171,236 @@ mod tests {
             json!({"rig": {"usage": usage, "lastRequestAt": asked_at}})
         );
         assert_eq!(meta(&fresh), Value::Null, "nothing reported yet");
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_stops_it_only_for_the_client_that_created_it() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = SessionStore::open(dir.path()).expect("store");
+        let started_by = |creator: Option<&str>| {
+            let id = seed_session_as(&state, "echo", None);
+            if let Some(creator) = creator {
+                state
+                    .registry
+                    .adopt_acp_creator(&id, creator)
+                    .expect("adopted");
+            }
+            let mut record = store.get(&id).expect("get").expect("record");
+            record.status = SessionStatus::Idle;
+            record.token_jti = Some("owner".into());
+            store.upsert(&record).expect("upsert");
+            id
+        };
+        let caller = |jti: &str, delegate_of: Option<&str>| {
+            AcpScope::Caller(Box::new(Token {
+                jti: Some(jti.into()),
+                delegate_of: delegate_of.map(str::to_string),
+                scopes: vec![scope::ACP.into()],
+                ..Default::default()
+            }))
+        };
+        let owner = || caller("owner", None);
+        let home = || caller("home", Some("owner"));
+        let session = |id: &str| AcpScope::Session(id.to_string());
+
+        for (creator, scope, stops) in [
+            (Some("owner"), Some(owner()), true),
+            (Some("home"), Some(home()), true),
+            (Some(ADMIN_OWNER), None, true),
+            // A trigger or the API started it.
+            (None, Some(owner()), false),
+            (None, None, false),
+            // The home's client opened what its owner's editor started.
+            (Some("owner"), Some(home()), false),
+            (Some("owner"), None, false),
+        ] {
+            let id = started_by(creator);
+            let case = format!("created by {creator:?}, closed by {scope:?}");
+            let mut wire = Wire::connect_as(
+                state.registry.clone(),
+                state.tokens.clone(),
+                scope.unwrap_or(AcpScope::Global),
+            );
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            let closed = wire.call("session/close", json!({"sessionId": id})).await;
+            assert!(closed.get("error").is_none(), "{case}: {closed}");
+            let status = store.get(&id).expect("get").expect("record").status;
+            let expected = if stops {
+                SessionStatus::Stopped
+            } else {
+                SessionStatus::Idle
+            };
+            assert_eq!(status, expected, "{case}");
+        }
+
+        // A session-bound token creates nothing, so it ends nothing.
+        let id = started_by(Some("owner"));
+        let mut wire = Wire::connect_as(state.registry.clone(), state.tokens.clone(), session(&id));
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/close", json!({"sessionId": id})).await;
+        assert_eq!(
+            store.get(&id).expect("get").expect("record").status,
+            SessionStatus::Idle
+        );
+    }
+
+    /// Every `_rig/turn` that arrives within a moment, as (session, turn, state).
+    async fn turns_seen(wire: &mut Wire) -> Vec<(String, String, String)> {
+        let mut seen = Vec::new();
+        while let Ok(Some(TransportFrame::Single(message))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), wire.peer.rx.next()).await
+        {
+            let value = serde_json::to_value(&message).expect("json");
+            if value["method"] == "_rig/turn" {
+                let text = |key: &str| value["params"][key].as_str().unwrap_or("").to_string();
+                seen.push((text("sessionId"), text("turnId"), text("state")));
+            }
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_client_follows_and_cancels_only_the_turns_of_sessions_it_reaches() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = SessionStore::open(dir.path()).expect("store");
+        let owned_by = |jti: &str| {
+            let id = seed_session_as(&state, "echo", None);
+            let mut record = store.get(&id).expect("get").expect("record");
+            record.status = SessionStatus::Idle;
+            record.token_jti = Some(jti.into());
+            store.upsert(&record).expect("upsert");
+            id
+        };
+        let (mine, theirs) = (owned_by("me"), owned_by("them"));
+        let bridge = state.registry.bridge().clone();
+        bridge.begin_turn(&mine, "running-mine");
+        let their_turn = bridge.begin_turn(&theirs, "running-theirs");
+
+        let scope = AcpScope::Caller(Box::new(Token {
+            jti: Some("me".into()),
+            scopes: vec![scope::ACP.into()],
+            ..Default::default()
+        }));
+        let mut wire = Wire::connect_as(state.registry.clone(), state.tokens.clone(), scope);
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let followed = wire.call("_rig/follow_turns", json!({})).await;
+        assert_eq!(
+            followed["result"]["running"],
+            json!([{"sessionId": mine, "turnId": "running-mine"}])
+        );
+
+        bridge.end_turn(&theirs, "end_turn");
+        bridge.end_turn(&mine, "end_turn");
+        let cancelled = bridge.begin_turn(&mine, "next");
+        assert_eq!(
+            turns_seen(&mut wire).await,
+            [
+                (mine.clone(), "running-mine".into(), "ended".into()),
+                (mine.clone(), "next".into(), "running".into()),
+            ]
+        );
+
+        let cancel = |session: &str, turn: &str| json!({"sessionId": session, "turnId": turn});
+        let stale = wire
+            .call("_rig/cancel_turn", cancel(&mine, "running-mine"))
+            .await;
+        assert_eq!(stale["result"], json!({"cancelled": false}));
+        let done = wire.call("_rig/cancel_turn", cancel(&mine, "next")).await;
+        assert_eq!(done["result"], json!({"cancelled": true}));
+        cancelled.notified().await;
+
+        bridge.begin_turn(&theirs, "again");
+        let refused = wire
+            .call("_rig/cancel_turn", cancel(&theirs, "again"))
+            .await;
+        assert!(refused["error"].is_object(), "{refused}");
+        drop(their_turn);
+        bridge.end_turn(&mine, "cancelled");
+        bridge.end_turn(&theirs, "end_turn");
+    }
+
+    #[tokio::test]
+    async fn a_load_that_only_reads_starts_nothing() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = SessionStore::open(dir.path()).expect("store");
+        for status in [
+            SessionStatus::Stopped,
+            SessionStatus::Archived,
+            SessionStatus::Failed,
+            SessionStatus::Recycled,
+        ] {
+            let id = seed_session_as(&state, "echo", None);
+            let mut record = store.get(&id).expect("get").expect("record");
+            record.status = status;
+            store.upsert(&record).expect("upsert");
+            let mut wire = Wire::connect(state.registry.clone());
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            let loaded = wire
+                .call(
+                    "session/load",
+                    json!({
+                        "sessionId": id, "cwd": "/w", "mcpServers": [],
+                        "_meta": {"rig": {"resume": false}},
+                    }),
+                )
+                .await;
+            assert!(loaded.get("error").is_none(), "{loaded}");
+            assert_eq!(
+                loaded["result"]["_meta"]["rig"]["activeTurn"],
+                Value::Null,
+                "{loaded}"
+            );
+            assert_eq!(
+                store.get(&id).expect("get").expect("record").status,
+                status,
+                "reading left it as it was"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_sends_its_client_nothing_more() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = SessionStore::open(dir.path()).expect("store");
+        let id = seed_session_as(&state, "echo", None);
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Idle;
+        store.upsert(&record).expect("upsert");
+        let chunk = |text: &str| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            })
+        };
+
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let load = json!({"sessionId": id, "cwd": "/w", "mcpServers": []});
+        let loaded = wire.call("session/load", load.clone()).await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        wire.call("session/close", json!({"sessionId": id})).await;
+        // Give the relay the turn it needs to end.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        state.registry.bridge().push_update(&id, chunk("after"));
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(200), wire.peer.rx.next()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+
+        // Opening it again follows it again, once.
+        wire.call("session/load", load).await;
+        state.registry.bridge().push_update(&id, chunk("again"));
+        let mut texts = Vec::new();
+        while let Ok(Some(TransportFrame::Single(message))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), wire.peer.rx.next()).await
+        {
+            let message = serde_json::to_value(&message).expect("json");
+            texts.extend(frame_text(&message).map(str::to_string));
+        }
+        assert_eq!(texts, ["again"]);
     }
 
     #[tokio::test]

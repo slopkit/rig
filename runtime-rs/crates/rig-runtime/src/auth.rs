@@ -91,15 +91,23 @@ enum ManageRoute {
     ByName(String),
 }
 
-fn manage_route(method: &axum::http::Method, path: &str) -> Option<ManageRoute> {
-    use axum::http::Method;
+/// The decoded segments after `/v1/sessions` (which stays undecoded, like
+/// axum's `Path`: a `+` stays a `+`), or `None` for any other path. Both
+/// route parsers below read the same path the handler resolves.
+fn session_segments(path: &str) -> Option<Vec<String>> {
     let path = path.strip_prefix("/v1").unwrap_or(path);
     let rest = path.strip_prefix("/sessions")?;
-    let segments: Vec<String> = rest
-        .split('/')
-        .skip(1)
-        .map(rig_core::core::url::percent_decode)
-        .collect();
+    Some(
+        rest.split('/')
+            .skip(1)
+            .map(rig_core::core::url::percent_decode)
+            .collect(),
+    )
+}
+
+fn manage_route(method: &axum::http::Method, path: &str) -> Option<ManageRoute> {
+    use axum::http::Method;
+    let segments = session_segments(path)?;
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, segments.as_slice()) {
         (&Method::GET, []) | (&Method::GET, [""]) => Some(ManageRoute::List),
@@ -115,15 +123,7 @@ fn manage_route(method: &axum::http::Method, path: &str) -> Option<ManageRoute> 
 
 fn enter_route(method: &axum::http::Method, path: &str) -> Option<EnterRoute> {
     use axum::http::Method;
-    let path = path.strip_prefix("/v1").unwrap_or(path);
-    let rest = path.strip_prefix("/sessions")?;
-    let segments: Vec<String> = rest
-        .split('/')
-        .skip(1)
-        // Decoded as axum's `Path` decodes it (a `+` stays a `+`), so the
-        // check and the handler look up the same session.
-        .map(rig_core::core::url::percent_decode)
-        .collect();
+    let segments = session_segments(path)?;
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match (method, segments.as_slice()) {
         (&Method::GET, []) | (&Method::GET, [""]) => Some(EnterRoute::List),

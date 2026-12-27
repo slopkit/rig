@@ -8,7 +8,7 @@ include:
     inputs:
       stage: check
       gate: ci
-      version: "540841b1"
+      version: "845e4915"
   - component: $CI_SERVER_FQDN/slopkit/push/deploy@main
     inputs:
       deploy_nix: deploy.nix

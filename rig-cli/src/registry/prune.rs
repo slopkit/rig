@@ -19,8 +19,7 @@ use crate::core::error::RigError;
 use crate::core::image_ref::{ImageKind, ImageRef};
 use crate::core::time::now_rfc3339_millis;
 use crate::registry::card_build::catalog_entry_from_card;
-use crate::registry::card_html::render_artifact_card;
-use crate::registry::publish::{card_prefixes, log, write_repo_home};
+use crate::registry::publish::{card_prefixes, log, write_card_at, write_repo_home};
 use crate::registry::pull::object_prefix;
 use crate::registry::s3::S3Client;
 
@@ -192,22 +191,7 @@ async fn prune_card_at(
         log(&format!("would rewrite {prefix}"));
         return Ok(true);
     }
-    let json = serde_json::to_string_pretty(&card)
-        .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
-    client
-        .put(
-            &format!("{prefix}/card.json"),
-            json.as_bytes(),
-            "application/json",
-        )
-        .await?;
-    client
-        .put(
-            prefix,
-            render_artifact_card(&card).as_bytes(),
-            "text/html; charset=utf-8",
-        )
-        .await?;
+    write_card_at(client, prefix, &card).await?;
     log(&format!("rewrote {prefix}"));
     Ok(true)
 }

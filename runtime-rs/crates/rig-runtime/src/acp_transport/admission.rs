@@ -15,7 +15,7 @@ use axum::{
 };
 use rig_runtime_core::session::SessionRecord;
 use rig_runtime_core::sessions::SessionRegistry;
-use rig_runtime_core::tokens::{scope, Token, TokenStore};
+use rig_runtime_core::tokens::{scope, Token, TokenStore, ADMIN_OWNER};
 use tower::ServiceExt;
 
 use crate::AppState;
@@ -372,10 +372,34 @@ pub(super) fn caller_of(shared: &SharedScope) -> Option<Token> {
     }
 }
 
+/// Who a session this connection creates is created by
+/// ([`Token::creator_id`]); `None` when it can create none.
+pub(super) fn creator_of(shared: &SharedScope) -> Option<String> {
+    match &*shared.lock().expect("acp scope") {
+        AcpScope::Global => Some(ADMIN_OWNER.to_string()),
+        AcpScope::Caller(token) => token.creator_id(),
+        AcpScope::FirstMessage | AcpScope::Session(_) => None,
+    }
+}
+
 /// Whether a caller may reach `record`: the sessions it created
 /// ([`Token::reaches_session`], the rule every surface shares).
 pub(super) fn reaches(token: &Token, record: &SessionRecord) -> bool {
     token.reaches_session(record)
+}
+
+/// Record this connection's token as the creator of the session it just made.
+pub(super) fn adopt_acp_creator(
+    registry: &SessionRegistry,
+    shared: &SharedScope,
+    id: &str,
+) -> Result<Option<SessionRecord>, agent_client_protocol::Error> {
+    match creator_of(shared) {
+        Some(creator) => registry
+            .adopt_acp_creator(id, &creator)
+            .map_err(|err| internal_error(err.message)),
+        None => Ok(None),
+    }
 }
 
 /// The bag a session `caller` creates receives.

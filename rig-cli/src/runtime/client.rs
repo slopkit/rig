@@ -4,7 +4,8 @@ use serde::Deserialize;
 
 use crate::core::error::RigError;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::{AttachInfo, CreateSession, RuntimeSession};
+use crate::runtime::session::{CreateSession, RuntimeSession};
+use rig_core::session_wire::AttachInfo;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Health {
@@ -272,12 +273,7 @@ impl RuntimeClient {
             .await
             .map_err(connect_error)?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "prompt failed: {status} {}",
-                text.trim()
-            )));
+            return Err(text_failure(response, "prompt failed", None).await);
         }
         let mut lines = NdjsonLines::default();
         loop {
@@ -328,17 +324,16 @@ impl RuntimeClient {
             .await
             .map_err(connect_error)?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
-                return Err(RigError::new(
-                    "this runtime cannot export sessions; update it (`rig runtime restart` for a local one)",
-                ));
-            }
-            return Err(RigError::new(format!(
-                "export failed: {status} {}",
-                text.trim()
-            )));
+            return Err(
+                text_failure(
+                    response,
+                    "export failed",
+                    Some(
+                        "this runtime cannot export sessions; update it (`rig runtime restart` for a local one)",
+                    ),
+                )
+                .await,
+            );
         }
         while let Some(chunk) = response
             .chunk()
@@ -372,17 +367,16 @@ impl RuntimeClient {
             .await
             .map_err(connect_error)?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
-                return Err(RigError::new(
-                    "this runtime cannot import sessions; update it (`rig runtime restart` for a local one)",
-                ));
-            }
-            return Err(RigError::new(format!(
-                "import failed: {status} {}",
-                text.trim()
-            )));
+            return Err(
+                text_failure(
+                    response,
+                    "import failed",
+                    Some(
+                        "this runtime cannot import sessions; update it (`rig runtime restart` for a local one)",
+                    ),
+                )
+                .await,
+            );
         }
         response
             .json::<RuntimeSession>()
@@ -485,12 +479,7 @@ impl RuntimeClient {
             .await
             .map_err(connect_error)?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "import failed: {status} {}",
-                text.trim()
-            )));
+            return Err(text_failure(response, "import failed", None).await);
         }
         response
             .json::<RuntimeSession>()
@@ -509,12 +498,7 @@ impl RuntimeClient {
             .await
             .map_err(connect_error)?;
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "delete failed: {status} {}",
-                text.trim()
-            )));
+            return Err(text_failure(response, "delete failed", None).await);
         }
         Ok(())
     }
@@ -582,12 +566,7 @@ impl RuntimeClient {
             )));
         }
         if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "device login failed: {status} {}",
-                text.trim()
-            )));
+            return Err(text_failure(response, "device login failed", None).await);
         }
         response
             .json()
@@ -899,6 +878,23 @@ fn encode(value: &str) -> String {
 
 fn connect_error(e: reqwest::Error) -> RigError {
     RigError::with_hint(e.to_string(), "is the runtime up? run `rig runtime start`")
+}
+
+/// The runtime's plain-text failure for `response`: `<failed>: <status> <body>`,
+/// or `missing_hint` when a 404 carries an empty body and the caller has one.
+async fn text_failure(
+    response: reqwest::Response,
+    failed: &str,
+    missing_hint: Option<&str>,
+) -> RigError {
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+        if let Some(hint) = missing_hint {
+            return RigError::new(hint);
+        }
+    }
+    RigError::new(format!("{failed}: {status} {}", text.trim()))
 }
 
 #[cfg(test)]

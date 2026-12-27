@@ -9,7 +9,7 @@ use agent_client_protocol::schema::v1::{
     SessionUpdate, StopReason,
 };
 use agent_client_protocol::{Client, ConnectionTo, RequestCancellation, Responder};
-use rig_runtime_core::acp::{update_turn_id, AcpUpdate};
+use rig_runtime_core::acp::{turn_event, update_turn_id, AcpUpdate, TurnEvent};
 use rig_runtime_core::harness_runner::HarnessRunResult;
 use rig_runtime_core::session::SessionRecord;
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
@@ -121,15 +121,28 @@ pub(super) type LiveSessions = Arc<Mutex<HashMap<String, RelayBarrier>>>;
 /// A relay forwards on its own task, so a turn's last updates could go out
 /// behind the prompt's answer, where a client no longer expects them.
 #[derive(Clone)]
-pub(super) struct RelayBarrier(pub(super) mpsc::UnboundedSender<oneshot::Sender<()>>);
+pub(super) struct RelayBarrier(pub(super) mpsc::UnboundedSender<RelayRequest>);
+
+/// What a connection asks of the relay it runs for one session.
+pub(super) enum RelayRequest {
+    /// Answer once every update pushed so far is out.
+    CatchUp(oneshot::Sender<()>),
+    /// The client closed the session: forward nothing more.
+    End,
+}
 
 impl RelayBarrier {
     /// Wait until the relay sent every update pushed before this call, or ended.
     async fn caught_up(&self) {
         let (done, wait) = oneshot::channel();
-        if self.0.send(done).is_ok() {
+        if self.0.send(RelayRequest::CatchUp(done)).is_ok() {
             let _ = wait.await;
         }
+    }
+
+    /// End the relay. A turn that still holds this barrier waits for nothing.
+    pub(super) fn end(&self) {
+        let _ = self.0.send(RelayRequest::End);
     }
 }
 
@@ -137,16 +150,23 @@ impl RelayBarrier {
 ///
 /// The prompt that is still running after a page reload sends its chunks to the
 /// connection that started it. This relay is what lets the reloaded connection
-/// see those chunks, and any later turn on the session, until it closes.
+/// see those chunks, and any later turn on the session, until it closes or the
+/// client closes the session.
 pub(super) async fn relay_session_updates(
     cx: ConnectionTo<Client>,
     session_id: SessionId,
     mut updates: broadcast::Receiver<Value>,
-    mut barriers: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    mut barriers: mpsc::UnboundedReceiver<RelayRequest>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let send = |update: &Value| match notification_for(&session_id, update) {
-        Some(notification) => cx.send_notification(notification),
-        None => Ok(()),
+    let send = |update: &Value| {
+        if let Some(event) = turn_event(session_id.0.as_ref(), update) {
+            send_ext(&cx, "_rig/turn", turn_event_json(&event));
+            return Ok(());
+        }
+        match notification_for(&session_id, update) {
+            Some(notification) => cx.send_notification(notification),
+            None => Ok(()),
+        }
     };
     loop {
         tokio::select! {
@@ -160,7 +180,10 @@ pub(super) async fn relay_session_updates(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            Some(done) = barriers.recv() => {
+            Some(request) = barriers.recv() => {
+                let RelayRequest::CatchUp(done) = request else {
+                    break;
+                };
                 loop {
                     match updates.try_recv() {
                         Ok(update) => {
@@ -175,6 +198,17 @@ pub(super) async fn relay_session_updates(
         }
     }
     Ok(())
+}
+
+/// A `_rig/turn` notification's parameters. `stopReason` is there once the
+/// turn ended.
+pub(super) fn turn_event_json(event: &TurnEvent) -> Value {
+    json!({
+        "sessionId": event.session_id,
+        "turnId": event.turn_id,
+        "state": if event.stop_reason.is_some() { "ended" } else { "running" },
+        "stopReason": event.stop_reason,
+    })
 }
 
 fn turn_meta(turn_id: &str) -> Meta {
@@ -333,7 +367,7 @@ pub(super) async fn run_prompt_turn(
     cancels.clear(&turn_id);
     if matches!(outcome, Outcome::Cancelled) && was_active {
         rig_runtime_core::session_services::cancel_acp_work(&session_id);
-        bridge.clear_active_turn(&session_id);
+        bridge.end_turn(&session_id, "cancelled");
     }
 
     // Drain updates that landed between the last select and the turn settling.
@@ -372,6 +406,7 @@ pub(super) async fn run_prompt_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp_transport::test_support::frame_text;
     use agent_client_protocol::{
         Agent, Channel, JsonRpcMessage, RawJsonRpcMessage, TransportFrame,
     };
@@ -450,10 +485,6 @@ mod tests {
 
     fn frame_stream(frame: &Value) -> Option<&str> {
         frame["params"]["update"]["sessionUpdate"].as_str()
-    }
-
-    fn frame_text(frame: &Value) -> Option<&str> {
-        frame["params"]["update"]["content"]["text"].as_str()
     }
 
     fn frame_update_turn(frame: &Value) -> Option<&str> {

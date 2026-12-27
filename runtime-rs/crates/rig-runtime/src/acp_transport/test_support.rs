@@ -2,6 +2,7 @@
 
 use axum::http::{header, HeaderMap, HeaderValue};
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
+use serde_json::Value;
 
 pub(super) fn upgrade_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -43,7 +44,11 @@ pub(super) fn bound_record(agent: &str, selectable: bool, inner: Option<&str>) -
     record.acp = Some(rig_runtime_core::session::AcpBinding {
         selectable,
         inner_model: inner.map(str::to_string),
-        guest_workdir: None,
+        ..Default::default()
     });
     record
+}
+
+pub(super) fn frame_text(frame: &Value) -> Option<&str> {
+    frame["params"]["update"]["content"]["text"].as_str()
 }

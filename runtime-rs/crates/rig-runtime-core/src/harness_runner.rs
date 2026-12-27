@@ -63,6 +63,21 @@ pub struct HarnessRunResult {
     pub cursor: Option<Value>,
 }
 
+impl HarnessRunResult {
+    /// A run that failed before a stop reason arrived: exit code 1 and the
+    /// `error` stop reason, with `transient` set when the transport did not
+    /// settle and the work may still be resumable.
+    pub(crate) fn failed(output: impl Into<String>, transient: bool) -> Self {
+        Self {
+            code: 1,
+            stop_reason: "error".into(),
+            output: output.into(),
+            transient,
+            ..Self::default()
+        }
+    }
+}
+
 /// Called with each streamed update's `cursor`, after the update itself went
 /// to `on_update`, so a persisted cursor never runs ahead of the transcript.
 pub type CursorCallback = Arc<dyn Fn(&Value) + Send + Sync>;
@@ -373,14 +388,6 @@ fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSe
             .collect(),
         )
     })
-}
-
-/// Whether `value` carries a runtime secret ([`carries_secret`]): the
-/// administrative token or a trigger provider secret of this runtime.
-pub fn is_provider_secret(value: &str) -> bool {
-    runtime_secrets()
-        .iter()
-        .any(|secret| carries_secret(value, secret))
 }
 
 /// The first key of a session `env` (create API or `x-kit-session-env`)
@@ -902,13 +909,7 @@ pub async fn deliver_http_work_in(
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
-    let failed = |output: String| HarnessRunResult {
-        code: 1,
-        stop_reason: "error".into(),
-        output,
-        transient: true,
-        ..Default::default()
-    };
+    let failed = |output: String| HarnessRunResult::failed(output, true);
     let (target, host_header, _relay) = match relayed(session_id, url).await {
         Ok(routed) => routed,
         Err(err) => return failed(format!("work POST to {url} failed: {err}")),
@@ -919,15 +920,7 @@ pub async fn deliver_http_work_in(
         .build()
     {
         Ok(client) => client,
-        Err(e) => {
-            return HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: format!("work POST to {url} failed: {e}"),
-                transient: true,
-                ..Default::default()
-            }
-        }
+        Err(e) => return HarnessRunResult::failed(format!("work POST to {url} failed: {e}"), true),
     };
     let mut request = client.post(target.as_str());
     if let Some(host) = host_header {
@@ -941,26 +934,17 @@ pub async fn deliver_http_work_in(
     let response = match tokio::time::timeout(Duration::from_millis(timeouts.start_ms), send).await
     {
         Err(_) => {
-            return HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: format!(
+            return HarnessRunResult::failed(
+                format!(
                     "work POST to {url} did not answer within {}ms",
                     timeouts.start_ms
                 ),
-                transient: true,
-                ..Default::default()
-            }
+                true,
+            )
         }
         Ok(Ok(response)) => response,
         Ok(Err(e)) => {
-            return HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: format!("work POST to {url} failed: {e}"),
-                transient: true,
-                ..Default::default()
-            }
+            return HarnessRunResult::failed(format!("work POST to {url} failed: {e}"), true)
         }
     };
     let status = response.status();
@@ -1268,15 +1252,13 @@ pub async fn run_session_harness(
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     if !Path::new(&fs.home_dir).join("harness.json").exists() {
         runtime_log(format!("session {label} harness skipped — no harness.json"));
-        return Ok(HarnessRunResult {
-            code: 1,
-            stop_reason: "error".into(),
-            output: format!(
+        return Ok(HarnessRunResult::failed(
+            format!(
                 "no harness.json in {} — agent composition declares no harness runner",
                 fs.home_dir
             ),
-            ..Default::default()
-        });
+            false,
+        ));
     }
     let harness = read_harness_json(&fs.home_dir)?;
     if let HarnessJson::Service { .. } = harness {
@@ -1287,12 +1269,10 @@ pub async fn run_session_harness(
         match &service.work {
             Some(ServiceWork::Acp) => {
                 let Some(client) = get_acp_work(&session.id) else {
-                    return Ok(HarnessRunResult {
-                        code: 1,
-                        stop_reason: "error".into(),
-                        output: format!("no ACP work client for session {}", session.id),
-                        ..Default::default()
-                    });
+                    return Ok(HarnessRunResult::failed(
+                        format!("no ACP work client for session {}", session.id),
+                        false,
+                    ));
                 };
                 let result = client
                     .prompt(&prompt, on_update, Some(service_work_timeout_ms()))
