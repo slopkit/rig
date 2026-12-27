@@ -431,9 +431,6 @@ pub(crate) async fn run_and_settle(
     result
 }
 
-/// Update a live session's status, ignoring sessions that have since left a
-/// live state (stopped, failed, suspended) so a settling turn never resurrects
-/// a session a client stopped.
 /// A session's status while a turn runs: `running` from the start, `idle` and
 /// a fresh `last_active_at` when dropped. A cancelled turn is dropped halfway,
 /// and a session it left `running` would never be parked.
@@ -459,6 +456,9 @@ impl Drop for LiveTurn {
     }
 }
 
+/// Update a live session's status, ignoring sessions that have since left a
+/// live state (stopped, failed, suspended) so a settling turn never resurrects
+/// a session a client stopped.
 fn set_live_status(db: &SessionStore, id: &str, status: SessionStatus) {
     if let Ok(Some(mut record)) = db.get(id) {
         let live = matches!(

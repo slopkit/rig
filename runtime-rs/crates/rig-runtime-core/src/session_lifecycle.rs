@@ -705,10 +705,7 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
         keep_paths: Vec::new(),
         persistent_home: false,
     };
-    let Ok(text) = crate::beneath::read_home_text(home, "runtime.json") else {
-        return lc;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    let Some(value) = crate::session_services::read_runtime_json(home) else {
         return lc;
     };
     let Some(lifecycle) = value.get("lifecycle") else {

@@ -65,10 +65,7 @@ pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
         std::fs::create_dir_all(parent)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
     }
-    let client = crate::core::tls::with_extra_roots(reqwest::Client::builder())
-        .timeout(DOWNLOAD_TIMEOUT)
-        .build()
-        .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
+    let client = crate::core::http::client(DOWNLOAD_TIMEOUT)?;
     let response = client
         .get(url)
         .send()

@@ -571,10 +571,7 @@ fn within_layer(path: &Path) -> Option<PathBuf> {
 /// The agent's declared context→env map from its materialized `runtime.json`
 /// (`contextEnv`: env name → dotted `context.json` path).
 fn context_env_map(home_dir: &Path) -> std::collections::BTreeMap<String, String> {
-    let Ok(text) = crate::beneath::read_home_text(home_dir, "runtime.json") else {
-        return std::collections::BTreeMap::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    let Some(value) = crate::session_services::read_runtime_json(home_dir) else {
         return std::collections::BTreeMap::new();
     };
     value

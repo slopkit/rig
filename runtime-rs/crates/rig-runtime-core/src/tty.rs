@@ -20,7 +20,7 @@ use crate::harness_runner::{
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
 use crate::session_context::read_session_context;
-use crate::session_services::read_services_json;
+use crate::session_services::{read_runtime_json, read_services_json};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TtySurface {
@@ -33,8 +33,7 @@ pub struct TtySurface {
 
 /// The agent's terminal, when its `runtime.json` declares one.
 pub fn read_tty(home_dir: &Path) -> Option<TtySurface> {
-    let text = crate::beneath::read_home_text(home_dir, "runtime.json").ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let value = read_runtime_json(home_dir)?;
     let surface: TtySurface = serde_json::from_value(value.get("tty")?.clone()).ok()?;
     (!surface.command.is_empty()).then_some(surface)
 }
