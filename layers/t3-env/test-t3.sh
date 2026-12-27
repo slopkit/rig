@@ -13,7 +13,7 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-version=0.1.18
+version=0.1.19-nightly.20261227.6885
 export HOME="$work/home"
 mkdir -p "$HOME" "$work/bin" "$work/artifact"
 ln -s "$here/t3.sh" "$work/bin/t3"
@@ -22,7 +22,7 @@ ln -s "$here/t3.sh" "$work/bin/t3"
 cat >"$work/artifact/t3" <<'T3'
 #!/bin/sh
 echo "ran $0 $*" >>"$RAN"
-[ "$1" = --version ] && echo "t3 v0.1.18" && exit 0
+[ "$1" = --version ] && echo "t3 v0.1.19-nightly.20261227.6885" && exit 0
 exit 7
 T3
 chmod +x "$work/artifact/t3"
@@ -38,7 +38,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["content-length"])).decode()
         with open(work + "/asked", "a") as asked:
             asked.write(f"{self.path} {self.headers['authorization']} {body}\n")
-        ok = json.loads(body)["version"] == "0.1.18"
+        ok = json.loads(body)["version"] == "0.1.19-nightly.20261227.6885"
         out = json.dumps({"path": work + "/artifact"}).encode() if ok else b"no such release\n"
         self.send_response(200 if ok else 502)
         self.send_header("content-length", str(len(out)))
@@ -63,7 +63,7 @@ export https_proxy=http://127.0.0.1:1
 fail() { echo "FAIL $1" >&2; ls -lR "$HOME/.t3" >&2 || true; cat "$work"/{asked,ran,out} "$HOME/.t3/rig-t3.log" >&2 2>/dev/null; exit 1; }
 launch() {
   PATH="$work/bin:$PATH" bash -c "exec sh -s -- key launcher" \
-    <"$here/fixtures/launch-0.1.18.sh" >"$work/out" 2>&1 || true
+    <"$here/fixtures/launch-$version.sh" >"$work/out" 2>&1 || true
 }
 
 # What a home had as a mount point before.
