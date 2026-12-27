@@ -4,8 +4,8 @@
 # `jetlag` CLIs are separate layers.
 { layers, pkgs, ... }:
 let
-  huntRev = "ce5d25ceff4a04cd066dda8622b8ff79a512b51b"; # hunt 0.2.0
-  skillsRev = "0e34c53e4b3f36bb3dd0184f72ab4cb5f11baeea";
+  huntRev = "841010e021760f564932135418f2aa51eb70bc63"; # hunt 0.5.1
+  skillsRev = "6a81b334db18a0faf96ba0776a1613ad245260aa";
 
   huntSrc = builtins.fetchGit {
     url = "https://gitlab.techtailors.net/slopkit/hunt.git";
@@ -29,9 +29,18 @@ in
 
   # node supplies node and bun (the Step Host runtimes); agent-browser the
   # browser (and chromium, which it composes).
-  compose = [ layers.node layers."agent-browser" ];
+  compose = [
+    layers.node
+    layers."agent-browser"
+  ];
 
-  packages = [ hunt ];
+  # agent-browser records through ffmpeg: Hunt's Scenario Videos (`hunt run`
+  # with a hosted service) and `agent-browser record`. The headless build has
+  # libx264 and libvpx at a third of the full package's closure.
+  packages = [
+    hunt
+    pkgs.ffmpeg-headless
+  ];
 
   skills = [
     {
@@ -47,7 +56,7 @@ in
       default = huntSdk;
     };
     HUNT_TOKEN = {
-      description = "Hosted Hunt service token (upload runs, fetch Baseline images)";
+      description = "Hosted Hunt service token (upload runs and Scenario Videos, fetch Baseline images)";
       required = false;
     };
     DECOY_URL = {
@@ -61,7 +70,10 @@ in
   };
 
   sandbox = {
-    fs.writeAllow = [ "/workspace" "/home/agent" ];
+    fs.writeAllow = [
+      "/workspace"
+      "/home/agent"
+    ];
   };
 
   files."AGENTS.md" = {

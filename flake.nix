@@ -570,7 +570,12 @@
           bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
             test "${workspace.rig.layers.hunt.name}" = hunt
             test "${builtins.concatStringsSep "," workspace.rig.layers.hunt.compose}" = "node,agent-browser"
-            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 1
+            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 2
+            # agent-browser writes .mp4 through libx264 and .webm through libvpx.
+            ffmpeg="${builtins.elemAt workspace.rig.layers.hunt.packages 1}/bin/ffmpeg"
+            "$ffmpeg" -hide_banner -encoders > encoders
+            grep -q ' libx264 ' encoders
+            grep -q ' libvpx ' encoders
             test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
             test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
             test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
