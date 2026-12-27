@@ -228,11 +228,8 @@ pub(crate) fn revoke_unheld_tokens(state: &AppState) {
     if live.is_empty() {
         return;
     }
-    let held: std::collections::HashSet<String> = match state.registry.list() {
-        Ok(sessions) => sessions
-            .into_iter()
-            .filter_map(|session| session.home_token_jti)
-            .collect(),
+    let held = match state.registry.held_home_tokens() {
+        Ok(held) => held,
         Err(err) => {
             tracing::warn!("cannot look for unheld home tokens: {}", err.message);
             return;

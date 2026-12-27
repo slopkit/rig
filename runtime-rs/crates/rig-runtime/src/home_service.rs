@@ -130,6 +130,8 @@ pub(crate) fn start(state: &AppState, recovered: tokio::task::JoinHandle<()>) {
 struct Homes {
     /// The task that keeps a home's service running, by session id.
     running: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// Deleted homes in which something may still run.
+    leaving: HashSet<String>,
     /// Homes whose image was checked since this runtime started.
     checked: HashSet<String>,
 }
@@ -154,12 +156,15 @@ impl Homes {
             .cloned()
             .collect();
         for id in deleted {
-            if let Some(task) = self.running.get(&id) {
+            if let Some(task) = self.running.remove(&id) {
                 task.abort();
             }
-            // Kept, and so tried again, until nothing of it is left.
+            self.leaving.insert(id);
+        }
+        // Tried again until nothing is left.
+        for id in self.leaving.clone() {
             if end_leftovers(state, &id).await {
-                self.running.remove(&id);
+                self.leaving.remove(&id);
             }
         }
         crate::homes::revoke_unheld_tokens(state);
@@ -230,7 +235,8 @@ async fn tend_one(
         return task;
     };
     let limit = Duration::from_millis(service.stop_unused_after_ms);
-    if !connected && unused.is_some_and(|unused| unused > limit) {
+    // Again: somebody may have logged in while the image was looked up.
+    if !connected && !is_connected(home) && unused.is_some_and(|unused| unused > limit) {
         if let Some(task) = task {
             task.abort();
         }
@@ -453,6 +459,18 @@ mod tests {
         homes.tend(&state).await;
         assert!(!runs(&homes, &recent));
         assert!(runs(&homes, &unknown));
+
+        // Also when something is starting in it at that moment.
+        let starting = state.registry.runtime_lock(&unknown).lock_owned().await;
+        store_delete(&state, &unknown);
+        for _ in 0..2 {
+            homes.tend(&state).await;
+            assert!(!runs(&homes, &unknown));
+            assert!(homes.leaving.contains(&unknown), "tried again");
+        }
+        drop(starting);
+        homes.tend(&state).await;
+        assert!(homes.leaving.is_empty());
 
         // The last client that leaves starts the clock.
         let store = rig_runtime_core::store::SessionStore::open(&state.data_dir).unwrap();

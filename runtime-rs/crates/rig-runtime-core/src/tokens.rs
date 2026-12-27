@@ -425,6 +425,9 @@ pub struct MintedToken {
 struct Entry {
     record: Token,
     one_time: bool,
+    /// It speaks for a durable token or a JWT ([`TokenStore::mint_grant`]), and
+    /// so ends with it.
+    granted: bool,
 }
 
 /// Every credential the runtime issues, plus the administrative token.
@@ -725,8 +728,9 @@ impl TokenStore {
     /// An in-memory secret that carries `grant` as it is (session, scopes,
     /// expiry, `jti`, `agents`, the opaque id and, when the grant has one,
     /// the bag key), for a channel that speaks for the grant's holder: the SSH
-    /// server's `rig-api` subsystem. It lives in this process only. Revoke it
-    /// with [`Self::revoke`] when the channel ends.
+    /// server's `rig-api` subsystem. It lives in this process only, and validates
+    /// while the holder's own token does. Revoke it with [`Self::revoke`] when
+    /// the channel ends.
     pub fn mint_grant(&self, grant: &Token) -> MintedToken {
         let token = random_token();
         let record = grant.clone();
@@ -735,6 +739,7 @@ impl TokenStore {
             Entry {
                 record: record.clone(),
                 one_time: false,
+                granted: true,
             },
         );
         MintedToken { token, record }
@@ -750,6 +755,7 @@ impl TokenStore {
             Entry {
                 record: record.clone(),
                 one_time: spec.one_time,
+                granted: false,
             },
         );
         MintedToken { token, record }
@@ -805,7 +811,15 @@ impl TokenStore {
             entries.remove(presented);
             return None;
         }
-        Some(entry.record.clone())
+        let (token, granted) = (entry.record.clone(), entry.granted);
+        drop(entries);
+        if granted {
+            let jwt_live = |jti: &String| self.jwt.as_ref().is_some_and(|jwt| jwt.is_live(jti));
+            let live = token.jti.as_ref().is_none_or(jwt_live)
+                && (token.opaque_id.as_deref()).is_none_or(|id| self.opaque_live(id));
+            return live.then_some(token);
+        }
+        Some(token)
     }
 
     /// Whether the durable opaque token with id `id` still exists and has not
@@ -1481,7 +1495,9 @@ mod tests {
         let grant = restarted.mint_grant(&over_ssh);
         assert_eq!(grant.record.opaque_id.as_deref(), Some(id.as_str()));
         assert_eq!(restarted.durable_tokens()[0].0, id);
+        assert!(restarted.validate(&grant.token).is_some());
         assert_eq!(restarted.revoke_durable(&id).unwrap(), Some(id));
+        assert!(restarted.validate(&grant.token).is_none());
     }
 
     #[test]

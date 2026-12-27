@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::log::runtime_log;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
-use crate::session_names::{allocate_from_base, image_name_base, is_nato_sibling};
+use crate::session_names::{image_name_base, is_nato_sibling};
 use crate::sessions::SessionRegistry;
 use crate::triggers::catalog::{TriggerDecl, TriggersFile};
 use crate::triggers::mustache::render_template;
@@ -348,7 +348,7 @@ pub async fn resolve_trigger_session(
         .into_iter()
         .filter_map(|s| s.name)
         .collect();
-    let name = allocate_from_base(canonical, &taken);
+    let name = registry.free_name(canonical, taken).ok();
     create_trigger_session(registry, agent, target, name).await
 }
 

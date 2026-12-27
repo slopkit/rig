@@ -46,7 +46,8 @@ declarations out. There is no new kind of layer and no layer code in the runtime
    administrator's home reaches the tenants in `RIG_ADMIN_HOME_TENANTS`, which the
    operator lists; without it, only what the home created. Names of that shape are
    reserved: only a home login creates a session with one, and it enters a session
-   only when that is its token's own home.
+   only when that is its token's own home. A token that replaces the owner's gets
+   the home, under its own name.
 5. **A home asks, the runtime fetches.** `POST /v1/homes/artifacts/<name>` with the
    home's own token names a version. The runtime takes the URLs from the image,
    checks the archive against the release's checksum list, and shows it read-only

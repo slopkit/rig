@@ -753,6 +753,11 @@ impl TokenBags {
         })
     }
 
+    /// Whether the token `jti` is known and not revoked.
+    pub fn is_live(&self, jti: &str) -> bool {
+        !self.lock().is_revoked(jti)
+    }
+
     /// The ids of the live home tokens ([`Self::mint_delegate`]).
     pub fn delegates(&self) -> Vec<String> {
         let state = self.lock();

@@ -32,10 +32,11 @@ use futures_util::future::BoxFuture;
 use rig_runtime_core::homes;
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
-use russh::server::{Auth, Handler, Msg, Server, Session};
+use russh::server::{Auth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelWriteHalf};
 use tokio::sync::mpsc;
 
+use crate::cut_stream::{CutStream, Cutter};
 use crate::session_listeners;
 use crate::ws::{self, PtyProcess};
 use crate::AppState;
@@ -127,15 +128,37 @@ async fn serve_on(
         nodelay: true,
         ..Default::default()
     };
-    let mut server = RigSsh {
+    let config = Arc::new(config);
+    let server = RigSsh {
         state,
         app,
         options: Arc::new(options),
     };
-    server
-        .run_on_socket(Arc::new(config), &listener)
-        .await
-        .map_err(|e| e.to_string())
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _peer)) => stream,
+            Err(err) => {
+                // One connection's trouble, or no descriptors left for now.
+                tracing::warn!("ssh: cannot accept a connection: {err}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let (config, server) = (config.clone(), server.clone());
+        tokio::spawn(async move {
+            let _ = stream.set_nodelay(true);
+            let (stream, cutter) = CutStream::new(stream);
+            // An error is the client's: a scanner, or one that hung up.
+            match russh::server::run_stream(config, stream, server.connection(cutter)).await {
+                Ok(session) => {
+                    if let Err(err) = session.await {
+                        tracing::debug!("ssh connection ended: {err}");
+                    }
+                }
+                Err(err) => tracing::debug!("ssh connection refused: {err}"),
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -145,19 +168,19 @@ struct RigSsh {
     options: Arc<Options>,
 }
 
-impl Server for RigSsh {
-    type Handler = Connection;
-
-    fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Connection {
+impl RigSsh {
+    fn connection(&self, cutter: Cutter) -> Connection {
         Connection {
             state: self.state.clone(),
             app: self.app.clone(),
             options: self.options.clone(),
             login: None,
+            cutter: Some(cutter),
             _guard: None,
             user: String::new(),
             channels: HashMap::new(),
-            minted: Vec::new(),
+            minted: Arc::default(),
+            ended: tokio::sync::watch::channel(false).0,
             _home: None,
         }
     }
@@ -184,22 +207,31 @@ struct Connection {
     options: Arc<Options>,
     /// What the client logged in as.
     login: Option<Login>,
-    /// Ends the connection when that login no longer holds.
+    /// Ends the connection whatever the client does.
+    cutter: Option<Cutter>,
+    /// Does that when the login no longer holds.
     _guard: Option<AbortOnDrop>,
     /// The username it logged in with: the session or agent it addresses.
     user: String,
     channels: HashMap<ChannelId, Pending>,
     /// In-memory tokens handed to this connection's API channels.
-    minted: Vec<String>,
+    minted: Arc<std::sync::Mutex<Vec<String>>>,
+    /// `true` once the login no longer holds: the connection's jobs end.
+    ended: tokio::sync::watch::Sender<bool>,
     /// Keeps the home this connection logged in to in use.
     _home: Option<crate::home_service::Connected>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        for secret in &self.minted {
-            self.state.tokens.revoke(secret);
-        }
+        revoke_minted(&self.state, &self.minted);
+    }
+}
+
+fn revoke_minted(state: &AppState, minted: &std::sync::Mutex<Vec<String>>) {
+    let mut minted = minted.lock().unwrap_or_else(|e| e.into_inner());
+    for secret in minted.drain(..) {
+        state.tokens.revoke(&secret);
     }
 }
 
@@ -246,6 +278,8 @@ impl Drop for AbortOnDrop {
 /// How often a connection checks its login without being told to: a token
 /// expires on its own.
 const RECHECK: Duration = Duration::from_secs(30);
+/// How long a client that is told to leave may take.
+const LEAVE: Duration = Duration::from_secs(2);
 
 static TOKENS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -279,6 +313,8 @@ impl Connection {
             state: self.state.clone(),
             options: self.options.clone(),
             token,
+            login: self.login.clone(),
+            ended: self.ended.subscribe(),
             user: self.user.clone(),
             mode,
             terminal: pending.terminal,
@@ -414,15 +450,23 @@ impl Handler for Connection {
             return Ok(());
         };
         let (state, handle) = (self.state.clone(), session.handle());
+        let (minted, ended) = (self.minted.clone(), self.ended.clone());
+        let cutter = self.cutter.take();
         self._guard = Some(AbortOnDrop(tokio::spawn(async move {
             loop {
                 let changed = TOKENS_CHANGED.notified();
                 if login.current(&state).is_none() {
                     let why = "the key's token was revoked, replaced or has expired";
+                    revoke_minted(&state, &minted);
+                    let _ = ended.send(true);
+                    // The client may ignore this, or never let it be sent.
                     let reason = russh::Disconnect::ByApplication;
-                    let _ = handle
-                        .disconnect(reason, why.to_string(), "en".to_string())
-                        .await;
+                    let leave = handle.disconnect(reason, why.to_string(), "en".to_string());
+                    let _ = tokio::time::timeout(LEAVE, leave).await;
+                    tokio::time::sleep(LEAVE).await;
+                    if let Some(cutter) = cutter {
+                        cutter.cut();
+                    }
                     return;
                 }
                 tokio::select! {
@@ -524,7 +568,10 @@ impl Handler for Connection {
         // The whole grant: a JWT's `agents` and the sessions it owns hold over
         // the API exactly as over its own bearer.
         let minted = self.state.tokens.mint_grant(&token);
-        self.minted.push(minted.token.clone());
+        self.minted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(minted.token.clone());
         session.channel_success(id)?;
         let app = with_bearer(self.app.clone(), &minted.token);
         tokio::spawn(async move {
@@ -717,6 +764,9 @@ struct Job {
     state: AppState,
     options: Arc<Options>,
     token: Token,
+    login: Option<Login>,
+    /// Turns `true` when the login no longer holds.
+    ended: tokio::sync::watch::Receiver<bool>,
     user: String,
     mode: Mode,
     terminal: Option<Terminal>,
@@ -732,8 +782,15 @@ impl Job {
         // channel's queue is full, and a client may send its whole stdin
         // before the session is ready.
         let (input_tx, mut input) = mpsc::unbounded_channel::<Input>();
+        let mut ended = self.ended.clone();
         let forward = tokio::spawn(async move {
-            while let Some(message) = read.wait().await {
+            loop {
+                // A login that ended closes the input, which ends the command.
+                let message = tokio::select! {
+                    message = read.wait() => message,
+                    _ = ended.wait_for(|ended| *ended) => None,
+                };
+                let Some(message) = message else { break };
                 let item = match message {
                     ChannelMsg::Data { data } => Input::Data(data.to_vec()),
                     ChannelMsg::Eof => Input::Eof,
@@ -750,7 +807,12 @@ impl Job {
                 }
             }
         });
-        let code = match self.prepare(&write).await {
+        let prepared = match self.prepare(&write).await {
+            // Preparing can take minutes.
+            Ok(session) => self.still_valid().map(|()| session),
+            refused => refused,
+        };
+        let code = match prepared {
             Ok(session) => self.execute(&session, &write, &mut input).await,
             Err(refusal) => {
                 self.stderr(&write, &refusal.message).await;
@@ -761,6 +823,14 @@ impl Job {
         let _ = write.eof().await;
         let _ = write.close().await;
         forward.abort();
+    }
+
+    /// Refuse to go on for a token that was revoked meanwhile.
+    fn still_valid(&self) -> Result<(), Refusal> {
+        match self.login.as_ref().and_then(|l| l.current(&self.state)) {
+            Some(_) => Ok(()),
+            None => Err(Refusal::failed("this key's token is no longer valid")),
+        }
     }
 
     /// Text for the client's stderr; a terminal needs carriage returns.
@@ -1009,6 +1079,7 @@ impl Job {
                 .when_settled(&session.id, SETTLE_TIMEOUT_MS)
                 .await;
         }
+        self.still_valid()?;
         match session.status {
             SessionStatus::Running | SessionStatus::Idle => Ok(session),
             SessionStatus::Suspended | SessionStatus::Stopped | SessionStatus::Archived => {
@@ -1272,6 +1343,7 @@ pub(crate) fn advertised() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::spec_named;
     use rig_runtime_core::session_fs::SessionFs;
     use rig_runtime_core::tokens::TokenSpec;
     use russh::client;
@@ -1361,25 +1433,6 @@ mod tests {
     /// Mark `port` as one the session `name` (seeded under `dir`) listens on.
     fn serve(dir: &std::path::Path, name: &str, port: u32) {
         std::fs::write(dir.join(format!("{name}-home/.serves-{port}")), "").unwrap();
-    }
-
-    fn spec_named(agent: &str) -> SessionSpec {
-        SessionSpec {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: None,
-            agent: agent.to_string(),
-            backend: "nix".to_string(),
-            work: None,
-            workdir: None,
-            guest_workdir: None,
-            env: Default::default(),
-            workspace: None,
-            pull: Default::default(),
-            home_seed: None,
-            bag: None,
-            creator_token: None,
-            trigger_key: None,
-        }
     }
 
     /// A session of `echo` named `name` in `status`, rooted at `root`.
@@ -2780,6 +2833,15 @@ mod tests {
         };
         let err = runner.state.registry.begin_create(&mut spec).unwrap_err();
         assert!(err.message.contains("reserved"), "{}", err.message);
+        // Nor by way of the agent's name.
+        let agent = format!("repo.example/x/{name}:latest");
+        let mut spec = spec_named(&agent);
+        let created = runner.state.registry.begin_create(&mut spec).unwrap();
+        assert_eq!(created.name, Some(format!("{name}-alpha")));
+        let registry = &runner.state.registry;
+        registry.begin_unbound("u1", "nix", None, None).unwrap();
+        let bound = registry.bind_agent("u1", &agent, None).await.unwrap();
+        assert_eq!(bound.name, Some(format!("{name}-bravo")));
 
         // One from before names were reserved.
         let (jti, _) = jwt_key(&runner, "one", &[scope::ACP, scope::SESSION_CREATE], None);
@@ -2846,6 +2908,116 @@ mod tests {
         .await
         .expect("the connection ends");
         assert!(!kept_connection.is_closed());
+    }
+
+    /// A client can keep its end open after the disconnect, or keep the server
+    /// from sending it: the server reads its own queue only once a key
+    /// exchange that has begun is over.
+    #[tokio::test]
+    async fn a_client_that_does_not_leave_loses_its_connection() {
+        for stalls in [false, true] {
+            let runner = runner().await;
+            let (gone, key) = jwt_key(&runner, "one", &[scope::ACP], None);
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = relay.local_addr().unwrap();
+            let server = runner.addr;
+            let (silence, silent) = tokio::sync::oneshot::channel();
+            let ended = tokio::spawn(async move {
+                let (client, _) = relay.accept().await.unwrap();
+                let server = tokio::net::TcpStream::connect(server).await.unwrap();
+                let (mut client_in, mut client_out) = client.into_split();
+                let (mut server_in, mut server_out) = server.into_split();
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let up = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut client_in, &mut server_out) => {}
+                        _ = stopped => {}
+                    }
+                    server_out
+                });
+                // From here on the client hears nothing.
+                tokio::select! {
+                    _ = tokio::io::copy(&mut server_in, &mut client_out) => panic!("closed"),
+                    _ = silent => {}
+                }
+                let _ = server_in.read_to_end(&mut Vec::new()).await;
+                if !stalls {
+                    // It said all it had to say, which is not yet the end: it
+                    // is when the server answers what arrives with a reset.
+                    stop.send(()).unwrap();
+                    let mut server_out = up.await.unwrap();
+                    tokio::time::sleep(LEAVE * 2).await;
+                    let _ = server_out.write_all(b"x").await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    assert!(server_out.write_all(b"x").await.is_err());
+                }
+            });
+            let mut config = client::Config::default();
+            if stalls {
+                config.limits.rekey_time_limit = Duration::from_millis(500);
+            }
+            let mut handle = client::connect(Arc::new(config), addr, Client)
+                .await
+                .unwrap();
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+            let auth = handle.authenticate_publickey("echo", key).await.unwrap();
+            assert!(auth.success());
+            silence.send(()).unwrap();
+            if stalls {
+                // Its next packet begins an exchange that never goes on.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let open = handle.channel_open_session();
+                let _ = tokio::time::timeout(Duration::from_millis(500), open).await;
+            }
+            let bags = runner.state.tokens.jwt().unwrap();
+            bags.revoke(&Token::administrative(), &gone).unwrap();
+            let told = std::time::Instant::now();
+            recheck_logins();
+            tokio::time::timeout(Duration::from_secs(20), ended)
+                .await
+                .unwrap_or_else(|_| panic!("the connection stays (stalls: {stalls})"))
+                .unwrap();
+            assert!(told.elapsed() >= LEAVE, "stalls: {stalls}");
+        }
+    }
+
+    /// A command that runs when the token is revoked ends.
+    #[tokio::test]
+    async fn revoking_a_token_ends_what_its_connection_runs() {
+        let Some(tools) = tools() else { return };
+        let runner = runner().await;
+        let root = fake_root(runner.dir.path(), &tools);
+        let (gone, key) = jwt_key(&runner, "one", &[scope::ACP], None);
+        let id = seed(
+            &runner.state,
+            runner.dir.path(),
+            "mine",
+            &root,
+            SessionStatus::Idle,
+        );
+        let store = rig_runtime_core::store::SessionStore::open(runner.dir.path()).unwrap();
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.token_jti = Some(gone.clone());
+        store.upsert(&record).unwrap();
+        let handle = runner.connect("mine", &key).await;
+        let mut channel = handle.channel_open_session().await.unwrap();
+        // Ends with its input, and leaves a mark.
+        channel
+            .exec(true, "echo on; cat; echo off > /home/agent/ended")
+            .await
+            .unwrap();
+        while !matches!(channel.wait().await, Some(ChannelMsg::Data { .. })) {}
+        let bags = runner.state.tokens.jwt().unwrap();
+        bags.revoke(&Token::administrative(), &gone).unwrap();
+        recheck_logins();
+        let ended = runner.dir.path().join("mine-home/ended");
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !ended.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the command ends");
     }
 
     #[test]

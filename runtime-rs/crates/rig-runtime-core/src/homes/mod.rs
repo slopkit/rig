@@ -122,6 +122,13 @@ impl HomeLogins {
             .map(|(_, agent)| agent.as_str())
     }
 
+    /// The name of `home` once `to` owns it instead of `from`. `None` when it is
+    /// not the home a login gave `from`.
+    pub fn renamed(&self, home: &SessionRecord, from: &str, to: &str) -> Option<String> {
+        let (login, _) = self.0.iter().find(|(_, agent)| *agent == home.agent)?;
+        (home.name.as_deref()? == home_name(login, from)).then(|| home_name(login, to))
+    }
+
     /// Whether `name` is one a login gives its homes ([`home_name`]). The
     /// administrator's home name is computable by anyone, so no other create
     /// may take such a name.

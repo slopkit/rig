@@ -315,6 +315,11 @@ impl crate::sessions::SessionRegistry {
         self.store().set_home_token(id, token, jti)
     }
 
+    /// The ids of the home tokens that homes hold.
+    pub fn held_home_tokens(&self) -> Result<std::collections::HashSet<String>, RigError> {
+        self.store().held_home_tokens()
+    }
+
     /// Note that somebody uses the personal home `id` now.
     pub fn mark_home_used(&self, id: &str) -> Result<(), RigError> {
         self.store()
@@ -421,7 +426,8 @@ impl crate::sessions::SessionRegistry {
     /// Hand every session token `from` owns to token `to` (a replacement,
     /// `POST /v1/tokens` with `replaces`): ownership over ACP, shells and
     /// reseal follow `token_jti`. The stored bag stays until a request with
-    /// `to` reseals it. Returns the ids moved.
+    /// `to` reseals it. A home gets the name `to` finds it by. Returns the ids
+    /// moved.
     pub fn transfer_token_sessions(&self, from: &str, to: &str) -> Result<Vec<String>, RigError> {
         let mut moved = Vec::new();
         for mut record in self.store().list()? {
@@ -429,6 +435,11 @@ impl crate::sessions::SessionRegistry {
                 continue;
             }
             record.token_jti = Some(to.to_string());
+            if let Some(name) = self.homes().renamed(&record, from, to) {
+                if self.store().get_by_name(&name)?.is_none() {
+                    record.name = Some(name);
+                }
+            }
             self.store().upsert(&record)?;
             moved.push(record.id);
         }
@@ -1021,5 +1032,30 @@ mod tests {
         let next: BTreeMap<String, String> = BTreeMap::new();
         assert!(!registry.refresh_bag(&mine, "j1", &next).unwrap());
         assert!(registry.refresh_bag(&mine, "j2", &next).unwrap());
+    }
+
+    /// The next login with the new token looks for its home by that name.
+    #[test]
+    fn a_replacement_token_finds_the_home_of_the_old_one() {
+        use crate::homes::{home_name, HomeLogins};
+        let (_dir, registry) = registry();
+        registry.set_homes(HomeLogins::parse("desk=desk-env").unwrap());
+        let create = |name: &str, agent: &str, jti: &str| {
+            let mut spec = spec_with_bag(&[]);
+            spec.name = Some(name.into());
+            spec.agent = agent.into();
+            spec.bag.as_mut().unwrap().jti = jti.into();
+            registry.begin_home(&mut spec).unwrap().id
+        };
+        let home = create(&home_name("desk", "j1"), "desk-env", "j1");
+        let named = create("mine", "desk-env", "j1");
+        let name = |id: &str| registry.get(id).unwrap().unwrap().name.unwrap();
+        registry.transfer_token_sessions("j1", "j2").unwrap();
+        assert_eq!(name(&home), home_name("desk", "j2"));
+        assert_eq!(name(&named), "mine");
+        // One that is there already keeps its name.
+        create(&home_name("desk", "j3"), "desk-env", "j3");
+        registry.transfer_token_sessions("j2", "j3").unwrap();
+        assert_eq!(name(&home), home_name("desk", "j2"));
     }
 }

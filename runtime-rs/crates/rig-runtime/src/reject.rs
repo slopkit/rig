@@ -27,9 +27,10 @@ pub(crate) fn not_found(kind: &str, id: &str) -> Response {
     (StatusCode::NOT_FOUND, format!("{kind} '{id}' not found\n")).into_response()
 }
 
-/// `409` when the error says the resource already exists, else `500`.
+/// `409` when the error says the resource already exists or its name is
+/// reserved, else `500`.
 pub(crate) fn conflict_or_internal(err: rig_core::core::error::RigError) -> Response {
-    if err.message.contains("already exists") {
+    if err.message.contains("already exists") || err.message.contains("is reserved for") {
         (StatusCode::CONFLICT, format!("{}\n", err.message)).into_response()
     } else {
         internal(err)
@@ -83,5 +84,22 @@ mod tests {
             status_and_body(session_not_found()).await,
             (StatusCode::NOT_FOUND, "session not found\n".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_taken_or_reserved_is_a_conflict() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = crate::test_support::test_state(dir.path());
+        let owner = rig_runtime_core::tokens::ADMIN_OWNER;
+        let mut spec = crate::test_support::spec_named("echo");
+        spec.name = Some(rig_runtime_core::homes::home_name("desk", owner));
+        let reserved = state.registry.begin_create(&mut spec).unwrap_err();
+        spec.name = Some("taken".into());
+        state.registry.begin_create(&mut spec).unwrap();
+        spec.id.push('2');
+        let taken = state.registry.begin_create(&mut spec).unwrap_err();
+        for err in [reserved, taken] {
+            assert_eq!(conflict_or_internal(err).status(), StatusCode::CONFLICT);
+        }
     }
 }

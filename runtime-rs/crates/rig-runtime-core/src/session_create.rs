@@ -11,7 +11,7 @@ use rig_core::core::time::now_rfc3339_millis;
 use crate::log::runtime_log;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_lifecycle::read_lifecycle;
-use crate::session_names::allocate_session_name;
+use crate::session_names::{allocate_from_base, image_name_base};
 use crate::sessions::SessionRegistry;
 
 /// How long the runtime waits for a harness to switch its model.
@@ -41,6 +41,20 @@ impl SessionRegistry {
         self.begin(spec)
     }
 
+    /// `base` or the first free name after it. Not the name of a home: `base`
+    /// comes from an agent's name, which anyone chooses.
+    pub(crate) fn free_name(
+        &self,
+        base: &str,
+        mut taken: std::collections::HashSet<String>,
+    ) -> Result<String, RigError> {
+        if self.homes().reserves(base) {
+            taken.insert(base.to_string());
+        }
+        allocate_from_base(base, &taken)
+            .ok_or_else(|| RigError::new(format!("could not allocate a session name for '{base}'")))
+    }
+
     fn begin(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
         if !self.backends.contains_key(spec.backend.as_str()) {
             return Err(RigError::new(format!("unknown backend '{}'", spec.backend)));
@@ -55,7 +69,7 @@ impl SessionRegistry {
                 }
                 name
             }
-            None => allocate_session_name(&spec.agent, &taken).map_err(RigError::new)?,
+            None => self.free_name(&image_name_base(&spec.agent).map_err(RigError::new)?, taken)?,
         };
         spec.name = Some(name.clone());
         let mut record = SessionRecord::new(
@@ -171,7 +185,7 @@ impl SessionRegistry {
         if let Some(own) = &record.name {
             taken.remove(own);
         }
-        let name = allocate_session_name(agent, &taken).map_err(RigError::new)?;
+        let name = self.free_name(&image_name_base(agent).map_err(RigError::new)?, taken)?;
         acp.inner_model = inner_model;
         acp.guest_workdir = guest_workdir.clone();
         record.agent = agent.to_string();

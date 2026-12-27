@@ -319,19 +319,16 @@ mod tests {
     async fn only_a_home_token_deletes_what_it_reaches() {
         let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
-        let owner = "0123456789abcdef0123456789abcdef";
-        let grant = |delegate_of: Option<&str>| {
-            state
-                .tokens
-                .mint_grant(&Token {
-                    scopes: vec![scope::ACP.into()],
-                    jti: Some(if delegate_of.is_some() { "home" } else { owner }.into()),
-                    delegate_of: delegate_of.map(str::to_string),
-                    ..Default::default()
-                })
-                .token
-        };
-        let (own, home) = (grant(None), grant(Some(owner)));
+        let bags = state.tokens.jwt().unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "label": "owner", "scopes": [scope::ACP],
+        }));
+        let owner = bags
+            .mint(&Token::administrative(), request.unwrap())
+            .unwrap();
+        let home = bags.mint_delegate(&owner.jti, "home").unwrap();
+        let (own, home_jti, home) = (owner.token, home.jti, home.token);
+        let owner = owner.jti.as_str();
         let seed = |jti: Option<&str>, is_home: bool| {
             let id = seed_session_with_fs(&state, dir.path(), dir.path(), dir.path());
             let mut record = state.registry.get(&id).unwrap().unwrap();
@@ -339,7 +336,7 @@ mod tests {
             let store = rig_runtime_core::store::SessionStore::open(dir.path()).unwrap();
             store.upsert(&record).unwrap();
             if is_home {
-                store.set_home_token(&id, "secret", "home").unwrap();
+                store.set_home_token(&id, "secret", &home_jti).unwrap();
             }
             id
         };

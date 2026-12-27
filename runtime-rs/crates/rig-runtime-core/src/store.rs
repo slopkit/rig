@@ -326,6 +326,26 @@ impl SessionStore {
         )
     }
 
+    /// The ids of the home tokens that live sessions hold. Fails when any
+    /// record cannot be read: what it holds is unknown then.
+    pub fn held_home_tokens(&self) -> Result<std::collections::HashSet<String>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read the home tokens: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT json_extract(record_json, '$.homeTokenJti') FROM sessions
+                 WHERE deleted_at IS NULL",
+            )
+            .map_err(err)?;
+        let held = stmt
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .map_err(err)?
+            .filter_map(|jti| jti.transpose())
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        Ok(held)
+    }
+
     fn set_home_fields(
         &self,
         sql: &str,
@@ -1379,5 +1399,31 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// A record this runtime cannot read still holds its token.
+    #[test]
+    fn held_home_tokens_are_read_from_every_live_row_or_not_at_all() {
+        let (_dir, store) = store();
+        for id in ["h1", "h2", "gone", "plain"] {
+            let record = SessionRecord {
+                id: id.into(),
+                ..Default::default()
+            };
+            store.upsert(&record).unwrap();
+            if id != "plain" {
+                store.set_home_token(id, "secret", id).unwrap();
+            }
+        }
+        store.tombstone("gone", "2026-12-27T00:00:00.000Z").unwrap();
+        let set = |json: &str| {
+            let sql = format!("UPDATE sessions SET record_json = {json} WHERE id = 'h2'");
+            assert_eq!(store.lock().execute(&sql, []).unwrap(), 1);
+        };
+        set("json_set(record_json, '$.status', 'unknown-to-this-runtime')");
+        let held = store.held_home_tokens().unwrap();
+        assert_eq!(held, ["h1", "h2"].map(String::from).into());
+        set("'{'");
+        assert!(store.held_home_tokens().is_err());
     }
 }

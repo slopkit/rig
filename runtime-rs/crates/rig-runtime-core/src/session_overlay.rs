@@ -178,7 +178,7 @@ impl SessionRegistry {
                 .name
                 .as_deref()
                 .map(|name| fork_name_base(name, &record.agent))
-                .and_then(|base| crate::session_names::allocate_from_base(&base, &taken)),
+                .and_then(|base| self.free_name(&base, taken).ok()),
         };
         let mut env = unpacked.env;
         env.extend(options.env);

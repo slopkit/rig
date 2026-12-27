@@ -23,6 +23,7 @@ use serde_json::json;
 
 mod acp_transport;
 mod auth;
+mod cut_stream;
 mod home_service;
 mod homes;
 mod minting;
