@@ -331,6 +331,7 @@ deploy-gate:
 
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
+# x64 only, like the runtime below: arm64 Linux is built when a release is.
 rig-cli-mr-artifact:
   stage: package
   tags:
@@ -345,7 +346,6 @@ rig-cli-mr-artifact:
     expose_as: "rig-linux-x64"
     paths:
       - dist/rig-linux-x64
-      - dist/rig-linux-arm64
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -395,25 +395,6 @@ rig-runtime-mr-artifact:
       - dist/rig-runtime-linux-x64.gz
       - dist/rig-runtime-linux-x64.gz.sha256
     expire_in: 2 weeks
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *rig_code_changes
-
-# The arm64 half of the same package. A separate job, so the preview, which
-# runs x64 only, does not wait for it.
-rig-runtime-mr-artifact-arm64:
-  stage: package
-  tags:
-    - nix
-  needs: []
-  before_script:
-    - !reference [.mbx, before_script]
-  script:
-    - mkdir -p dist
-    - bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
-    - bash scripts/ci/compress-runtime.sh dist/rig-runtime-linux-arm64
-    - ls -lh dist
-    - bash scripts/ci/upload-generic-package.sh rig-runtime "$CI_COMMIT_SHA" dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
