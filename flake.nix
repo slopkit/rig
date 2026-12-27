@@ -271,6 +271,26 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          bundled-cinetic-layer = pkgs.runCommand "rig-bundled-cinetic-layer" { } ''
+            test "${workspace.rig.layers.cinetic.name}" = cinetic
+            test "${builtins.concatStringsSep "," workspace.rig.layers.cinetic.compose}" = node
+            test "${toString (builtins.length workspace.rig.layers.cinetic.packages)}" -gt 0
+            test "${toString (builtins.length workspace.rig.layers.cinetic.skills)}" = 2
+            test "${builtins.concatStringsSep "," (map (s: s.name) workspace.rig.layers.cinetic.skills)}" = "cinetic,cinetic-studio"
+            test "${builtins.concatStringsSep "," (map (s: s.repo) workspace.rig.layers.cinetic.skills)}" = "Leonxlnx/cinetic,Leonxlnx/cinetic"
+            test "${builtins.concatStringsSep "," (map (s: s.rev) workspace.rig.layers.cinetic.skills)}" = "3f7836b6b7b49f09c4b9768d8930b1ca8004164b,3f7836b6b7b49f09c4b9768d8930b1ca8004164b"
+            test "${builtins.concatStringsSep "," (map (s: s.skill) workspace.rig.layers.cinetic.skills)}" = "cinetic,cinetic-studio"
+            test -n "${workspace.rig.layers.cinetic.secrets.CINETIC_BROWSER.default}"
+            test -n "${workspace.rig.layers.cinetic.secrets.CINETIC_NODE_MODULES.default}"
+            hosts="${builtins.concatStringsSep "," (map (n: n.domain) workspace.rig.layers.cinetic.sandbox.networkAllow)}"
+            test "$hosts" = "assets.mixkit.co,mixkit.co,cdn.coverr.co,coverr.co,isorepublic.com,burst.shopifycdn.com,opengameart.org,kenney.nl,incompetech.com,api.svgl.app,svgl.app,cdn.jsdelivr.net"
+            case "$hosts" in *"*"*) echo "wildcard egress host in cinetic: $hosts" >&2; exit 1;; esac
+            test "${builtins.concatStringsSep "," catalog.agents.cinetic-demo.compose}" = "base,node,cinetic,opencode,openrouter"
+            test "${catalog.agents.cinetic-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+            test "${catalog.agents.cinetic-demo.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
+            test "${builtins.concatStringsSep "," (lib.filter (n: builtins.elem "cinetic" catalog.agents.${n}.compose) (builtins.attrNames catalog.agents))}" = "cinetic-demo"
+            touch "$out"
+          '';
           # Ponytail is skills, one AGENTS.md line and command files: it grants
           # nothing, and only its demo composes it. The demo's model is set on
           # the agent, so openrouter's other agents keep theirs. Then OpenCode
@@ -303,7 +323,7 @@
                 test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
                 test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = diagram-design-demo,marketing-skills-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,ponytail-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
