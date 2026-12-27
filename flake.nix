@@ -590,10 +590,12 @@
             test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
             touch "$out"
           '';
-          # T3's launch script against the t3-env layer's `t3` stand-in.
-          t3-env-launcher = pkgs.runCommand "rig-t3-env-launcher" { nativeBuildInputs = [ pkgs.curl pkgs.jq pkgs.procps pkgs.python3 ]; } ''
+          # T3's launch script against the t3-env layer's `t3` stand-in, and the
+          # parts of the session view that need no T3.
+          t3-env-launcher = pkgs.runCommand "rig-t3-env-launcher" { nativeBuildInputs = [ pkgs.curl pkgs.jq pkgs.nodejs-slim pkgs.procps pkgs.python3 ]; } ''
             cp -r ${./layers/t3-env} t3-env
             bash t3-env/test-t3.sh
+            node --test t3-env/test-view.mjs
             touch "$out"
           '';
         };

@@ -11,7 +11,11 @@
 #   already runs;
 # - each side sees the other's files as its own, set-id bits do nothing, and
 #   the home cannot take the mount away;
-# - a revoked token empties the view.
+# - a revoked token empties the view;
+# - git in ~/sessions runs a session's programs without the owner's access
+#   (layers/t3-env/test-git.sh);
+# - the layer's service runs, runs again after it ends, and comes back with the
+#   runtime.
 #
 # The VM has no network. Its agents come from a workspace cut down to them,
 # as in nix/rig-box/test.nix.
@@ -187,6 +191,28 @@ pkgs.testers.runNixOSTest {
         for attack in ["umount ~/sessions/alice-1", "mount -o remount,suid ~/sessions/alice-1", "rmdir ~/sessions/alice-1", "touch ~/sessions/x"]:
             runner.fail(ssh("alice", attack))
 
+    with subtest("git and glab in a session's files run nothing with the owner's access"):
+        runner.copy_from_host("${../../layers/t3-env/test-git.sh}", "/root/test-git.sh")
+        home("alice", "mkdir -p ~/projects")
+        out = runner.succeed(ssh("alice", "bash -s ~/sessions/alice-1") + " < /root/test-git.sh || true")
+        assert "FAIL" not in out and out.count("ok   ") > 20, out
+
+    with subtest("the layer's service runs as long as the home is used"):
+        status = "cat ~/.t3/rig-view/status"
+        runner.wait_until_succeeds(ssh("alice", f"{status} | grep -q '^off: no T3 server runs here'"), timeout=60)
+        service = "pgrep -f lib/rig-t3/service.mjs"
+        first = home("alice", service).split()
+        assert len(first) == 1, first
+        home("alice", f"kill {first[0]}")
+        runner.wait_until_succeeds(ssh("alice", f"{service} | grep -vqx {first[0]}"), timeout=60)
+        # A server that a login of T3 started, as its launcher leaves it. The
+        # restart of the runtime below ends it, and the service starts it again.
+        home(
+            "alice",
+            "d=~/.t3/ssh-launch/one; mkdir -p $d; echo managed > $d/managed; echo 3999 > $d/port; echo 999999 > $d/pid;"
+            " printf '#!/bin/sh\\ntouch ~/started; sleep 60\\n' > $d/run-t3.sh; chmod +x $d/run-t3.sh",
+        )
+
     with subtest("a running process sees sessions come and go"):
         home("alice", "nohup sh -c 'while :; do ls ~/sessions > ~/seen.tmp; mv ~/seen.tmp ~/seen; sleep 0.2; done' >/dev/null 2>&1 &")
         ids["alice-2"] = session("alice-2", tokens["alice"])
@@ -213,5 +239,9 @@ pkgs.testers.runNixOSTest {
         runner.wait_for_open_port(2222)
         runner.wait_until_succeeds(ssh("alice", "test -e ~/sessions/alice-1/new"), timeout=120)
         assert runner.succeed("grep -c ' /data/views ' /proc/self/mountinfo").strip() == "1"
+
+    with subtest("and brings a used home's service back without a login"):
+        runner.succeed("systemctl stop rig-runtime; find /data/sessions -path '*/home/started' -delete; systemctl start rig-runtime")
+        runner.wait_until_succeeds("find /data/sessions -path '*/home/started' | grep -q .", timeout=180)
   '';
 }

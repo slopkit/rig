@@ -1,6 +1,6 @@
 # Design: a T3 home shows its owner's rig sessions, and T3 leaves the core
 
-**Status:** Agreed with the user on 2026-12-27. Built so far: section 1, and section 2 without the session view and the supervised service, and section 7. The prototype of the live view passed (section 5)
+**Status:** Agreed with the user on 2026-12-27. Sections 1 to 7 are built. Open: the daily check (Order, 7) and the proposal to T3 (Order, 8)
 **Date:** 2026-12-27
 **Related:** [hosted T3 environment](./2026-12-23-hosted-t3-environment-design.md), [ADR: personal homes](../../adr/2026-12-27-personal-homes-adr.md), [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [rig box](./2026-12-19-rig-box-design.md), [T3 session lifecycle](./2026-12-19-t3-session-lifecycle-design.md), [session isolation](../../architecture/session-isolation.md)
 
@@ -178,13 +178,10 @@ home's user and the session's user each see their own uid. Agency does not chang
 and sessions keep separate users.
 
 The home's processes have their mount namespace from the start, so a new session
-must appear without restarting them. The intended mechanism is a runtime-owned
-directory with mount propagation into the home, and idmapped mounts below it.
-Both need proof on the hosted node's kernel and filesystem.
-
-If it fails, the alternative is creating Agency sessions inside the home's
-workdir. That shares one user between a role and the home and changes Agency, so
-it goes back to the user first.
+must appear without restarting them. The runtime owns a shared directory that
+propagates into the home, with one idmapped mount per session below it
+([session isolation](../../architecture/session-isolation.md)). The VM check `homes`
+covers it on ext4.
 
 Mounts go away with the session. A path swapped for a link by either side must
 not escape, as with the home mapping (`openat2`, `RESOLVE_BENEATH`).
@@ -221,8 +218,24 @@ passed every criterion under Order. What it settled:
   already has. The helper waits for that before it sends anything.
 - **The idle timeout** no longer matters. T3 releases the session, and the next
   announced message opens it again.
-- **The session's folder** needs a second call after the import
-  (`thread.metadata.update` with `worktreePath`); the prototype did not test it.
+- **The session's folder** is set by a second call after the import
+  (`thread.metadata.update` with `worktreePath`).
+
+What building it added:
+
+- **Settings stay the session's.** T3 would switch an imported session to its own
+  default model. The adapter tells T3 of no settings for such a session and refuses
+  changes; the helper sets the agent's name as the thread's label.
+- **T3's MCP server is left out.** T3 sends its own tools with a token on load; the
+  session could not start them and the token is not for it.
+- **Deleting a project is not deleting sessions.** T3 removes a project's threads one
+  by one. The helper deletes a session only when its project is still there three
+  seconds later. A removed project's sessions stay and are not shown again. A thread
+  that went while the helper was not running deletes nothing. T3 before 0.1.19 does
+  not tell a deleted thread from an archived one, so there the session stays too.
+- **Projects** are clones in `~/projects/<host>/<path>`. A remote is text the session
+  wrote: only a checked host and path are taken from it. Without access to the
+  repository the folder is an empty repository with that remote.
 
 The helper also:
 
@@ -239,11 +252,26 @@ the prototype's suite against the newest nightly.
 
 **Logins.** The layer adds `glab` and `gh`. The holder signs in once per host.
 
+**Other sessions' repositories are hostile.** A repository names programs that git
+runs (hooks, `core.fsmonitor`, filters, `diff.external`), and in the home its files
+look like the holder's. So:
+
+- `git` in `~/sessions` runs in a sandbox of its own: that session's folder, the store
+  and the `/tmp` folders T3 names, with no network, home or token. `push`, `fetch`,
+  `pull`, `clone` and `ls-remote` are refused; the session does those.
+- `glab` and `gh` run in an empty stand-in repository with the checked branch and
+  remotes, because glab reads a config file inside `.git` that says where a login is
+  sent.
+
+**The server between logins.** After a restart of the runtime the helper starts T3's
+last server again from the launcher's records, under the launcher's lock.
+
 ### 6. Agency
 
-One prompt addition: a role that receives a human's answer in its session, while
-its merge request carries `human::question`, records the answer in a note, clears
-the label and continues. Nothing else in Agency refers to T3 or to this feature.
+A role that receives a human's answer in its session, while its merge request
+carries `human::question`, records the answer in a note, clears the label and
+continues. Roles had no way to clear that label, so this took a tool,
+`mr_record_answer`, next to the prompt addition (slopkit/agency!416). Nothing else in Agency refers to T3 or to this feature.
 
 ### 7. Rig box
 
@@ -306,13 +334,15 @@ real-root runtime shows those faults.
 - **Memory.** One T3 server measured about 560 MB on a workstation; the hosted
   node had about 15 GB free.
 
-## Open questions
+- **T3's checkpoints write to a role's repository.** Refs below `refs/t3/` and their
+  objects. A role pushes branches by name, so they stay local.
 
-- Do T3's checkpoints write refs into a role's repository, and do they disturb
-  Agency's git work? If so they are off for these threads.
-- Does T3 let an idle, always-on server be told apart from a used one, for the
-  48-hour rule?
-- What does Agency do when a session it expects was deleted from T3?
+## Answered while building
+
+- An idle server is told from a used one by its SSH connections: the desktop keeps
+  one open while it is connected.
+- A role's session deleted from T3 is gone for Agency as well. The next event on its
+  merge request creates a new one, which starts without the old conversation.
 
 ## Out of scope
 

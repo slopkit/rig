@@ -38,8 +38,13 @@ declarations out. There is no new kind of layer and no layer code in the runtime
      home token, which delegates to the owner and mints nothing.
    - `workspace`: the owner's other sessions may work in a directory of the home.
    - `artifacts`: releases the runtime downloads once for every home.
+   - `sessionView`: the workdirs of the sessions the owner reaches, at `~/sessions`.
+   - `service`: one command the runtime keeps running in a home that is used.
 4. **One owner, one home per login.** The name is the login and 12 hex characters
-   of the owner id's SHA-256. `Token::reaches_session` alone decides who enters.
+   of the owner id's SHA-256. `Token::reaches_session` alone decides who enters, and
+   what the home token lists, reads, prompts, deletes and sees in `~/sessions`. The
+   administrator's home reaches the tenants in `RIG_ADMIN_HOME_TENANTS`, which the
+   operator lists; without it, only what the home created.
 5. **A home asks, the runtime fetches.** `POST /v1/homes/artifacts/<name>` with the
    home's own token names a version. The runtime takes the URLs from the image,
    checks the archive against the release's checksum list, and shows it read-only
@@ -48,7 +53,13 @@ declarations out. There is no new kind of layer and no layer code in the runtime
 6. **A home follows its agent's image.** It lives for months, so a login starts it
    over in place when the image changed and nothing runs in it. Files, workdir,
    name and tokens stay; the per-session Nix overlay goes.
-7. **What a program needs beyond that is its layer's business.** Finding the
+7. **A view shares files, not trust.** Each session keeps its own user; the mount
+   translates owners. A workdir can hold anything its session wrote, so a program in
+   the home that acts on file contents (git, forge CLIs) must sandbox itself.
+8. **A service lives as long as somebody uses the home.** Use is an SSH connection.
+   The runtime starts the service with the first login and after its own restart, and
+   stops the whole home when nobody connected for the declared time.
+9. **What a program needs beyond that is its layer's business.** Finding the
    version T3's launcher wants, linking it where T3 looks and seeding T3's settings
    are scripts in `layers/t3-env`.
 
