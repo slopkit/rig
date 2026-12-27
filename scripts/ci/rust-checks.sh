@@ -66,6 +66,12 @@ source "$root/scripts/lib/rust-toolchain.sh"
     mbx clippy --manifest-path "$manifest" --all-targets -- -D warnings
     cargo fmt --manifest-path "$manifest" --all -- --check
   done
+  # A branch that writes the shared cache would upload every linked test binary
+  # (300-570 MB each) to a server that cannot take them: the uploads time out,
+  # nothing is published, and the job waits about eight minutes for them. Leave
+  # test binaries out of the cache there. What a test build compiles is still
+  # published, and proc macros were cached by the lint step above.
+  if [ "${MBX_REMOTE_MODE:-}" = read-write ]; then export MBX_CACHE_LINKS=0; fi
   for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
     echo "test: $manifest"
     mbx test --manifest-path "$manifest"
