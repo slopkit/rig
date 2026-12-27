@@ -1,6 +1,6 @@
 # Design: a T3 home shows its owner's rig sessions, and T3 leaves the core
 
-**Status:** Draft, decisions agreed with the user on 2026-12-27; nothing is built
+**Status:** Agreed with the user on 2026-12-27. Built so far: section 1. The prototype of the live view passed (section 5)
 **Date:** 2026-12-27
 **Related:** [hosted T3 environment](./2026-12-23-hosted-t3-environment-design.md), [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [rig box](./2026-12-19-rig-box-design.md), [T3 session lifecycle](./2026-12-19-t3-session-lifecycle-design.md), [session isolation](../../architecture/session-isolation.md)
 
@@ -16,8 +16,9 @@ Two constraints:
 - **Rig does not know T3.** T3 support is a layer on general extension points.
   A runner without the layer has no T3 behaviour, and Agency works the same with
   T3 absent or down.
-- **The desktop stays the official T3 build.** Only the server on the runtime
-  differs, and it is the official release changed in memory at start.
+- **T3 stays the official build**, on the desktop and on the runtime. The first
+  plan changed the server in memory at start; the prototype showed that nothing
+  in T3 has to change.
 
 ## Decisions
 
@@ -34,11 +35,10 @@ Two constraints:
 | Notifications | Every finished turn, T3's default |
 | Merge requests | The holder's own GitLab or GitHub login, entered in the home |
 | `human::question` answered in T3 | The role records the answer on the merge request and clears the label |
-| Patch does not fit a T3 version | The last working version runs |
+| A T3 version breaks the view | The home runs it anyway and says the view is off; chats started in T3 keep working |
 | T3 server | Always on; stops after 48 hours without a connected client |
 | Rollout | Every home at once, after an independent security review and a two-tenant test. No separate user approval |
 | `rig box setup` | Sets up the runtime only. `--with t3-env` runs the steps the layer ships |
-| Live view proves infeasible | Stop and rethink. No source fork, no release without it |
 
 ## What happens today
 
@@ -73,9 +73,9 @@ that closes it. For any other session it ends this connection's relay and
 answers success. Creation over ACP is recorded on the session; a record without
 the field counts as not created over ACP.
 
-T3's Stop button is `session/cancel` and keeps working. `session/cancel` also
-drops queued prompts, so an implementation must check whether it would drop
-another client's, and drop only the caller's if so.
+T3's Stop button is `session/cancel`, which stops only what its own connection
+asked for. Stopping a turn someone else started is a separate request,
+`_rig/cancel_turn`.
 
 **Archive means two things.** In rig, `archived` is a power state the reaper sets
 on its own: an idle session's processes are parked after 15 minutes, a message
@@ -87,8 +87,8 @@ neither side sets the other:
 - Archiving a thread leaves the session alone, and later turns do not bring the
   thread back. T3 cancels a busy thread's work when it is archived
   (`Orchestrator.ts`), so for these threads that cancel must not reach the
-  session, while the one from Stop must. The prototype has to show how the two
-  are told apart.
+  session, while the one from Stop must. The adapter (section 5) waits two seconds
+  after a cancel and drops it when the thread turned out to be archived.
 - Rig's `recycled` state is what settles the thread, because the files are gone.
 
 ### 2. Extension points
@@ -157,9 +157,9 @@ excluded: T3 homes, and the sessions T3 threads already run on.
 
 Listing gets an explicit "any folder" request. The default for `session/list`
 with a `cwd` does not change. Listing and reading must not resume a stopped
-session: a new read-only follow replays the transcript and streams updates, and
-only a prompt resumes. Without it, showing every state would start every stopped
-session.
+session: `session/load` with `_meta.rig.resume: false` replays the transcript and
+streams updates, and only a prompt resumes. Without it, showing every state would
+start every stopped session.
 
 ### 4. Files of other sessions
 
@@ -184,36 +184,49 @@ not escape, as with the home mapping (`openat2`, `RESOLVE_BENEATH`).
 
 Everything below lives in `layers/t3-env`.
 
-**Preload.** T3's release is a Node single executable that honours
-`NODE_OPTIONS`. A preload script sees each embedded chunk through `node:sea`
-before it runs and may replace its source. This was verified on 2026-12-27 with
-`0.1.19-nightly.20261227.6872`: a preload changed the version `t3 --version`
-prints, with the file on disk unchanged. The script removes itself from
-`NODE_OPTIONS` so that no program T3 starts inherits it.
+**Live turns.** T3's ACP adapter shows only turns that T3 itself started, so the
+layer lets T3 start them. Two processes do that:
 
-Patches anchor on text that survives minification (messages, property names,
-kept function names), must match exactly once, and apply all or nothing.
+- The **helper** follows the owner's sessions (`_rig/follow_turns`) and drives T3's
+  own WebSocket API. When a turn starts that T3 did not ask for, it sends that
+  turn's prompt to the thread as a message, queued after whatever runs there.
+- The **adapter** is the command T3 runs as its "Rig" provider, around `rig acp`.
+  When the prompt it gets is one the helper announced, it does not send it to the
+  session. It replays what that turn produced so far, streams the rest, and answers
+  when the turn ends (`_rig/turn`).
 
-**Live turns** are the one patch known to be needed. T3 must show a turn another
-client started, on a thread that may never have had a turn of its own, and keep
-following after its idle timeout.
+The external prompt therefore shows as a user message, and the turn has everything
+a T3 turn has: a running state, Stop, a checkpoint, a notification.
 
-**Helper.** A process in the home that follows the owner's sessions and drives
-T3's own API:
+The prototype ran this against unchanged T3 servers with a scripted agent and
+passed every criterion under Order. What it settled:
+
+- **Which turns are new.** The adapter names its own turns (`_meta.rig.turnId`) and
+  both processes record every turn T3 has shown. The helper compares a session's
+  transcript with that record, so a turn missed while T3 was down is sent later,
+  once and in order.
+- **A message during such a turn.** Whether T3 queues or steers, the adapter lets
+  the running turn go on, and rig runs the message after it.
+- **A T3 restart** makes T3 send "Continue where you left off". When the turn it cut
+  is one the session kept running, the adapter reattaches to it after the updates T3
+  already has. The helper waits for that before it sends anything.
+- **The idle timeout** no longer matters. T3 releases the session, and the next
+  announced message opens it again.
+- **The session's folder** needs a second call after the import
+  (`thread.metadata.update` with `worktreePath`); the prototype did not test it.
+
+The helper also:
 
 - finds the repository from the session's git remote and creates its T3 project
-- imports the session as a thread whose folder is its mount
-- fills in turns missed while T3 was down, without duplicates
+- imports the session as a thread (`server.importAcpRegistrySession`)
 - settles the thread when the session is recycled
 - deletes the rig session when the thread is deleted
 
-T3's import call always binds a thread to the project folder. Setting the
-session's folder needs a second call or a second patch; the prototype decides.
-
-**Versions.** The launcher runs the version the desktop asks for. When the patch
-does not fit it, the layer serves the last version that passed under the requested
-one. An unpatched newer server must never open the home's database, or the older
-one may refuse it. The home says which version runs and why.
+**Versions.** The launcher runs the version the desktop asks for, unchanged. The
+API calls and the one T3 text the adapter knows ("Continue where you left off") may
+change between nightlies. When a call the view needs is refused, the helper stops,
+says so in the home, and leaves T3 working as it does today. The daily check runs
+the prototype's suite against the newest nightly.
 
 **Logins.** The layer adds `glab` and `gh`. The holder signs in once per host.
 
@@ -233,24 +246,24 @@ Existing boxes keep working, and a rerun of setup on one keeps its T3.
 ## Order
 
 1. **Detach fix** (section 1), released on its own.
-2. **Throwaway prototype** of the live view on a local rig, not merged. It passes
-   when, on at least three nightlies:
+2. **Throwaway prototype** of the live view on a local rig, not merged. It passed
+   on 0.1.18-nightly.20261223.6656 and 0.1.19-nightly.20261227.6859, and on
+   0.1.19-nightly.20261227.6872 without the idle-timeout check:
    - a turn started outside T3 appears while it runs, on a freshly imported thread
    - it still does after T3's idle timeout
    - turns missed during a T3 restart appear once, in order
    - a message from T3 during such a turn is queued and answered
    - Stop ends such a turn, and archiving the thread does not
-
-   **If it fails, stop and return to the user.**
 3. **Extension points** (section 2) and the box split (section 7), with no change
    in behaviour. An ADR records them and amends the T3 box ADR.
 4. **Reach and session view** (sections 3 and 4), starting with the mount proof.
-5. **Layer**: preload, helper, version fallback, logins; and the Agency prompt.
+5. **Layer**: adapter, helper, logins; and the Agency prompt.
 6. **Security review and two-tenant test**, then deploy for every home.
 7. **Daily check** of the newest nightly in CI. A failure opens an issue that
    Agency picks up.
-8. **Upstream**: once it runs well, draft the live-view change for the T3 project.
-   The user approves the text before it is posted.
+8. **Upstream**: once it runs well, draft a proposal for the T3 project: show turns
+   another client started, and let a client name a message's sender. The user
+   approves the text before it is posted.
 
 ## Tests
 
@@ -264,7 +277,7 @@ Existing boxes keep working, and a rerun of setup on one keeps its T3.
 - A session created and one deleted while the home runs appear in and leave
   `~/sessions` without a restart.
 - Files written from either side have the right owner on the other.
-- A patch that matches zero or two places leaves the last working version running.
+- A T3 server that refuses a call the helper needs still runs chats started in T3.
 - A runner without the layer has no `t3` login.
 
 Mounts, users and network are tested on a review app on the hosted node: only a
@@ -275,8 +288,10 @@ real-root runtime shows those faults.
 - **The home token is always there.** Anything running in a home can read, prompt,
   edit and delete all its owner's sessions.
 - **Edits can collide.** The holder and a role write to the same files.
-- **Upkeep follows T3.** T3 releases several nightlies a day, and the two adapter
-  files behind the live view had 27 commits between 0.1.17 and 0.1.18.
+- **Upkeep follows T3.** T3 releases several nightlies a day, and its WebSocket API
+  is not a stable one.
+- **A foreign prompt looks like the holder's.** T3 has no way for a client to send a
+  message in someone else's name.
 - **Memory.** One T3 server measured about 560 MB on a workstation; the hosted
   node had about 15 GB free.
 
