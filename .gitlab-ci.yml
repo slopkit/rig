@@ -581,3 +581,16 @@ stop_review:
 protector:check:
   tags:
     - nix
+
+# TypeScript 7 and oxlint. Nothing is compiled: the sources run as they are.
+check:types:
+  stage: check
+  tags: [nix]
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+  variables:
+    NIX_CONFIG: "experimental-features = nix-command flakes"
+  script:
+    - nix shell nixpkgs#bun nixpkgs#nodejs_24 -c sh -euc 'bun install --frozen-lockfile && bun run check'
