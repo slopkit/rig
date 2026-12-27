@@ -199,16 +199,17 @@ compiled from `mbx-cache.techtailors.net`; without it the store stays local unde
 `~/.cache/mbx`. Outside devenv, `bash scripts/install-mbx.sh` installs the same
 release into `~/.local/bin`.
 
-### Rig box (T3 Code environment)
+### Rig box
 
-On a Linux host you reach from T3 Code (desktop, web, mobile), `rig box setup` runs the runtime as a systemd user service, installs T3 and its background service, adds a "Rig" provider whose models are the host's agents, and prints the SSH, Caddy and T3 Connect routes. It asks before each change and prints anything that needs root.
+On a Linux host, `rig box setup` runs the runtime as a systemd user service. `--with t3-env` also makes the host an environment for T3 Code (desktop, web, mobile): it installs T3 and its background service, adds a "Rig" provider whose models are the host's agents, and prints the SSH, Caddy and T3 Connect routes. Setup asks before each change and prints anything that needs root. A rerun includes the add-ons the host already has.
 
 ```bash
-rig box setup --agents wito-opencode,claude-code --hostname t3.box.example.com
+rig box setup --agents wito-opencode,claude-code
+rig box setup --with t3-env --set hostname=t3.box.example.com
 rig box status
 ```
 
-NixOS hosts use the `services.rig-box` module instead. Details: [`AGENTS.md`](./AGENTS.md#rig-boxes-rig-box-setup).
+NixOS hosts use the `services.rig-box` module instead. Details: [design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
 
 ### Transcript retention
 
@@ -243,7 +244,7 @@ rig agents as the models of one "Rig" provider:
 
 ```nix
 # flake inputs: rig.url = "git+https://gitlab.techtailors.net/slopkit/rig";
-imports = [ rig.nixosModules.rig-box ];
+imports = [ rig.nixosModules.rig-box-t3-env ];   # rig-box alone: the runtime only
 services.rig-box = {
   enable = true;
   user = "alice";
@@ -253,8 +254,7 @@ services.rig-box = {
 };
 ```
 
-Details: [`AGENTS.md`](./AGENTS.md#rig-box-a-runner-that-is-also-a-t3-code-environment),
-[design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
+Details: [design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
 
 ## Direnv
 

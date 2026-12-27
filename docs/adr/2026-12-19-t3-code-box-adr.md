@@ -1,6 +1,6 @@
 # ADR: A rig runner doubles as a T3 Code remote environment
 
-**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket; then T3's scoped token); amended 2026-12-23 (the hosted runtime becomes an environment too, rules 6 to 9); amended 2026-12-27 (rules 6 and 8 follow the [personal homes ADR](./2026-12-27-personal-homes-adr.md))
+**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket; then T3's scoped token); amended 2026-12-23 (the hosted runtime becomes an environment too, rules 6 to 9); amended 2026-12-27 (rules 6 and 8 follow the [personal homes ADR](./2026-12-27-personal-homes-adr.md); T3 is an add-on of a box)
 **Date:** 2026-12-19
 **Deciders:** SlopKit maintainers
 **Related:** [Agents as ACP models ADR](./2026-12-19-agents-as-acp-models-adr.md), [JWT tokens and secret bags ADR](./2026-12-19-jwt-tokens-secret-bags-adr.md), [Editor ACP proxy ADR](./2026-10-31-editor-acp-proxy-adr.md), specs: [rig box](../superpowers/specs/2026-12-19-rig-box-design.md), [agents as models](../superpowers/specs/2026-12-19-acp-agents-as-models-design.md), [T3 session lifecycle](../superpowers/specs/2026-12-19-t3-session-lifecycle-design.md), [Claude Code and Codex layers](../superpowers/specs/2026-12-19-claude-code-codex-layers-design.md), [token secret bags](../superpowers/specs/2026-12-19-token-secret-bags-design.md)
@@ -58,7 +58,9 @@ Supporting decisions:
    rows (editor ACP proxy ADR, alternative 6): rig owns the box's T3, not the
    laptop's.
 7. **Two installers, built in parallel.** A NixOS module `services.rig-box`
-   and `rig box setup` for other Linux hosts.
+   and `rig box setup` for other Linux hosts. *Amended 2026-12-27:* both set up
+   the runtime; T3 Code is the `t3-env` add-on (`--with t3-env`,
+   `nixosModules.rig-box-t3-env`), whose steps live in `layers/t3-env/box/`.
 
 ## Normative rules
 

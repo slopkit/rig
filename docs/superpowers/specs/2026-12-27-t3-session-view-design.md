@@ -1,6 +1,6 @@
 # Design: a T3 home shows its owner's rig sessions, and T3 leaves the core
 
-**Status:** Agreed with the user on 2026-12-27. Built so far: section 1, and section 2 without the session view and the supervised service. The prototype of the live view passed (section 5)
+**Status:** Agreed with the user on 2026-12-27. Built so far: section 1, and section 2 without the session view and the supervised service, and section 7. The prototype of the live view passed (section 5)
 **Date:** 2026-12-27
 **Related:** [hosted T3 environment](./2026-12-23-hosted-t3-environment-design.md), [ADR: personal homes](../../adr/2026-12-27-personal-homes-adr.md), [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [rig box](./2026-12-19-rig-box-design.md), [T3 session lifecycle](./2026-12-19-t3-session-lifecycle-design.md), [session isolation](../../architecture/session-isolation.md)
 
@@ -249,7 +249,9 @@ the label and continues. Nothing else in Agency refers to T3 or to this feature.
 
 `rig box setup` and `services.rig-box` set up the runtime. An add-on ships its own
 steps in the same shape: check, ask, apply. `--with t3-env` runs the T3 ones. These
-run on the user's own machine as that user, never on a hosted runner.
+run on the user's own machine as that user, never on a hosted runner. They live in
+the layer's directory and are compiled into `rig`: code from an image never runs
+outside a sandbox ([add-ons](./2026-12-19-rig-box-design.md#add-ons)).
 Existing boxes keep working, and a rerun of setup on one keeps its T3.
 
 ## Order

@@ -609,18 +609,25 @@
             version = lib.trim (builtins.readFile ./VERSION);
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ];
+              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ./layers/t3-env/box ];
             };
           };
         in {
           rig = rigPackages.rig;
           rig-runtime = rigPackages.runtime;
-          t3code = pkgs.callPackage ./nix/t3code.nix { };
+          t3code = pkgs.callPackage ./layers/t3-env/box/t3code.nix { };
         };
       packages = builtins.mapAttrs
         (system: packages: packages // lib.optionalAttrs (builtins.elem system linuxSystems) (boxPackages system))
         workspace.packages;
       rigBoxModule = import ./nix/rig-box/module.nix { rigPackages = packages; };
+      # The box with an add-on beside the runtime: T3 Code.
+      rigBoxT3Module = {
+        imports = [
+          rigBoxModule
+          (import ./layers/t3-env/box/module.nix { rigPackages = packages; })
+        ];
+      };
       # The VM test's agent workspace: this repo cut down to the echo agent.
       # Its echo outputs are the same store paths as this flake's.
       boxTestWorkspace = lib.fileset.toSource {
@@ -639,7 +646,7 @@
       boxChecks = {
         x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          rigModule = rigBoxModule;
+          rigModule = rigBoxT3Module;
           nixpkgsSrc = nixpkgs.outPath;
           workspaceSrc = boxTestWorkspace;
           echoAgent = packages.x86_64-linux.agents-echo;
@@ -653,6 +660,7 @@
       rig = workspace.rig;
       inherit packages;
       nixosModules.rig-box = rigBoxModule;
+      nixosModules.rig-box-t3-env = rigBoxT3Module;
       cross = builtins.listToAttrs (map
         (target: {
           name = target;

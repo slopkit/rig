@@ -1,7 +1,7 @@
-//! The scoped token a box's T3 server hands to `rig acp`.
+//! The scoped token a program beside a box's runtime (an add-on) holds.
 //!
 //! The runtime's administrative token stays in `box-admin-token`, read by the
-//! runtime unit and, through `runtime.json`, by the box owner's `rig`. T3 gets
+//! runtime unit and, through `runtime.json`, by the box owner's `rig`. An add-on gets
 //! a JWT minted by the runtime (`POST /v1/tokens`) in `box-runtime-token`,
 //! with the scopes `rig acp` needs and nothing else:
 //!
@@ -13,7 +13,7 @@
 //!   (`POST /v1/sessions/{id}/files`).
 //!
 //! No `agents` claim: the runner's `[acp] agents` catalog already decides what
-//! T3's picker offers, and a copy in the token would need a re-mint and a T3
+//! an editor is offered, and a copy in the token would need a re-mint and a
 //! restart whenever that list changes. No expiry: the token is re-minted when
 //! it stops validating, not on a clock.
 //!
@@ -21,7 +21,7 @@
 //! kept. Otherwise (missing, revoked, expired, minted by another runner key,
 //! other scopes, or the administrative token of the old layout) a new one is
 //! minted with `replaces` set to the old one, so the runtime moves the sessions
-//! the old token created to the new one and T3's threads keep loading.
+//! the old token created to the new one and an editor's threads keep loading.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -33,13 +33,8 @@ use crate::core::error::RigError;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::RuntimeEndpoint;
 
-/// The scopes T3's token holds, sorted.
+/// The scopes the token holds, sorted.
 pub const SCOPES: [&str; 3] = ["acp", "session:create", "upload"];
-
-/// The label the runtime records for T3's token.
-pub fn label(host: &str) -> String {
-    format!("t3 on {host}")
-}
 
 /// How long [`ensure`] waits for the runtime to answer `/healthz` by default:
 /// a runtime unit that just started may still be opening its stores.
@@ -51,7 +46,7 @@ pub fn is_jwt(token: &str) -> bool {
     token.starts_with("rigjwt1.")
 }
 
-/// Where T3's token stands.
+/// Where the token stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
     /// The runtime accepts it with exactly [`SCOPES`] and no agent list.
@@ -69,7 +64,7 @@ pub struct Outcome {
     /// Why a token was minted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The token id (`jti`) T3 now holds, when minted.
+    /// The token id (`jti`) now held, when minted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// The token the new one replaced and how many sessions moved to it.
@@ -89,6 +84,9 @@ pub struct Target {
     pub url: String,
     pub admin_token_file: PathBuf,
     pub token_file: PathBuf,
+    /// Who holds it, for messages (`T3`).
+    pub holder: String,
+    /// The label the runtime records for it.
     pub label: String,
 }
 
@@ -119,27 +117,29 @@ pub fn wait_healthy(url: &str, wait: Duration) -> Result<(), RigError> {
 }
 
 /// Ask the runtime whether `current` (the token file's contents) is a token
-/// T3 can keep. `admin` is the administrative token: the old layout kept it in
-/// T3's file, and it is never kept there.
-pub fn check(url: &str, current: Option<&str>, admin: &str) -> Result<Check, RigError> {
+/// the holder can keep. `admin` is the administrative token: the old layout
+/// kept it in the same file, and it is never kept there.
+pub fn check(target: &Target, current: Option<&str>, admin: &str) -> Result<Check, RigError> {
+    let Target { url, holder, .. } = target;
     let Some(current) = current else {
         return Ok(Check::Mint("no token yet".into()));
     };
     if current == admin || !is_jwt(current) {
-        return Ok(Check::Mint(
-            "T3 held the administrative token; it gets a scoped one".into(),
-        ));
+        return Ok(Check::Mint(format!(
+            "{holder} held the administrative token; it gets a scoped one"
+        )));
     }
     let Some(tokens) = block_on(client(url, current)?.own_tokens())? else {
-        return Ok(Check::Mint(
-            "the runtime refuses T3's token (revoked, expired, or minted with another runner key)"
-                .into(),
-        ));
+        return Ok(Check::Mint(format!(
+            "the runtime refuses {holder}'s token (revoked, expired, or minted with another runner key)"
+        )));
     };
-    // A JWT lists itself first: what it minted is younger. T3's token mints
+    // A JWT lists itself first: what it minted is younger. This one mints
     // nothing, so the listing is the token alone.
     let Some(own) = tokens.first() else {
-        return Ok(Check::Mint("the runtime lists no token for T3's".into()));
+        return Ok(Check::Mint(format!(
+            "the runtime lists no token for {holder}'s"
+        )));
     };
     let mut scopes: Vec<String> = own["scopes"]
         .as_array()
@@ -153,14 +153,14 @@ pub fn check(url: &str, current: Option<&str>, admin: &str) -> Result<Check, Rig
     scopes.sort();
     if scopes != SCOPES || !own["agents"].is_null() || own["revoked"] == true {
         return Ok(Check::Mint(format!(
-            "T3's token has scopes {scopes:?}; it needs {SCOPES:?} and no agent list"
+            "{holder}'s token has scopes {scopes:?}; it needs {SCOPES:?} and no agent list"
         )));
     }
     Ok(Check::Valid)
 }
 
-/// Mint T3's token with the administrative token, replacing `replaces` when
-/// T3 held a JWT before. Returns the token and the runtime's answer.
+/// Mint a token with the administrative token, replacing `replaces` when the
+/// holder had a JWT before. Returns the token and the runtime's answer.
 pub fn mint(
     url: &str,
     admin: &str,
@@ -182,7 +182,7 @@ pub fn mint(
     Ok((token, answer))
 }
 
-/// Keep T3's token when the runtime accepts it, else mint one and write it to
+/// Keep the token when the runtime accepts it, else mint one and write it to
 /// `target.token_file` (mode 0600). Waits up to `wait` for the runtime.
 pub fn ensure(target: &Target, wait: Duration) -> Result<Outcome, RigError> {
     let admin = super::unit::read_token(&target.admin_token_file).ok_or_else(|| {
@@ -193,7 +193,7 @@ pub fn ensure(target: &Target, wait: Duration) -> Result<Outcome, RigError> {
     })?;
     wait_healthy(&target.url, wait)?;
     let current = super::unit::read_token(&target.token_file);
-    let reason = match check(&target.url, current.as_deref(), &admin)? {
+    let reason = match check(target, current.as_deref(), &admin)? {
         Check::Valid => {
             return Ok(Outcome {
                 state: "kept",
@@ -240,23 +240,28 @@ mod tests {
         let mut sorted = SCOPES;
         sorted.sort();
         assert_eq!(sorted, SCOPES);
-        assert_eq!(label("box"), "t3 on box");
     }
 
     #[test]
     fn the_administrative_token_or_an_opaque_one_is_replaced_without_a_call() {
         let admin = "a".repeat(64);
         // No runtime listens on the URL: these answers need none.
-        let url = "http://127.0.0.1:9";
-        assert!(matches!(check(url, None, &admin), Ok(Check::Mint(_))));
+        let target = Target {
+            url: "http://127.0.0.1:9".into(),
+            admin_token_file: PathBuf::new(),
+            token_file: PathBuf::new(),
+            holder: "T3".into(),
+            label: String::new(),
+        };
+        assert!(matches!(check(&target, None, &admin), Ok(Check::Mint(_))));
         assert!(matches!(
-            check(url, Some(&admin), &admin),
+            check(&target, Some(&admin), &admin),
             Ok(Check::Mint(reason)) if reason.contains("administrative")
         ));
         assert!(matches!(
-            check(url, Some("opaque"), &admin),
+            check(&target, Some("opaque"), &admin),
             Ok(Check::Mint(_))
         ));
-        assert!(check(url, Some("rigjwt1.x.y"), &admin).is_err());
+        assert!(check(&target, Some("rigjwt1.x.y"), &admin).is_err());
     }
 }

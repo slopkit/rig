@@ -90,20 +90,18 @@ pub fn run() -> i32 {
             BoxCmd::Setup {
                 yes,
                 agents,
-                hostname,
-                connect_for,
-                t3_version,
+                with,
+                set,
             } => crate::cli::commands::rigbox::setup(
                 &out,
                 &crate::cli::commands::rigbox::SetupOpts {
                     yes,
                     agents: rig_core::acp_config::normalize_agents(&agents),
-                    hostname,
-                    connect_for,
-                    t3_version,
+                    with,
+                    set,
                 },
             ),
-            BoxCmd::Status => crate::cli::commands::rigbox::status(&out),
+            BoxCmd::Status { with } => crate::cli::commands::rigbox::status(&out, &with),
             BoxCmd::Token {
                 url,
                 admin_token_file,

@@ -301,7 +301,7 @@ download, and `t3 serve` ran from the read-only bind.
 - `lifecycle` as in section 3, and T3's provider seeded into
   `~/.t3/userdata/settings.json` on first start (`providerInstances.rig`:
   `commandPath` = the layer's `rig`, `commandArgs = ["acp"]`), with the same
-  guard as `rigbox::t3_settings`.
+  guard as `layers/t3-env/box/settings.rs`.
 
 The hosted runner's catalog (`[acp] agents` in `RIG_USER_CONFIG`) lists the
 agents T3's model picker offers and leaves `t3-env` out; the SSH login resolves

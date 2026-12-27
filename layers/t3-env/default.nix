@@ -28,6 +28,7 @@ let
           ../../VERSION
           ../../rig-cli
           ../../runtime-rs
+          ./box
         ];
       };
     }).rig;

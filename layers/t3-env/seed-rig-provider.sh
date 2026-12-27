@@ -5,7 +5,7 @@
 # reads the file. It writes `providerInstances.rig` only when the file is
 # missing or empty, or is a JSON object whose `providerInstances` (an object
 # or absent) has no `rig`; anything else, including a `rig` the user changed,
-# is left alone. Same shape as rig box setup (rig-cli/src/rigbox/t3_settings.rs).
+# is left alone. Same shape as rig box setup (layers/t3-env/box/settings.rs).
 __rig_t3_seed() {
   command -v jq >/dev/null 2>&1 || return 0
   settings="${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json"
