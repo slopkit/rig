@@ -51,7 +51,7 @@ let
       mem
       pkgs.git
       pkgs.coreutils
-      pkgs.nodejs
+      pkgs.nodejs_26
     ];
     text = memEnv + ''
       # One MCP tool, `ask`; see ask.mjs.

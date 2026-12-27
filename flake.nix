@@ -458,7 +458,7 @@
             {
               src = ./layers/memory-services;
               agent = workspace.packages.${system}.agents-memory-ask;
-              nativeBuildInputs = [ pkgs.nodejs pkgs.bash pkgs.jq ];
+              nativeBuildInputs = [ pkgs.nodejs_26 pkgs.bash pkgs.jq ];
             }
             ''
               export HOME="$TMPDIR"
@@ -612,7 +612,7 @@
           '';
           # T3's launch script against the t3-env layer's `t3` stand-in, and the
           # parts of the session view that need no T3.
-          t3-env-launcher = pkgs.runCommand "rig-t3-env-launcher" { nativeBuildInputs = [ pkgs.curl pkgs.jq pkgs.nodejs-slim pkgs.procps pkgs.python3 ]; } ''
+          t3-env-launcher = pkgs.runCommand "rig-t3-env-launcher" { nativeBuildInputs = [ pkgs.curl pkgs.jq pkgs.nodejs-slim_26 pkgs.procps pkgs.python3 ]; } ''
             cp -r ${./layers/t3-env} t3-env
             bash t3-env/test-t3.sh
             node --test t3-env/test-view.mjs

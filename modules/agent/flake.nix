@@ -619,7 +619,7 @@
               touch "$out"
             '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
-            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
+            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs_26 ]; }
             ''
               test -f "$mat/opencode.json"
               test -f "$mat/.opencode/plugins/kit-hooks.js"
@@ -782,7 +782,7 @@
               touch "$out"
             '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
-            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash pkgs.nodejs ]; }
+            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash pkgs.nodejs_26 ]; }
             ''
               test -f "$mat/skills/worktrunk/SKILL.md"
               grep -q 'name: worktrunk' "$mat/skills/worktrunk/SKILL.md"

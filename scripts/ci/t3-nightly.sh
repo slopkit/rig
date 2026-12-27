@@ -40,7 +40,7 @@ build() { nix build -L -o "$work/$1" ".#$2" || stop "cannot build $2"; }
 build rig rig
 build runtime rig-runtime
 build root agents-t3-env-root
-node=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nodejs-slim)/bin/node || stop "no node"
+node=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nodejs-slim_26)/bin/node || stop "no node"
 
 # Twice: a loaded runner can miss one of the test's time limits.
 for try in 1 2; do

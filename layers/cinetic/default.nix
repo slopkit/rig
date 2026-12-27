@@ -20,7 +20,7 @@ let
     version = "2.0.0";
     src = "${src}/skills/cinetic/kit";
     npmDepsHash = "sha256-0yyzf/XW5FvxP2bQHEdp3RsQ0hJk42xW12+mJEwU2fs=";
-    inherit (pkgs) nodejs;
+    nodejs = pkgs.nodejs_26;
     dontNpmBuild = true;
     dontNpmInstall = true;
 
