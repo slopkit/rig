@@ -72,6 +72,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Added JWT runtime tokens with secret bags: `rig token mint|list|show|revoke` and `rig token secrets set|unset` (`/v1/tokens`). A token may be limited to some agents, mint narrower children (`tokens:mint`) and own a bag of secrets that only it opens; sessions it creates get the bag in their environment, below create-time `env`. It works on every surface: `POST /v1/sessions`, ACP over WebSocket and over HTTP POST, the web UI's start form (a token with `web` and `session:create` pasted in Settings) and the built-in SSH server, where a key bound to the token brings the bag too.
 - Added `sessions` to the answer of `DELETE /v1/tokens/{id}`, and `rig token revoke` names them.
+- An ACP client can follow and stop turns it did not start. A connection that loaded a session gets a `_rig/turn` notification when a turn starts and ends, whoever started it; `_rig/follow_turns` sends it for every session the token reaches; `_rig/cancel_turn` stops one. `session/load` with `_meta.rig.resume: false` reads a stopped session without starting it, and `session/prompt` takes the turn's id as `_meta.rig.turnId`.
 
 ### Changed
 
@@ -115,6 +116,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- A session whose turn was cancelled no longer stays `running`: its status went back to `idle` only when a turn ran to its end, so the reaper never parked it.
+- An editor that opens a session it did not create no longer stops it. ACP `session/close` stops a session only for the token whose `session/new` created it; for a session a trigger, the API or another client started it ends that connection's updates, and the running turn goes on. T3 Code closes every session it opens after two idle minutes, which killed agency's sessions mid-turn.
 - The `agentfile-base` skill says that the harness starts a layer's MCP servers, not devenv.
 - A session keeps the host variables `RIG_AGENT_RUNTIME_SECRETS` grants its image after the image's tag moves on. The runtime looked for the session's materialized home only in the newest record of each tag, so publishing a new version of an agent took the secrets from every session of the old one ("Provider is not configured: deepseek"). It now also reads the recorded digests of the tag, when the store records that a trusted pull of the same repository put the home there. The store GC forgets who installed a path it no longer holds, and a path any install copies in loses its older trusted record first.
 - A stopped session leaves no process behind. Stopping, deleting or archiving a session, or stopping the runtime, ended only the holder of the session's namespace, so a background process that ignored SIGTERM kept running with the home mounted. What is left after 30 seconds is now killed.
