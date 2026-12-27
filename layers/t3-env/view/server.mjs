@@ -84,8 +84,9 @@ export const restart = async (log) => {
     const file = path.join(dir, 'server.log')
     fs.rmSync(file, { force: true })
     const out = fs.openSync(file, 'a', 0o600)
+    // In this process's folder, the workdir, as a login does. T3 looks at its providers
+    // from there, and the runtime starts no session in the home itself.
     const server = spawn(path.join(dir, 'run-t3.sh'), ['serve', '--host', '127.0.0.1', '--port', String(port), '--base-dir', T3_HOME], {
-      cwd: process.env.HOME,
       detached: true,
       stdio: ['ignore', out, out],
       env: { ...process.env, T3CODE_NO_BROWSER: '1' },

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // T3's "Rig" provider command: `rig acp`, plus the turns T3 did not start.
 //
-// T3 shows only turns it asked for. So the helper (service.mjs) sends the prompt
+// Of an ACP v1 agent T3 shows only turns it asked for. So the helper (service.mjs) sends the prompt
 // of a turn somebody else started into the thread, and T3 asks the adapter for
 // it like for any other. The adapter knows such a prompt from the helper's
 // announcement and does not pass it on: it shows T3 the turn that already runs

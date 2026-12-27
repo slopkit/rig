@@ -10,6 +10,7 @@ import { test } from 'node:test'
 process.env.T3CODE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'rig-view-'))
 process.env.RIG_VIEW_SETTLE_MS = '300'
 const { parseRemote } = await import('./view/repository.mjs')
+const { restart } = await import('./view/server.mjs')
 const { isShown, View } = await import('./view/service.mjs')
 const state = await import('./view/state.mjs')
 
@@ -156,4 +157,16 @@ test('only a thread deleted for itself deletes its session', async () => {
   } finally {
     runtime.close()
   }
+})
+
+test('the server starts again in the folder of the helper, not in the home', async () => {
+  const launch = path.join(process.env.T3CODE_HOME, 'ssh-launch', 'one')
+  const started = path.join(launch, 'started-in')
+  fs.mkdirSync(launch, { recursive: true })
+  fs.writeFileSync(path.join(launch, 'managed'), 'managed')
+  fs.writeFileSync(path.join(launch, 'pid'), '0')
+  fs.writeFileSync(path.join(launch, 'run-t3.sh'), `#!/bin/sh\npwd -P > '${started}'\nexit 1\n`, { mode: 0o755 })
+  await restart(() => {})
+  // rig refuses the session T3 looks at a provider with when it is in the home.
+  assert.equal(fs.readFileSync(started, 'utf8').trim(), fs.realpathSync(process.cwd()))
 })

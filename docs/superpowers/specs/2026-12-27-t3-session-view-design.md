@@ -192,8 +192,10 @@ not escape, as with the home mapping (`openat2`, `RESOLVE_BENEATH`).
 
 Everything below lives in `layers/t3-env`.
 
-**Live turns.** T3's ACP adapter shows only turns that T3 itself started, so the
-layer lets T3 start them. Two processes do that:
+**Live turns.** For an agent that speaks ACP v1, as `rig acp` does, T3 shows only
+turns that T3 itself started, so the layer lets T3 start them. (T3 opens a turn by
+itself for an ACP v2 agent, but only after it sent one in the same process, so an
+imported thread would still not follow its session.) Two processes do that:
 
 - The **helper** follows the owner's sessions (`_rig/follow_turns`) and drives T3's
   own WebSocket API. When a turn starts that T3 did not ask for, it sends that
