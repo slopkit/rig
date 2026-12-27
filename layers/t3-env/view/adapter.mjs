@@ -133,17 +133,20 @@ const attach = async (session, frame, turnId, skip) => {
 }
 
 const prompt = async (session, frame) => {
-  const text = (frame.params.prompt ?? []).map((block) => block?.text ?? '').join('')
+  const blocks = frame.params.prompt ?? []
+  const text = blocks.map((block) => block?.text ?? '').join('')
   const wanted = state.expected(session.id).find((e) => state.sameMessage(text, e.text))
   if (wanted) {
     state.unexpect(session.id, wanted.turn)
     log('show', session.id, wanted.turn)
+    state.forSession(session.id, blocks, false)
     return attach(session, frame, wanted.turn, 0)
   }
   if (text.includes(CONTINUE)) {
     const cut = state.open(session.id)[0]
     if (cut) {
       log('show again', session.id, cut.turn, 'after', cut.count)
+      state.forSession(session.id, blocks, false)
       return attach(session, frame, cut.turn, cut.count)
     }
   }
@@ -164,7 +167,7 @@ const prompt = async (session, frame) => {
   const now = { turn: turnId, attached: false }
   session.now = now
   void show(session, turnId)
-  const params = { ...frame.params, _meta: { ...frame.params._meta, rig: { ...frame.params._meta?.rig, turnId } } }
+  const params = { ...frame.params, prompt: state.forSession(session.id, blocks), _meta: { ...frame.params._meta, rig: { ...frame.params._meta?.rig, turnId } } }
   try {
     const result = await call('session/prompt', params)
     toT3({ id: frame.id, result })

@@ -228,6 +228,10 @@ What building it added:
   changes; the helper sets the agent's name as the thread's label.
 - **T3's MCP server is left out.** T3 sends its own tools with a token on load; the
   session could not start them and the token is not for it.
+- **So are T3's instructions.** T3 wraps the first prompt of a thread, and later ones
+  when something changed, in a text about its own tools. The adapter passes on what
+  the holder typed. Plan mode is nothing but a part of that text, so that part goes
+  along, and so does the one that ends it.
 - **Deleting a project is not deleting sessions.** T3 removes a project's threads one
   by one. The helper deletes a session only when its project is still there and
   nothing went from it for 30 seconds. In every doubt (a removal reported twice, the

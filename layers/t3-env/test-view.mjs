@@ -72,6 +72,35 @@ test('state files stay in their folder', () => {
   assert.deepEqual(state.knownIds(), [])
 })
 
+test('a session gets what the holder typed, without the instructions T3 adds', () => {
+  const text = (value) => ({ type: 'text', text: value })
+  const mode = (name) => `## T3 Code interaction mode: ${name}\n\nRules of ${name}.\n\nMore of them.`
+  const wrap = (words, name) => [
+    text(`<user_request>\n${words}\n</user_request>\n\n<t3_code_instructions>\n${mode(name)}\n\n## T3 Code browser\n\nUse \`preview_open\`.\n</t3_code_instructions>`),
+    { type: 'image', data: 'x' },
+    text('<runtime_info>You are running in T3 Code.'),
+  ]
+  const image = { type: 'image', data: 'x' }
+  assert.deepEqual(state.forSession('w', wrap('fix\n\nthe bug', 'Default')), [text('fix\n\nthe bug'), image])
+  // An older T3 puts the instructions first.
+  const older = [text(`<t3_code_instructions>\n${mode('Default')}\n</t3_code_instructions>\n\n<user_request>\nfix the bug\n</user_request>`)]
+  assert.deepEqual(state.forSession('w', older), [text('fix the bug')])
+  // What the holder typed about those tags is theirs.
+  const quoted = [text('why is there </user_request>\n\n<t3_code_instructions>\nx in my log?')]
+  assert.deepEqual(state.forSession('w', quoted), quoted)
+  assert.deepEqual(state.forSession('w', []), [])
+
+  // Plan mode is only a text, so losing it would let the agent edit.
+  assert.deepEqual(state.forSession('w', wrap('look', 'Plan')), [text(`look\n\n${mode('Plan')}`), image])
+  assert.deepEqual(state.forSession('w', [text('and there')]), [text('and there')])
+  assert.deepEqual(state.forSession('w', wrap('do it', 'Default')), [text(`do it\n\n${mode('Default')}`), image])
+  // T3 told it with a prompt that the session did not get, and then a command.
+  state.forSession('w', wrap('of another client', 'Plan'), false)
+  assert.deepEqual(state.forSession('w', [text('/compact')]), [text('/compact')])
+  assert.deepEqual(state.forSession('w', [text('look')]), [text(`look\n\n${mode('Plan')}`)])
+  state.forget('w')
+})
+
 test('an announced message is known when T3 trims or wraps it', () => {
   assert.ok(state.sameMessage('  fix\nthe bug ', 'fix the bug'))
   assert.ok(state.sameMessage('<context>x</context>\nfix the bug', 'fix the bug'))

@@ -103,6 +103,44 @@ export const sameMessage = (text, wanted) => {
   return b !== '' && (a.includes(b) || (b.length > 200 && a.includes(b.slice(0, 200))))
 }
 
+const WRAPPED = [
+  /^<user_request>\n(?<words>[^]*)\n<\/user_request>\n\n<t3_code_instructions>\n(?<added>[^]*)\n<\/t3_code_instructions>$/,
+  /^<t3_code_instructions>\n(?<added>[^]*?)\n<\/t3_code_instructions>\n\n<user_request>\n(?<words>[^]*)\n<\/user_request>$/,
+]
+const MODE = /^## T3 Code interaction mode: \w+\n[^]*?(?=\n\n## |$)/
+/**
+ * The prompt as the holder typed it, and the `mode` text T3 put with it. T3 has
+ * no other way to tell an ACP agent about its tools and modes, so it wraps the
+ * first prompt of a thread, and later ones when something changed. The agent of
+ * a session has none of those tools. What T3 words in a way unknown here goes
+ * through as it is.
+ */
+export const typed = (blocks) => {
+  const [first, ...others] = blocks
+  const { words, added } = WRAPPED.map((shape) => shape.exec(first?.text)).find(Boolean)?.groups ?? {}
+  if (words === undefined) return { blocks }
+  const kept = others.filter((block) => !block?.text?.startsWith('<runtime_info>'))
+  return { blocks: [{ ...first, text: words }, ...kept], mode: MODE.exec(added)?.[0] }
+}
+/**
+ * The prompt for the session. T3's Plan mode is nothing but its text, so that one
+ * goes along, and so does the one that ends it. T3 also counts a prompt that the
+ * adapter keeps (`passes` is false) as told, so its mode waits for the next.
+ */
+export const forSession = (id, prompt, passes = true) => {
+  const { blocks, mode } = typed(prompt)
+  if (mode) write(id, 'mode', mode)
+  const waiting = read(id, 'mode')
+  // A command has to stay as it is.
+  if (!passes || !waiting || blocks[0].text.trimStart().startsWith('/')) return blocks
+  remove(id, 'mode')
+  const plan = waiting.startsWith('## T3 Code interaction mode: Plan\n')
+  if (!plan && !has(id, 'plan')) return blocks
+  if (plan) write(id, 'plan')
+  else remove(id, 'plan')
+  return [{ ...blocks[0], text: `${blocks[0].text}\n\n${waiting}` }, ...blocks.slice(1)]
+}
+
 /** A line in the home's own log. Never message text, never a token. */
 export const logger = (name) => {
   const file = path.join(ROOT, `${name}.log`)

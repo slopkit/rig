@@ -31,6 +31,8 @@ declarations out. There is no new kind of layer and no layer code in the runtime
 2. **An image cannot make itself a home.** Images are public and anyone can build
    one, so a declaration counts only in a session whose agent is exactly the mapped
    value. An image of the same name from elsewhere gets nothing.
+   So map a name, not a digest: under a new digest the homes made with the old one
+   are no homes any more, and their logins are refused until they are deleted.
 3. **Declarations are data.** `home` in a layer or agent
    (`modules/agent/home.nix`) reaches `runtime.json`. The runtime reads it from the
    image in the store, never from the home, which its processes can write.

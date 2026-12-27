@@ -127,6 +127,17 @@ const elsewhere = async (id, ...chunks) => {
   return { reason }
 }
 
+/** The prompts the session itself got. */
+const received = async (id) => {
+  const texts = []
+  const client = await Runtime.open(env.RIG_RUNTIME_URL, env.RIG_RUNTIME_TOKEN, (method, params) => {
+    if (params?.update?.sessionUpdate === 'user_message_chunk') texts.push(params.update.content.text)
+  })
+  await client.call('session/load', { sessionId: id, cwd: '/', mcpServers: [], _meta: { rig: { resume: false } } })
+  client.close()
+  return texts
+}
+
 let t3
 const t3Port = await freePort()
 const connect = async () => {
@@ -150,6 +161,7 @@ const answers = (p) =>
     .map((m) => m.text)
     .join('|')
 const count = (p, text) => answers(p).split(text).length - 1
+const asked = (p, text) => p.messages.filter((m) => m.role === 'user' && m.text.includes(text)).length
 const lastRun = (p) => [...p.runs].sort((a, b) => a.ordinal - b.ordinal).at(-1)
 const shows = (thread, text, status, ms) =>
   until(async () => {
@@ -221,6 +233,36 @@ const test = async () => {
   check('it completes, once', p && count(p, 'LIVE1') === 1 && count(p, 'LIVE2') === 1)
   check('with its tool calls', p && JSON.stringify(p.turnItems).includes('a.txt'))
 
+  const say = async (thread, session, words) => {
+    const before = (await received(session)).length
+    await command('message.dispatch', {
+      createdBy: 'user',
+      creationSource: 'web',
+      threadId: thread,
+      messageId: randomUUID(),
+      text: words,
+      attachments: [],
+      deliveryIntent: 'auto',
+      dispatchMode: { type: 'queue_after_active' },
+    })
+    return until(async () => (await received(session))[before], 30_000)
+  }
+  let got = await say(C, c, script('FIRST'))
+  check('the first prompt of a thread arrives as typed', got === script('FIRST'), got)
+  p = await shows(C, 'FIRST', 'completed')
+  check('and is answered', p)
+  // Longer than the helper takes to send a turn it takes for somebody else's.
+  await sleep(4000)
+  p = await projection(C)
+  check('T3 shows it once, as its own', asked(p, 'FIRST') === 1 && p.runs.length === 1, `${asked(p, 'FIRST')} messages, ${p.runs.length} runs`)
+  await command('thread.interaction-mode.set', { threadId: C, interactionMode: 'plan' })
+  got = await say(C, c, 'look around')
+  check('Plan mode reaches the session, and none of T3\'s tools', got?.startsWith('look around\n\n## T3 Code interaction mode: Plan\n') && !/preview_|t3_|_info>/.test(got), got)
+  await shows(C, 'suite is green', 'completed')
+  await command('thread.interaction-mode.set', { threadId: C, interactionMode: 'default' })
+  got = await say(C, c, 'go on')
+  check('so does its end', got?.startsWith('go on\n\n## T3 Code interaction mode: Default\n') && !/preview_|t3_|_info>/.test(got), got)
+
   for (const how of ['queue', 'steer']) {
     turn = await elsewhere(a, `${how}1 `, 4000, `${how}2`)
     const running = lastRun(await shows(A, `${how}1`, 'running'))
@@ -230,7 +272,7 @@ const test = async () => {
       creationSource: 'web',
       threadId: A,
       messageId: randomUUID(),
-      text: script('ANSWER'),
+      text: script(`ANSWER to ${how}`),
       attachments: [],
       deliveryIntent: how === 'steer' ? 'steer' : 'auto',
       dispatchMode: how === 'steer' ? { type: 'steer_active', targetRunId: running.id } : { type: 'queue_after_active' },
@@ -244,6 +286,8 @@ const test = async () => {
     check(`${how}: the message from T3 is answered once`, p && count(p, 'ANSWER') === before + 1)
     p = await projection(A)
     check(`${how}: nothing is lost or doubled`, count(p, `${how}1`) === 1 && count(p, `${how}2`) === 1, answers(p).slice(-300))
+    await sleep(4000)
+    check(`${how}: T3 shows the message once`, asked(await projection(A), `ANSWER to ${how}`) === 1)
   }
 
   turn = await elsewhere(b, 'STOP1 ', 3000, 'STOP2 ', 3000, 'STOP3')
@@ -254,6 +298,19 @@ const test = async () => {
   check('and T3 shows it stopped', ['interrupted', 'cancelled'].includes(lastRun(await projection(B)).status))
   await (await elsewhere(b, 'AFTERSTOP')).reason
   check('the session goes on after a Stop', await shows(B, 'AFTERSTOP', 'completed'))
+
+  let ended
+  const watcher = await Runtime.open(env.RIG_RUNTIME_URL, env.RIG_RUNTIME_TOKEN, (method, params) => {
+    if (method === '_rig/turn' && params.state === 'ended') ended = params.stopReason
+  })
+  await watcher.call('session/load', { sessionId: b, cwd: '/', mcpServers: [], _meta: { rig: { resume: false } } })
+  await say(B, b, script('OWN1 ', 5000))
+  running = lastRun(await shows(B, 'OWN1', 'running'))
+  await command('run.interrupt', { threadId: B, runId: running.id })
+  reason = await until(() => ended)
+  watcher.close()
+  check('Stop ends a turn T3 started', reason === 'cancelled', reason)
+  check('and T3 shows that one stopped too', await until(async () => ['interrupted', 'cancelled'].includes(lastRun(await projection(B)).status)))
 
   turn = await elsewhere(b, 'ARCHIVE1 ', 5000, 'ARCHIVE2')
   await shows(B, 'ARCHIVE1', 'running')
