@@ -148,8 +148,7 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
 /// The agent's materialized `runtime.json`, or `None` when the session has
 /// none or it is not valid JSON.
 pub(crate) fn read_runtime_json(home_dir: &Path) -> Option<serde_json::Value> {
-    let text = crate::beneath::read_home_text(home_dir, "runtime.json").ok()?;
-    serde_json::from_str(&text).ok()
+    crate::beneath::read_home_json(home_dir, "runtime.json")
 }
 
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
@@ -175,8 +174,7 @@ pub struct AcpSessionFile {
 }
 
 pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
-    let text = crate::beneath::read_home_text(Path::new(home_dir), ACP_SESSION_FILE).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::beneath::read_home_json(Path::new(home_dir), ACP_SESSION_FILE)
 }
 
 pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
