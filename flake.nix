@@ -298,7 +298,7 @@
                 test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
                 test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = diagram-design-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,ponytail-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
@@ -356,7 +356,7 @@
                 test "${builtins.concatStringsSep "," catalog.agents.diagram-design-demo.compose}" = "base,diagram-design,opencode,openrouter"
                 test "${catalog.agents.diagram-design-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
 
-                # tools/list on the entry the runtime starts, offline.
+                # tools/list on the declared entry, offline.
                 command=$(jq -r '.mcpServers."diagram-design".command' "$agent/mcp.json")
                 mapfile -t args < <(jq -r '.mcpServers."diagram-design".args[]' "$agent/mcp.json")
                 printf '%s\n' \
