@@ -1076,11 +1076,24 @@ mod tests {
         .unwrap();
         assert_eq!(sealed.parts, 4);
 
-        // Nothing in the file is readable without the key.
+        // Nothing in the file is readable without the key. Each needle is long
+        // enough not to turn up in 200 KB of ciphertext by chance.
         let bytes = fs::read(&file).unwrap();
-        for secret in [&b"hunter2"[..], b"review-42", b"deepwriter", b"s1\""] {
+        let plain = parts();
+        let holds = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        for secret in [
+            &b"hunter2"[..],
+            b"review-42",
+            b"deepwriter",
+            b"\"sessionId\": \"s1\"",
+        ] {
             assert!(
-                !bytes.windows(secret.len()).any(|w| w == secret),
+                holds(&plain, secret),
+                "{} is not in the overlay at all",
+                String::from_utf8_lossy(secret)
+            );
+            assert!(
+                !holds(&bytes, secret),
                 "{} leaked",
                 String::from_utf8_lossy(secret)
             );
