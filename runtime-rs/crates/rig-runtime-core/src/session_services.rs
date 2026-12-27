@@ -145,6 +145,13 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
     Ok(Some(parsed))
 }
 
+/// The agent's materialized `runtime.json`, or `None` when the session has
+/// none or it is not valid JSON.
+pub(crate) fn read_runtime_json(home_dir: &Path) -> Option<serde_json::Value> {
+    let text = crate::beneath::read_home_text(home_dir, "runtime.json").ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
     write_home_json(home_dir, "services.json", file)
 }
