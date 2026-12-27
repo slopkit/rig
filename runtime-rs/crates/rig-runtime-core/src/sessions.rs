@@ -118,6 +118,11 @@ impl SessionRegistry {
         }))
     }
 
+    /// Changes when a session record is written or removed.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.db.changes()
+    }
+
     pub fn bridge(&self) -> &AcpBridge {
         &self.bridge
     }

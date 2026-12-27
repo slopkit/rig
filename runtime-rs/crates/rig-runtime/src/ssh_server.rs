@@ -2631,7 +2631,9 @@ mod tests {
         let agent_dir = home.fs.as_ref().unwrap().materialize_path.clone().unwrap();
         std::fs::write(format!("{agent_dir}/runtime.json"), "{}").unwrap();
         assert!(crate::homes::runtime_env(&runner.state, &home).is_empty());
-        assert!(crate::homes::entry_binds(&runner.state, &home).is_empty());
+        assert!(crate::homes::entry_binds(&runner.state, &home)
+            .read_only
+            .is_empty());
 
         // Deleting the home revokes its token.
         crate::homes::revoke_home_token(&runner.state, &home);

@@ -122,6 +122,8 @@ pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
     /// The runner's key. Create-time env is sealed to it at rest.
     identity: Arc<rig_core::runner::RunnerIdentity>,
+    /// Counts the writes to session records.
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl SessionStore {
@@ -148,7 +150,17 @@ impl SessionStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             identity: Arc::new(identity),
+            changes: Arc::default(),
         })
+    }
+
+    /// Changes when a session record is written or removed.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// The runner's identity key, loaded (or created) with the store.
@@ -280,6 +292,7 @@ impl SessionStore {
                 }
                 _ => RigError::new(format!("cannot write session {}: {e}", record.id)),
             })?;
+        self.changed();
         Ok(written > 0)
     }
 
@@ -329,6 +342,7 @@ impl SessionStore {
             }
         }
         tx.commit().map_err(err)?;
+        self.changed();
         Ok(changed > 0)
     }
 
@@ -383,6 +397,7 @@ impl SessionStore {
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
+        self.changed();
         Ok(true)
     }
 

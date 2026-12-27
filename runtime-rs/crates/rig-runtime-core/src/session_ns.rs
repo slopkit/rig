@@ -778,7 +778,7 @@ fn is_dir(stat: &libc::stat) -> bool {
 /// time with `O_NOFOLLOW`: a symlink anywhere below `base` fails the walk
 /// (`ENOTDIR`) except as the last component, which is then the link itself.
 /// `base` (the data dir) is the runtime's and resolved normally.
-fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
     let rest = target.strip_prefix(base).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the data dir")
     })?;
@@ -1448,6 +1448,7 @@ pub fn helper_main() {
                 .and_then(|ms| ms.parse().ok())
                 .map_or(END_GRACE, std::time::Duration::from_millis),
         ),
+        Some(crate::homes::views::HOLD_MODE) => crate::homes::views::hold_userns(),
         Some("net-exec") => match net_exec(&args[3..]) {
             Ok(never) => match never {},
             Err(message) => {

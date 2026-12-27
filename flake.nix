@@ -643,6 +643,30 @@
           ./agents/echo
         ];
       };
+      # The homes test runs the real T3 home beside echo. `rig` in it is built
+      # from the Rust trees, so they come along.
+      homesTestWorkspace = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./flake.nix
+          ./flake.lock
+          ./VERSION
+          ./modules
+          ./nix
+          ./layers/base
+          ./layers/echo
+          ./layers/fhs-loader
+          ./layers/git
+          ./layers/node
+          ./layers/shell
+          ./layers/t3-env
+          ./layers/unix-tools
+          ./agents/echo
+          ./agents/t3-env
+          ./rig-cli
+          ./runtime-rs
+        ];
+      };
       boxChecks = {
         x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
@@ -651,6 +675,18 @@
           workspaceSrc = boxTestWorkspace;
           echoAgent = packages.x86_64-linux.agents-echo;
           echoRoot = packages.x86_64-linux.agents-echo-root;
+        };
+        x86_64-linux.homes = import ./nix/homes/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          runtime = packages.x86_64-linux.rig-runtime;
+          nixpkgsSrc = nixpkgs.outPath;
+          workspaceSrc = homesTestWorkspace;
+          agents = with packages.x86_64-linux; [
+            agents-echo
+            agents-echo-root
+            agents-t3-env
+            agents-t3-env-root
+          ];
         };
       };
     in {

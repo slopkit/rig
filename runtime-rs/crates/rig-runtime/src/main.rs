@@ -31,6 +31,7 @@ mod reject;
 mod runner;
 mod session_data;
 mod session_listeners;
+mod session_view;
 mod sessions;
 mod spool;
 mod ssh_server;
@@ -237,6 +238,7 @@ async fn serve(config: RuntimeConfig) {
         acp_http: Default::default(),
     };
     homes::set_runtime_url(config.plain, config.port);
+    session_view::start(&state);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;

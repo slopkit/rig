@@ -629,6 +629,10 @@ pub struct BwrapOpts {
     /// personal home's artifacts, [`crate::homes::artifacts`]). Below `/run`
     /// they get a `/run` of their own.
     pub ro_binds: Vec<(String, String)>,
+    /// `(host, guest)` binds mounted before `ro_binds` that keep what is
+    /// mounted below the host directory, now and later (a personal home's
+    /// session view, [`crate::homes::views`]).
+    pub live_binds: Vec<(String, String)>,
     /// A held directory ([`held_dirs`]) bwrap binds the workdir from with
     /// `--bind-fd` instead of `workdir_host_path`. Set by
     /// [`bwrap_enter_args`] for a home mapping.
@@ -1040,6 +1044,11 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         }
     }
     push_workdir_mounts(&mut argv, &guest_workdir, opts);
+    for (host, guest) in &opts.live_binds {
+        argv.push("--bind".to_string());
+        argv.push(host.clone());
+        argv.push(guest.clone());
+    }
     // The root's `/run` is an empty directory of the read-only store: what is
     // mounted below it needs a place that can hold a mount point.
     if opts.ro_binds.iter().any(|(_, g)| g.starts_with("/run/")) {

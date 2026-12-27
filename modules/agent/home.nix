@@ -27,6 +27,18 @@ in
         `session/new` with a `cwd` below the home gets that directory.
       '';
     };
+    sessionView = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Show the workdirs of the sessions the home's owner reaches at
+        `~/sessions/<session name>`, live and writable: a session that starts
+        or goes changes the directory under running processes. The files are
+        the session's: whatever reads them trusts them no more than the session.
+        Only a root runtime on a kernel and filesystem with idmapped mounts
+        has it.
+      '';
+    };
     artifacts = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.submodule {

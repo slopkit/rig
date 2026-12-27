@@ -61,6 +61,8 @@ in
     runtimeAccess = true;
     # T3 keeps its projects and worktrees in the home; its threads work there.
     workspace = true;
+    # The files of the threads that show the owner's other rig sessions.
+    sessionView = true;
     artifacts.t3 = {
       archive = "${releases}/t3-{version}-{platform}.tar.gz";
       checksums = "${releases}/SHA256SUMS";

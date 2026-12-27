@@ -203,15 +203,30 @@ pub(crate) fn revoke_home_token(state: &AppState, session: &SessionRecord) {
     }
 }
 
-/// The read-only binds an entry into `session` gets: the artifacts a home
-/// declares, none for any other session.
-pub(crate) fn entry_binds(state: &AppState, session: &SessionRecord) -> Vec<(String, String)> {
-    state
-        .registry
-        .homes()
-        .declaration(session)
-        .map(|home| ArtifactCache::of(&state.data_dir).binds(&home.artifacts))
-        .unwrap_or_default()
+/// `(host, guest)` mounts an entry into a home gets on top of a session's.
+#[derive(Debug, Default)]
+pub(crate) struct EntryBinds {
+    /// The declared artifacts.
+    pub read_only: Vec<(String, String)>,
+    /// The session view, which changes while the entry runs.
+    pub live: Vec<(String, String)>,
+}
+
+/// What an entry into `session` gets: what a home declares, nothing for any
+/// other session.
+pub(crate) fn entry_binds(state: &AppState, session: &SessionRecord) -> EntryBinds {
+    let Some(home) = state.registry.homes().declaration(session) else {
+        return EntryBinds::default();
+    };
+    EntryBinds {
+        read_only: ArtifactCache::of(&state.data_dir).binds(&home.artifacts),
+        live: home
+            .session_view
+            .then(|| crate::session_view::entry_bind(session))
+            .flatten()
+            .into_iter()
+            .collect(),
+    }
 }
 
 pub(crate) fn routes() -> Router<AppState> {

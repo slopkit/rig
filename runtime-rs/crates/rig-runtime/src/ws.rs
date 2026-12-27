@@ -340,14 +340,14 @@ fn spawn_exec(
 /// the session's user and in the session's PID namespace, so a process one
 /// entry leaves running is there for the next. `tty` keeps the PTY as the
 /// controlling terminal; without one the command gets a session of its own.
-/// `ro_binds` are `(host, guest)` read-only mounts on top
+/// `binds` are what a personal home gets on top
 /// ([`crate::homes::entry_binds`]).
 pub(crate) fn enter_session(
     session: &SessionRecord,
     command: Vec<String>,
     env: Vec<(String, String)>,
     tty: bool,
-    ro_binds: Vec<(String, String)>,
+    binds: crate::homes::EntryBinds,
 ) -> Result<(Vec<String>, String), rig_core::core::error::RigError> {
     let fs = session
         .fs
@@ -362,7 +362,8 @@ pub(crate) fn enter_session(
         // The session's own store, as its services see it: what it (or the
         // fork it came from) installed lives in its overlay only.
         nix_store: fs.nix_store_mount(),
-        ro_binds,
+        ro_binds: binds.read_only,
+        live_binds: binds.live,
         ..BwrapOpts::for_session(fs, command)
     })?;
     Ok((argv, guest_workdir))

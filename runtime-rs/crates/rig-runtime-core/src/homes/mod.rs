@@ -20,6 +20,7 @@ use crate::session::{SessionRecord, SessionStatus};
 use crate::tokens::{Token, ADMIN_OWNER};
 
 pub mod artifacts;
+pub mod views;
 
 use artifacts::ArtifactSource;
 
@@ -36,6 +37,9 @@ pub struct HomeDeclaration {
     pub runtime_access: bool,
     /// Sessions of the home's owner may work in a directory of the home.
     pub workspace: bool,
+    /// The workdirs of the sessions the home's owner reaches appear in the
+    /// home, at [`views::GUEST_SESSIONS`].
+    pub session_view: bool,
     /// Releases the runtime fetches once for every home, by name.
     pub artifacts: BTreeMap<String, ArtifactSource>,
 }
