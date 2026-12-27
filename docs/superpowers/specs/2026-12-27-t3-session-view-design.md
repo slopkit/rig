@@ -119,6 +119,21 @@ finds the version and asks for the artifact. The runtime keeps its cache rules:
 allow-listed sources, checked hashes, no hard links or set-id bits, and no
 session ever writes to the cache.
 
+**Before any session exists.** No layer code runs without a session, so the core
+has to know what to start. The runner's config maps a login name to an agent
+(`t3` to `t3-env`; today `RIG_T3_AGENT` and constants in the core do this). The
+runtime reads the agent's declarations from its image without starting it. Then:
+
+1. A login with that name authenticates against the core's SSH server.
+2. The core finds the caller's home, or creates it with that agent and the rules
+   of any session create.
+3. It runs the client's command inside the home. For T3 that is the launcher
+   script, which starts the T3 server.
+
+A supervised service starts without a login: at boot, the core resumes each home
+used in the last 48 hours and starts its declared service. A holder who never
+logged in has no home and no T3 server. Other sessions never depend on a home.
+
 This step changes no behaviour. Home names (`t3-<hash>`), existing homes and the
 SSH user `t3` keep working.
 
