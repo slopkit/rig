@@ -62,3 +62,10 @@ lto = "thin"
 codegen-units = 16
 panic = "abort"
 strip = true
+
+# Full debug info is most of target/. Panics keep file and line for our own code.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
