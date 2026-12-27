@@ -23,6 +23,7 @@ use serde_json::json;
 
 mod acp_transport;
 mod auth;
+mod homes;
 mod minting;
 mod overlay;
 mod prompt_stream;
@@ -34,7 +35,6 @@ mod sessions;
 mod spool;
 mod ssh_server;
 mod store_push;
-mod t3_home;
 #[cfg(test)]
 mod test_support;
 mod token_routes;
@@ -185,6 +185,10 @@ async fn serve(config: RuntimeConfig) {
     registry.set_stopped_archive_after(std::time::Duration::from_millis(
         config.session_stopped_archive_after_ms,
     ));
+    match rig_runtime_core::homes::HomeLogins::from_env() {
+        Ok(homes) => registry.set_homes(homes),
+        Err(err) => exit_with(format!("{SERVICE}: {}", err.message)),
+    }
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -232,7 +236,7 @@ async fn serve(config: RuntimeConfig) {
         plain: config.plain,
         acp_http: Default::default(),
     };
-    t3_home::set_runtime_url(config.plain, config.port);
+    homes::set_runtime_url(config.plain, config.port);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;
@@ -496,6 +500,8 @@ fn router(state: AppState) -> Router {
         // `/v1/tokens`: administrative, or a JWT acting on itself and its
         // descendants; checked in the handlers.
         .merge(token_routes::routes())
+        // A home's own token; checked in the handler.
+        .merge(homes::routes())
         .merge(
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))

@@ -134,6 +134,9 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         },
     )
     .expect("registry");
+    registry.set_homes(
+        rig_runtime_core::homes::HomeLogins::parse("desk=desk-env").expect("home logins"),
+    );
     let tokens = open_tokens("global-token", dir, &registry).expect("tokens");
     AppState {
         token: Arc::new("global-token".to_string()),

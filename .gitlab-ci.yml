@@ -326,6 +326,24 @@ deploy-gate:
     - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
+# T3's own launch script against the t3-env layer (layers/t3-env/test-t3.sh).
+t3-env:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - nix build --no-link -L .#checks.x86_64-linux.t3-env-launcher
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: &t3_env_changes
+        - layers/t3-env/**/*
+        - flake.nix
+        - flake.lock
+        - .gitlab-ci.yml
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *t3_env_changes
+
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
 rig-cli-mr-artifact:

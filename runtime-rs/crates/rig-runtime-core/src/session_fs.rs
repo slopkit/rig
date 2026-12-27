@@ -85,7 +85,7 @@ impl SessionFs {
         }
     }
 
-    /// Whether the workdir is a T3 home mapping: a directory inside another
+    /// Whether the workdir is a home mapping: a directory inside another
     /// session's home, bound at the same path inside this one
     /// ([`crate::bwrap::home_workdir_error`]). That session changes the path
     /// at will, so the runtime never resolves it: bwrap binds it by

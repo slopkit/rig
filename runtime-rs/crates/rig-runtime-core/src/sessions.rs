@@ -65,6 +65,9 @@ pub struct SessionRegistry {
     /// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`: how long a stopped session waits
     /// before the reaper archives it.
     pub(crate) stopped_archive_after_ms: AtomicU64,
+    /// `RIG_HOME_LOGINS`, set once at startup. None is set: no session is a
+    /// personal home.
+    pub(crate) homes: std::sync::OnceLock<crate::homes::HomeLogins>,
 }
 
 /// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
@@ -111,6 +114,7 @@ impl SessionRegistry {
             unbound_ttl_ms: AtomicU64::new(DEFAULT_UNBOUND_TTL_MS),
             models: crate::acp_catalog::ModelCache::new(data_dir),
             stopped_archive_after_ms: AtomicU64::new(DEFAULT_STOPPED_ARCHIVE_AFTER_MS),
+            homes: std::sync::OnceLock::new(),
         }))
     }
 
@@ -198,6 +202,15 @@ impl SessionRegistry {
     pub fn set_stopped_archive_after(&self, after: Duration) {
         let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
         self.stopped_archive_after_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// The login names that open a personal home, once, before serving.
+    pub fn set_homes(&self, homes: crate::homes::HomeLogins) {
+        let _ = self.homes.set(homes);
+    }
+
+    pub fn homes(&self) -> &crate::homes::HomeLogins {
+        self.homes.get_or_init(Default::default)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {

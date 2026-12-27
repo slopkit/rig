@@ -751,7 +751,7 @@ impl TokenBags {
         })
     }
 
-    /// Mint the home token of a `t3-env` home session whose owner is the
+    /// Mint the home token of a personal home whose owner is the
     /// owner id `owner` ([`Token::owner_id`]): `delegateOf: owner`, scopes
     /// `acp`, `session:create` and `upload`, the owner's `agents` claim, and
     /// no expiry of its own. A JWT owner is its parent, so revoking the owner

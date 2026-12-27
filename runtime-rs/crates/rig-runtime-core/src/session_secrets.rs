@@ -309,7 +309,7 @@ impl crate::sessions::SessionRegistry {
         self.refresh_bag(id, &bag.jti, &bag.values)
     }
 
-    /// Keep `token` (its `jti` is `jti`) as the home token of `t3-env`
+    /// Keep `token` (its `jti` is `jti`) as the home token of the personal home
     /// session `id`. Returns the updated record.
     pub fn set_home_token(
         &self,

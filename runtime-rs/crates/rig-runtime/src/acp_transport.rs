@@ -731,7 +731,7 @@ fn build_agent(
                 }
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
-                // A thread of a T3 home works on the home's worktree; an
+                // A session of a home's owner may work in the home; an
                 // explicit `_meta.rig.workdir` keeps its own meaning.
                 let mapped = match (caller.as_ref(), rig.workdir.is_none()) {
                     (Some(token), true) => {
@@ -1939,7 +1939,7 @@ fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
         }),
     );
     // Git runs on the workdir by path; a home mapping's is the home's to
-    // change, and T3 shows its own worktree's status.
+    // change, and the home shows its own status.
     if fs.is_home_mapped() {
         return;
     }

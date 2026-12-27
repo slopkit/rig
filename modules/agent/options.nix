@@ -86,6 +86,12 @@
       description = "Agent-level terminal surface. Replaces the one the compose collected.";
     };
 
+    home = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./home.nix { inherit lib; }));
+      default = null;
+      description = "Agent-level personal-home declaration. Replaces the one the compose collected.";
+    };
+
     contextEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -111,7 +117,7 @@
       persistentHome = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace, such as t3-env's.";
+        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace (`agent.home`).";
       };
       keepPaths = lib.mkOption {
         type = lib.types.listOf lib.types.str;

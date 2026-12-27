@@ -1,7 +1,7 @@
 //! The SHA-256 and HMAC-SHA256 helpers shared across rig-core, the runtime
 //! and the CLI.
 //!
-//! Tokens, JWT records, T3 home names, OCI digests, analytics ids and the
+//! Tokens, JWT records, personal home names, OCI digests, analytics ids and the
 //! CLI's own checks all take their lowercase hex SHA-256 from here, and the
 //! registry S3 client, the webhook verifier and the secret guard take their
 //! HMAC-SHA256 from here too. Streaming callers keep their own

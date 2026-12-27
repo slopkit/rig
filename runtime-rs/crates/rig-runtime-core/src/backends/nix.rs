@@ -470,7 +470,7 @@ async fn prepare_dev_env(data_dir: &Path, session_id: &str, fs: &crate::session_
         // runtime evaluates nothing there.
         note_process(
             session_id,
-            "[rig-runtime] no workspace environment: the workdir is a T3 home mapping",
+            "[rig-runtime] no workspace environment: the workdir is a home mapping",
         );
         return;
     }

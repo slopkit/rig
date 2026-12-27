@@ -125,7 +125,7 @@ pub struct SessionLifecycle {
     #[serde(default)]
     pub keep_paths: Vec<String>,
     /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
-    /// home is the user's workspace, such as `t3-env`'s.
+    /// home is the user's workspace (a personal home, [`crate::homes`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent_home: bool,
 }
@@ -216,7 +216,7 @@ pub struct SessionRecord {
     /// ([`crate::session_origin::session_tenants`]). Not a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_key: Option<String>,
-    /// A `t3-env` home session's home token: the JWT its exec and shell
+    /// A personal home's home token: the JWT its exec and shell
     /// entries get as `RIG_RUNTIME_TOKEN`. Like `env`, never serialized; the
     /// store keeps it sealed to the runner key (`homeTokenSealed`).
     #[serde(skip_serializing)]

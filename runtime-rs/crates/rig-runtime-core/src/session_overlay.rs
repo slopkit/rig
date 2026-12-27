@@ -399,7 +399,7 @@ fn remove_tree(dir: &Path) {
 fn snapshot(fs_info: &SessionFs, dir: &Path) -> Result<(), RigError> {
     if fs_info.is_home_mapped() {
         return Err(RigError::new(
-            "a T3 thread session works on its home's worktree; export the home session instead",
+            "this session works in its owner's home; export the home session instead",
         ));
     }
     fs::create_dir_all(dir)

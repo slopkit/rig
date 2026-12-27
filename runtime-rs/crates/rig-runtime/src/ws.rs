@@ -219,10 +219,10 @@ pub async fn shell_ws(
 /// prompting an agent already runs arbitrary commands, so a shell is the same
 /// authority.
 ///
-/// A `t3-env` home's own home token never enters that home: T3's `rig acp`
-/// holds it, and a `rig shell` from inside would loop.
+/// A home's own home token never enters that home: a process inside holds it,
+/// and a `rig shell` from there would loop.
 pub(crate) fn may_enter(token: &Token, session: &SessionRecord) -> bool {
-    if rig_runtime_core::t3::is_own_home_token(token, session) {
+    if rig_runtime_core::homes::is_own_home_token(token, session) {
         return false;
     }
     token.is_administrative() || (token.reaches_session(session) && token.allows(scope::ACP))
@@ -328,13 +328,13 @@ fn spawn_exec(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    env.extend(crate::t3_home::runtime_env(state, session));
+    env.extend(crate::homes::runtime_env(state, session));
     let (argv, _) = enter_session(
         session,
         request.command.clone(),
         env,
         false,
-        crate::t3_home::entry_binds(state, session),
+        crate::homes::entry_binds(state, session),
     )?;
     spawn_piped(&argv)
 }
@@ -346,7 +346,7 @@ fn spawn_exec(
 /// entry leaves running is there for the next. `tty` keeps the PTY as the
 /// controlling terminal; without one the command gets a session of its own.
 /// `ro_binds` are `(host, guest)` read-only mounts on top
-/// ([`crate::t3_home::entry_binds`]).
+/// ([`crate::homes::entry_binds`]).
 pub(crate) fn enter_session(
     session: &SessionRecord,
     command: Vec<String>,
@@ -575,9 +575,9 @@ async fn shell_loop(
 ) {
     let shell = session_shell();
     let mut env = shell_env(&session, &shell);
-    env.extend(crate::t3_home::runtime_env(&state, &session));
+    env.extend(crate::homes::runtime_env(&state, &session));
     let command = vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()];
-    let binds = crate::t3_home::entry_binds(&state, &session);
+    let binds = crate::homes::entry_binds(&state, &session);
     let Ok((argv, guest_workdir)) = enter_session(&session, command, env, true, binds) else {
         return;
     };
@@ -648,7 +648,7 @@ impl PtyProcess {
         if !rig_runtime_core::bwrap::held_dirs::in_argv(argv).is_empty() {
             rig_runtime_core::bwrap::held_dirs::release(argv);
             return Err(
-                "a terminal cannot enter a session whose workdir is a T3 home mapping; \
+                "a terminal cannot enter a session whose workdir is a home mapping; \
                  use exec or the home session"
                     .to_string(),
             );

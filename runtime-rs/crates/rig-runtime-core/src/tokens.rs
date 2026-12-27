@@ -84,7 +84,7 @@ pub struct Token {
     /// for a session that manages other sessions ([`Token::manages_session`]).
     pub manages: Vec<String>,
     /// A home token's owner (the `delegateOf` claim): the owner id
-    /// ([`Token::owner_id`]) of the token whose `t3-env` home session holds
+    /// ([`Token::owner_id`]) of the token whose personal home session holds
     /// it. Such a token acts as that owner: it reaches what the owner
     /// reaches and what it creates belongs to the owner.
     pub delegate_of: Option<String>,
@@ -197,7 +197,7 @@ impl Token {
 
     /// Who this token acts for: its `delegateOf` for a home token, else the
     /// JWT's `jti`, the opaque token's id, or [`ADMIN_OWNER`]. `None` for a
-    /// session-bound token, which owns nothing. A `t3-env` home is named
+    /// session-bound token, which owns nothing. A personal home is named
     /// after it, and lane A's home mapping compares it: a home token of `H`'s
     /// owner counts as `H`'s owner.
     pub fn owner_id(&self) -> Option<String> {

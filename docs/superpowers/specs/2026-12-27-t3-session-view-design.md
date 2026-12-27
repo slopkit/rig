@@ -1,8 +1,8 @@
 # Design: a T3 home shows its owner's rig sessions, and T3 leaves the core
 
-**Status:** Agreed with the user on 2026-12-27. Built so far: section 1. The prototype of the live view passed (section 5)
+**Status:** Agreed with the user on 2026-12-27. Built so far: section 1, and section 2 without the session view and the supervised service. The prototype of the live view passed (section 5)
 **Date:** 2026-12-27
-**Related:** [hosted T3 environment](./2026-12-23-hosted-t3-environment-design.md), [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [rig box](./2026-12-19-rig-box-design.md), [T3 session lifecycle](./2026-12-19-t3-session-lifecycle-design.md), [session isolation](../../architecture/session-isolation.md)
+**Related:** [hosted T3 environment](./2026-12-23-hosted-t3-environment-design.md), [ADR: personal homes](../../adr/2026-12-27-personal-homes-adr.md), [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [rig box](./2026-12-19-rig-box-design.md), [T3 session lifecycle](./2026-12-19-t3-session-lifecycle-design.md), [session isolation](../../architecture/session-isolation.md)
 
 ## Goal
 
@@ -113,15 +113,24 @@ Each point is a declaration the core carries out, as `triggerProvider` already i
 for webhooks, and the layer's own code runs inside the home session. A new kind is
 worth its own ADR once something must run code in the runtime.
 
-Today the core reads T3's launch script to learn the version. That moves into the
-session: the layer's login profile, which T3's launcher already runs through,
-finds the version and asks for the artifact. The runtime keeps its cache rules:
-allow-listed sources, checked hashes, no hard links or set-id bits, and no
-session ever writes to the cache.
+The core used to read T3's launch script to learn the version. That moved into the
+session. The launcher asks a `t3` on `PATH` for its version before it looks for a
+release, so the layer ships a `t3` that reads the wanted version from the script
+calling it, asks the runtime for the artifact, links it where the launcher looks,
+and fails. A login profile cannot do this: it runs before the script is read. The
+runtime keeps its cache rules: sources from the image, checked hashes, no hard
+links or set-id bits, and no session ever writes to the cache. A home sees the
+whole directory of a source, so a version fetched later appears in processes that
+already run.
+
+**Updates.** A home used to keep the layers of the day it was created. A login now
+starts it over in place on the agent's current image when nothing runs in it: files,
+workdir, name and tokens stay. The boot-time start of a supervised service does the
+same.
 
 **Before any session exists.** No layer code runs without a session, so the core
 has to know what to start. The runner's config maps a login name to an agent
-(`t3` to `t3-env`; today `RIG_T3_AGENT` and constants in the core do this). The
+(`RIG_HOME_LOGINS="t3=t3-env"`). The
 runtime reads the agent's declarations from its image without starting it. Then:
 
 1. A login with that name authenticates against the core's SSH server.
@@ -247,8 +256,8 @@ Existing boxes keep working, and a rerun of setup on one keeps its T3.
 
 1. **Detach fix** (section 1), released on its own.
 2. **Throwaway prototype** of the live view on a local rig, not merged. It passed
-   on 0.1.18-nightly.20261223.6656 and 0.1.19-nightly.20261227.6859, and on
-   0.1.19-nightly.20261227.6872 without the idle-timeout check:
+   on 0.1.18-nightly.20261223.6656, 0.1.19-nightly.20261227.6859 and
+   0.1.19-nightly.20261227.6872:
    - a turn started outside T3 appears while it runs, on a freshly imported thread
    - it still does after T3's idle timeout
    - turns missed during a T3 restart appear once, in order
@@ -297,8 +306,6 @@ real-root runtime shows those faults.
 
 ## Open questions
 
-- Can the login profile learn the requested version before the launcher looks for
-  it? If not, the core keeps a small generic way to pass it.
 - Do T3's checkpoints write refs into a role's repository, and do they disturb
   Agency's git work? If so they are off for these threads.
 - Does T3 let an idle, always-on server be told apart from a used one, for the

@@ -1,9 +1,8 @@
-//! What an entry into a `t3-env` home session gets beside the usual layout:
-//! the home token as `RIG_RUNTIME_URL`/`RIG_RUNTIME_TOKEN`, so T3's `rig acp`
-//! calls the runtime as the home's owner, and the runner's T3 server cache
-//! bound read-only at the launcher's path
-//! (`docs/superpowers/specs/2026-12-23-hosted-t3-environment-design.md`,
-//! sections 4 and 7).
+//! What an entry into a personal home gets beside the usual layout, as far as
+//! its agent declares it ([`rig_runtime_core::homes`]): the home token as
+//! `RIG_RUNTIME_URL`/`RIG_RUNTIME_TOKEN`, so a program in the home calls the
+//! runtime as the home's owner, and the declared artifacts bound read-only.
+//! `POST /v1/homes/artifacts/<name>` fetches one version of an artifact.
 //!
 //! On a root runtime every session has a network of its own, so the pod's
 //! loopback is not the session's. There the runtime serves its API on a
@@ -14,8 +13,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use rig_runtime_core::homes::{self, artifacts::ArtifactCache};
 use rig_runtime_core::session::SessionRecord;
-use rig_runtime_core::t3;
 
 use crate::AppState;
 
@@ -38,11 +42,12 @@ fn runtime_port() -> (bool, u16) {
 }
 
 /// The variables an exec or shell into `session` gets for the runtime: none
-/// unless it is a `t3-env` home. The home token is minted on the first entry
+/// unless it is a home that declares `runtimeAccess`. The home token is minted on the first entry
 /// and kept on the record; one that no longer validates (its owner token was
 /// replaced, or someone revoked it) is replaced.
 pub(crate) fn runtime_env(state: &AppState, session: &SessionRecord) -> Vec<(String, String)> {
-    if !t3::is_t3_env(&session.agent) {
+    let declared = state.registry.homes().declaration(session);
+    if !declared.is_some_and(|home| home.runtime_access) {
         return Vec::new();
     }
     let Some(url) = session_url(state, session) else {
@@ -160,8 +165,8 @@ fn home_token(state: &AppState, id: &str) -> Option<String> {
         }
     }
     let bags = state.tokens.jwt()?;
-    let owner = t3::home_owner(&record);
-    let label = format!("t3-env home {}", record.address());
+    let owner = homes::home_owner(&record);
+    let label = format!("{} home {}", record.agent, record.address());
     let minted = match bags.mint_delegate(&owner, &label) {
         Ok(minted) => minted,
         Err(err) => {
@@ -198,11 +203,68 @@ pub(crate) fn revoke_home_token(state: &AppState, session: &SessionRecord) {
     }
 }
 
-/// The read-only binds an entry into `session` gets: the complete T3 cache
-/// versions for a `t3-env` session, none for any other.
+/// The read-only binds an entry into `session` gets: the artifacts a home
+/// declares, none for any other session.
 pub(crate) fn entry_binds(state: &AppState, session: &SessionRecord) -> Vec<(String, String)> {
-    if !t3::is_t3_env(&session.agent) {
-        return Vec::new();
+    state
+        .registry
+        .homes()
+        .declaration(session)
+        .map(|home| ArtifactCache::of(&state.data_dir).binds(&home.artifacts))
+        .unwrap_or_default()
+}
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new().route("/homes/artifacts/{name}", post(fetch_artifact))
+}
+
+#[derive(serde::Deserialize)]
+struct FetchArtifact {
+    version: String,
+}
+
+/// `POST /v1/homes/artifacts/{name}` `{ "version": "1.2.3" }`: make that
+/// version of an artifact the caller's home declares present, and answer
+/// `{ "path" }`, where the home sees it. Only a home's own token may ask.
+async fn fetch_artifact(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<FetchArtifact>,
+) -> Response {
+    let Some(token) = crate::auth::authenticate(&state, &headers) else {
+        return crate::reject::unauthorized();
+    };
+    let home = match state.registry.list() {
+        Ok(sessions) => sessions
+            .into_iter()
+            .find(|session| homes::is_own_home_token(&token, session)),
+        Err(err) => return crate::reject::internal(err),
+    };
+    let Some(home) = home else {
+        return crate::reject::unauthorized();
+    };
+    let source = state
+        .registry
+        .homes()
+        .declaration(&home)
+        .and_then(|declared| declared.artifacts.get(&name).cloned());
+    let Some(source) = source else {
+        return crate::reject::not_found("artifact", &name);
+    };
+    // A task of its own: a caller that gives up does not stop the fill others
+    // may be waiting for.
+    let cache = ArtifactCache::of(&state.data_dir);
+    let fill =
+        tokio::spawn(async move { cache.ensure(&name, &source, &request.version).await }).await;
+    match fill {
+        Ok(Ok(path)) => Json(serde_json::json!({ "path": path })).into_response(),
+        Ok(Err(err)) => {
+            tracing::warn!("home {}: {}", home.address(), err.message);
+            (StatusCode::BAD_GATEWAY, format!("{}\n", err.message)).into_response()
+        }
+        Err(err) => crate::reject::internal(rig_core::core::error::RigError::new(format!(
+            "the fetch stopped: {err}"
+        ))),
     }
-    t3::cache::T3Cache::of(&state.data_dir).binds()
 }

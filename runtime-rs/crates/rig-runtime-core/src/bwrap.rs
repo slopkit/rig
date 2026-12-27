@@ -423,7 +423,7 @@ pub fn guest_workdir_error_for(
 /// when it is one.
 ///
 /// A home mapping binds `$RIG_DATA_DIR/sessions/<H>/home/<rel>` of another
-/// session `H` at `/home/agent/<rel>` (a T3 worktree under `~/.t3`). `H`'s
+/// session `H` at `/home/agent/<rel>` (an editor's worktree). `H`'s
 /// own `~/workdir` is a mount of `$RIG_DATA_DIR/workdirs/<name>`, so for
 /// `/home/agent/workdir/<rel>` the host path is `workdirs/<name>/<rel>`. This
 /// check is lexical: the host path must name exactly that place, with no `.`,
@@ -625,9 +625,9 @@ pub struct BwrapOpts {
     pub net_session: Option<String>,
     /// `--unshare-net`: no network at all but its own loopback.
     pub unshare_net: bool,
-    /// `(host, guest)` read-only binds mounted after the home and workdir,
-    /// so they may sit inside the home (the T3 server cache of a `t3-env`
-    /// session).
+    /// `(host, guest)` read-only binds mounted after the home and workdir (a
+    /// personal home's artifacts, [`crate::homes::artifacts`]). Below `/run`
+    /// they get a `/run` of their own.
     pub ro_binds: Vec<(String, String)>,
     /// A held directory ([`held_dirs`]) bwrap binds the workdir from with
     /// `--bind-fd` instead of `workdir_host_path`. Set by
@@ -858,7 +858,7 @@ pub mod held_dirs {
 /// Start `session_id`'s holder (its user, PID, IPC and network namespaces)
 /// when it has none, as the first entry would. The runtime needs the
 /// session's network before the entry's argv is built when it serves
-/// something there (a T3 home's runtime API).
+/// something there (a home's runtime API).
 pub fn ensure_session_namespace(fs: &SessionFs, session_id: &str) -> Result<(), RigError> {
     let bwrap = resolve_bwrap()?;
     let identity = crate::session_ns::identity_at(&fs.home_dir, &fs.workdir_host_path)?;
@@ -1040,6 +1040,12 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         }
     }
     push_workdir_mounts(&mut argv, &guest_workdir, opts);
+    // The root's `/run` is an empty directory of the read-only store: what is
+    // mounted below it needs a place that can hold a mount point.
+    if opts.ro_binds.iter().any(|(_, g)| g.starts_with("/run/")) {
+        argv.push("--tmpfs".to_string());
+        argv.push("/run".to_string());
+    }
     for (host, guest) in &opts.ro_binds {
         argv.push("--ro-bind".to_string());
         argv.push(host.clone());
@@ -1451,14 +1457,14 @@ mod tests {
             .any(|w| w[0] == "--chdir" && w[1] == "/home/agent/workdir"));
     }
 
-    /// Read-only binds land after the home bind, so one inside the home (the
-    /// T3 server cache) is not hidden by it.
+    /// Read-only binds land after the home bind, so one inside the home is not
+    /// hidden by it, and one below `/run` finds a `/run` that can hold it.
     #[test]
     fn read_only_binds_follow_the_home() {
         let mut opts = session();
         opts.ro_binds = vec![(
-            "/data/cache/t3/0.1.18".into(),
-            "/home/agent/.t3/runtime/versions/0.1.18".into(),
+            "/data/cache/artifacts/tool".into(),
+            "/run/rig/artifacts/tool".into(),
         )];
         let argv = build_argv("/bwrap", false, &opts);
         let home = argv
@@ -1470,12 +1476,14 @@ mod tests {
             .position(|w| {
                 w == [
                     "--ro-bind",
-                    "/data/cache/t3/0.1.18",
-                    "/home/agent/.t3/runtime/versions/0.1.18",
+                    "/data/cache/artifacts/tool",
+                    "/run/rig/artifacts/tool",
                 ]
             })
             .expect("cache bind");
         assert!(cache > home);
+        let run = argv.windows(2).position(|w| w == ["--tmpfs", "/run"]);
+        assert!(run.is_some_and(|run| run < cache));
         assert!(!opts.ro_binds.is_empty() && opts.extra_args.is_empty());
     }
 

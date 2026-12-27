@@ -30,6 +30,9 @@ in
         # Reported by `/healthz` instead of a version baked into the binary, so a
         # release bump alone does not change the image (see `scripts/deploy-gate.sh`).
         RIG_RELEASE_VERSION = variables.RIG_RELEASE_VERSION or "dev";
+        # `ssh t3@…` opens the caller's T3 home, a session of the t3-env agent.
+        # Only the agents named here get what their layers declare in `home`.
+        RIG_HOME_LOGINS = "t3=t3-env";
         # Drain budget, smaller than the pod's terminationGracePeriodSeconds:
         # turns already running may finish for this long, then session processes
         # get the service window to exit before SIGKILL.
