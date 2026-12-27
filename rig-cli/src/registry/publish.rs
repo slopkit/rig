@@ -323,19 +323,46 @@ fn write_card_objects(
     card: &ArtifactCard,
     avatar: &AvatarFile,
 ) -> Result<(), RigError> {
+    write_card_page(client, image_ref, card, Some(avatar))
+}
+
+/// Write `card.json` and its HTML page under one object prefix.
+pub(crate) async fn write_card_at(
+    client: &S3Client,
+    prefix: &str,
+    card: &ArtifactCard,
+) -> Result<(), RigError> {
     let html = render_artifact_card(card);
     let json = serde_json::to_string_pretty(card)
         .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
-    for prefix in card_prefixes(image_ref, card) {
-        put_text(
-            client,
+    client
+        .put(
             &format!("{prefix}/card.json"),
-            &json,
+            json.as_bytes(),
             "application/json",
-        )?;
-        put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
-        let key = format!("{prefix}/{}", avatar.file);
-        block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+        )
+        .await?;
+    client
+        .put(prefix, html.as_bytes(), "text/html; charset=utf-8")
+        .await?;
+    Ok(())
+}
+
+/// Write `card.json` and its HTML page under each prefix a card is addressed
+/// by, and the avatar too when this is a full publish rather than a page
+/// refresh.
+fn write_card_page(
+    client: &S3Client,
+    image_ref: &ImageRef,
+    card: &ArtifactCard,
+    avatar: Option<&AvatarFile>,
+) -> Result<(), RigError> {
+    for prefix in card_prefixes(image_ref, card) {
+        block_on(write_card_at(client, &prefix, card))?;
+        if let Some(avatar) = avatar {
+            let key = format!("{prefix}/{}", avatar.file);
+            block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+        }
     }
     Ok(())
 }
@@ -349,19 +376,7 @@ fn refresh_card_page(
     image_ref: &ImageRef,
     card: &ArtifactCard,
 ) -> Result<(), RigError> {
-    let html = render_artifact_card(card);
-    let json = serde_json::to_string_pretty(card)
-        .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
-    for prefix in card_prefixes(image_ref, card) {
-        put_text(
-            client,
-            &format!("{prefix}/card.json"),
-            &json,
-            "application/json",
-        )?;
-        put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
-    }
-    Ok(())
+    write_card_page(client, image_ref, card, None)
 }
 
 /// Refresh an unchanged image's pages: the tag being published, and the tag

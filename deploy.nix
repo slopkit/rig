@@ -44,6 +44,11 @@ in
         SLACK_BOT_TOKEN = variables.SLACK_BOT_TOKEN;
         # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
         GITLAB_WEBHOOK_TOKEN = variables.GITLAB_WEBHOOK_TOKEN or variables.KIT_WEBHOOK_TOKEN or "";
+        # Shared with Heckle (heckle.slopkit.dev), which has the same two values as
+        # RIG_WEBHOOK_SECRET and RIG_CALLBACK_SECRET: it signs its webhooks with
+        # the first and checks heckle-moderator's verdicts with the second.
+        HECKLE_WEBHOOK_SECRET = variables.HECKLE_WEBHOOK_SECRET or "";
+        HECKLE_CALLBACK_SECRET = variables.HECKLE_CALLBACK_SECRET or "";
         SECRETSPEC_PROVIDER = "env";
         # Which host variables above reach which sessions. A key is
         # TENANT|REPO: who created the session and the registry repository its
@@ -59,14 +64,15 @@ in
         # own and run as the operator (memory-ask sessions on MEM_ASK_TOKEN
         # carry their model key in that token's bag). A role's per-role PAT,
         # in its token's bag or the session env, still wins over GITLAB_TOKEN.
-        # GITLAB_WEBHOOK_TOKEN and SLACK_SIGNING_SECRET are trigger provider
-        # secrets: the runtime resolves them (as the operator) to check a
-        # webhook and never hands them to a session or a handler. A webhook
-        # with no runtime token acts as `trigger:<agent>:<provider>:<route>`,
-        # never as the operator, so it gets only what a `trigger:` line below
-        # grants: Slack mentions reach slack-agent without a token. Agency's
-        # relays send each role's child token (label:agency); a tokenless
-        # agency-* webhook gets nothing.
+        # GITLAB_WEBHOOK_TOKEN, SLACK_SIGNING_SECRET and HECKLE_WEBHOOK_SECRET
+        # are trigger provider secrets: the runtime resolves them (as the
+        # operator) to check a webhook and never hands them to a session or a
+        # handler. A webhook with no runtime token acts as
+        # `trigger:<agent>:<provider>:<route>`, never as the operator, so it
+        # gets only what a `trigger:` line below grants: Slack mentions reach
+        # slack-agent, and held comments heckle-moderator, without a token.
+        # Agency's relays send each role's child token (label:agency); a
+        # tokenless agency-* webhook gets nothing.
         # `jwt:db1440…` is the token of the administrator's T3 home
         # (`t3-8c6976e5b541`; `rig token show` prints its label). T3 threads
         # run on it, not as the operator, so they get the model key alone:
@@ -81,6 +87,8 @@ in
           "label:agency|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
           "operator|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN"
           "trigger:slack-agent:slack:webhooks/slack|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_BOT_TOKEN"
+          "operator|repo.slopkit.dev/heckle-moderator=DEEPSEEK_API_KEY,HECKLE_WEBHOOK_SECRET,HECKLE_CALLBACK_SECRET"
+          "trigger:heckle-moderator:heckle:webhooks/heckle|repo.slopkit.dev/heckle-moderator=DEEPSEEK_API_KEY,HECKLE_CALLBACK_SECRET"
           "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"

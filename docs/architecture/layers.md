@@ -77,7 +77,7 @@ into a store path and points `copies.json` at them; session create reflink-copie
 
 **Harness command files from a pinned tree.** `layers/ponytail` ([agent](../../agents/ponytail-demo/default.nix)) ships upstream's OpenCode commands without copying them into this repo: its generator returns `links` (dest → store path) into the same `fetchFromGitHub` tree its skills pin. A `files` entry would not do: materialize reads each file's content during evaluation, so pointing one into a fetched tree makes the fetch an import-from-derivation. OpenCode 2.5.1 loads `{command,commands}/**/*.md` from each config directory (`~/.opencode`, the workdir's `.opencode`, `~/.config/opencode`) and follows symlinks; a command file overrides the command a skill of the same name adds, which is how `bundled-ponytail-layer` (`tests/opencode/acp-commands.py`) tells them apart over ACP. Claude Code needs no command files: it offers each skill as `/<skill-name>`.
 
-**Store paths named only in config text.** A secret default or an MCP `args` string that names a store path is text, not a Nix reference, and a session root links only `/bin`, `/usr`, `/lib` and `/etc` of its packages, so neither reaches the closure a remote runtime copies by itself. `layers/diagram-design` ([agent](../../agents/diagram-design-demo/default.nix)) carries both through the one package its root links: its `python3` wrapper refers to the Chromium-only Playwright browsers store (`PLAYWRIGHT_BROWSERS_PATH`'s default, also the wrapper's own default) and keeps a `share/` link to the pinned tree its skill, MCP server (`scripts/mcp_server.py`) and command files come from. It ships upstream's export and import commands as `links` into `.claude/commands/` and `.opencode/command/`: their names differ from the skill's, so neither harness would offer them otherwise. `bundled-diagram-design-layer` proves the closure with `closureInfo` on the demo's root and runs `tools/list` on the entry as `mcp.json` names it; `diagram-design-layer` runs the skill's `self_check.py` and a PNG export inside the build sandbox, with no network.
+**Store paths named only in config text.** A secret default or an MCP `args` string that names a store path is text, not a Nix reference, and a session root links only `/bin`, `/usr`, `/lib` and `/etc` of its packages, so neither reaches the closure a remote runtime copies by itself. `layers/diagram-design` ([agent](../../agents/diagram-design-demo/default.nix)) carries both through the one package its root links: its `python3` wrapper refers to the Chromium-only Playwright browsers store (`PLAYWRIGHT_BROWSERS_PATH`'s default, also the wrapper's own default) and keeps a `share/` link to the pinned tree its skill, MCP server (`scripts/mcp_server.py`) and command files come from. It ships upstream's export and import commands as `links` into `.claude/commands/` and `.opencode/command/`: their names differ from the skill's, so neither harness would offer them otherwise. `bundled-diagram-design-layer` proves the closure with `closureInfo` on the demo's root and runs `tools/list` on the entry as `mcp.json` names it, then gives that entry to `opencode acp` the way the runtime does and has a stub model call `check` (`tests/opencode/acp-mcp.py`); `diagram-design-layer` runs the skill's `self_check.py` and a PNG export inside the build sandbox, with no network.
 
 **Flue.** The harness runner stays harness-agnostic: `@flue` and Flue's Node layout belong in
 the `flue` layer. Flue runs as a warm session service, with agent Node packages under `/lib`
@@ -168,13 +168,14 @@ Fetching layers from a **named registry** is required from day one (not deferred
 
 The opt-in `secret-guard` layer wraps session processes with `LD_PRELOAD`; the runtime holds
 the real-to-fake map, and a process sees fakes unless its id is on the layer's privileged list
-(`harness:` / `service:` / `mcp:` ids; other layers and agents may change it). The engine's
+(`harness:` / `service:` ids; other layers and agents may change it). The engine's
 secret submodule stays `description` / `required` / `default`; the layer extends
 `secrets.*.secret`. The default list (`layers/secret-guard/default.nix`) names the processes
 whose own TLS the wrap cannot rewrite, such as Bun `--compile` binaries with a static
-BoringSSL. Flue and Node MCP servers use a dynamic libssl, so exec/stdio/`SSL_write` covers
-them and they stay unprivileged. There is no MITM proxy. `rig shell --raw-secrets` gets the
-real env and no preload.
+BoringSSL. Flue uses a dynamic libssl, so exec/stdio/`SSL_write` covers it and it stays
+unprivileged. An MCP server is a child of the harness and gets what the harness passes on:
+under OpenCode and Claude Code, which are privileged, the real values. There is no MITM
+proxy. `rig shell --raw-secrets` gets the real env and no preload.
 
 ## Triggers
 

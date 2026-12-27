@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use rig_core::core::error::RigError;
 
-use crate::session::{SessionRecord, SessionSpec};
+use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 
 pub mod firecracker;
 pub mod nix;
@@ -38,6 +38,17 @@ impl Capabilities {
             attach: false,
         }
     }
+}
+
+/// A session can be suspended only while it is running or idle.
+pub(crate) fn ensure_suspendable(record: &SessionRecord) -> Result<(), RigError> {
+    if !matches!(record.status, SessionStatus::Running | SessionStatus::Idle) {
+        return Err(RigError::new(format!(
+            "cannot suspend session in status {}",
+            record.status.as_str()
+        )));
+    }
+    Ok(())
 }
 
 /// Where resolving an agent may fetch its image from.
@@ -112,7 +123,7 @@ pub trait Backend: Send + Sync {
         )))
     }
 
-    /// Start the session's runtime (MCP + services) if it is not already
+    /// Start the session's runtime (its services) if it is not already
     /// running. Unlike [`Backend::resume`], this accepts any live status and
     /// never stops a running session — it only fills the gap left when a
     /// restart or crash killed the processes. Called before delivering work.

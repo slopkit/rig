@@ -10,6 +10,7 @@ use crate::runtime::attach::{self, AttachOptions, Surface};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve_flag};
 use crate::runtime::supervisor;
+use rig_core::session_wire::AttachInfo;
 
 /// Resolve `--runtime` (a URL or a saved name, like every other command) and
 /// auto-start the local runtime when no runtime was named.
@@ -242,7 +243,7 @@ fn pick_by_workdir<'a>(
     sessions: &'a [crate::runtime::session::RuntimeSession],
     path: &std::path::Path,
 ) -> WorkdirPick<'a> {
-    use crate::runtime::session::WorkdirSpec;
+    use rig_core::session_wire::WorkdirSpec;
     let works_in = |session: &crate::runtime::session::RuntimeSession| {
         let guest = session
             .fs
@@ -277,14 +278,14 @@ fn pick_by_workdir<'a>(
 #[derive(Debug, PartialEq)]
 enum AttachTarget {
     /// The harness's own terminal (`tty`), under a PTY.
-    Terminal(crate::runtime::session::AttachInfo),
+    Terminal(AttachInfo),
     /// The agent process's stdio.
     Process,
     /// Nothing interactive: follow the transcript read-only.
     Transcript,
 }
 
-fn surface_for(info: &crate::runtime::session::AttachInfo) -> AttachTarget {
+fn surface_for(info: &AttachInfo) -> AttachTarget {
     if let Some(path) = &info.tty {
         let mut terminal = info.clone();
         terminal.websocket_path = path.clone();
@@ -309,7 +310,6 @@ fn report(out: &Output, result: Result<(), RigError>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::session::AttachInfo;
 
     fn info(tty: Option<&str>, note: Option<&str>) -> AttachInfo {
         AttachInfo {
@@ -346,7 +346,7 @@ mod tests {
         crate::runtime::session::RuntimeSession {
             id: id.into(),
             status: "unbound".into(),
-            workdir: Some(crate::runtime::session::WorkdirSpec::Host { path: path.into() }),
+            workdir: Some(rig_core::session_wire::WorkdirSpec::Host { path: path.into() }),
             created_at: Some(created_at.into()),
             ..Default::default()
         }
@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn shell_by_path_matches_a_host_bind() {
         let mut host = session("host", "idle", "/home/agent/workdir", "t");
-        host.workdir = Some(crate::runtime::session::WorkdirSpec::Host {
+        host.workdir = Some(rig_core::session_wire::WorkdirSpec::Host {
             path: "/home/dev/repo".into(),
         });
         let sessions = vec![host];
@@ -469,5 +469,31 @@ mod tests {
             surface_for(&info(None, Some("no agent process"))),
             AttachTarget::Transcript
         );
+    }
+
+    #[test]
+    fn attach_info_parses_an_older_body_that_omits_optional_keys() {
+        let parsed: AttachInfo = serde_json::from_value(serde_json::json!({
+            "mode": "tty",
+            "status": "idle",
+            "sessionId": "s1",
+            "websocketPath": "/v1/sessions/s1/attach/ws",
+            "live": true
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            AttachInfo {
+                mode: "tty".into(),
+                status: "idle".into(),
+                session_id: "s1".into(),
+                name: None,
+                websocket_path: "/v1/sessions/s1/attach/ws".into(),
+                live: true,
+                note: None,
+                tty: None,
+            }
+        );
+        assert_eq!(surface_for(&parsed), AttachTarget::Process);
     }
 }

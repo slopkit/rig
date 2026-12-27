@@ -269,7 +269,7 @@ pub async fn webhook(
         }
         // A named persistent workdir is its first opener's: the bearer's
         // tenant, else whoever holds the agent's webhook secret.
-        if let Some(rig_runtime_core::schemas::WorkdirSpec::Persistent { name }) = &target.workdir {
+        if let Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) = &target.workdir {
             let claimant = match &caller {
                 Some((_, token)) => token.tenant(),
                 None => Some(format!("agent:{agent}")),

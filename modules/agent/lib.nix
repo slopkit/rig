@@ -487,6 +487,8 @@ rec {
         skills = collectSkills layersExport compose;
         hooks = collectHooks layersExport compose;
         models = collectModels layersExport compose (exportModels cfg.models);
+        # Later layers win on the same server name, as in materialize.nix.
+        mcp = lib.foldl' (acc: n: acc // layersExport.${n}.mcp) { } compose;
         disableNativeTools = collectDisableNativeTools layersExport compose cfg.disableNativeTools;
         keepPaths = lib.unique (
           lib.concatMap (n: layersExport.${n}.lifecycle.keepPaths) compose ++ cfg.lifecycle.keepPaths
@@ -521,6 +523,7 @@ rec {
                     hooks
                     models
                     tools
+                    mcp
                     disableNativeTools
                     ;
                   inherit (cfg) conversation;

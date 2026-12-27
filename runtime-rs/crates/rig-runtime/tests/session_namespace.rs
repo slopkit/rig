@@ -176,6 +176,107 @@ fn a_session_shares_one_pid_namespace_and_sees_nothing_else() {
     session_ns::stop_session_namespace("b");
 }
 
+/// The processes of this host in the PID namespace `ns` (`pid:[…]`).
+fn processes_in(ns: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_link(entry.path().join("ns/pid"))
+                .is_ok_and(|link| link.to_string_lossy() == ns)
+        })
+        .count()
+}
+
+/// An MCP server a harness left behind may ignore both the end of its stdin
+/// and SIGTERM. A process that exits by itself gets the grace period.
+#[test]
+fn a_stopped_session_leaves_no_process_behind() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let (code, out, err) = fx.run(
+        "stubborn",
+        r#"trap '' TERM HUP
+           nohup sleep 600 >/dev/null 2>&1 </dev/null &
+           readlink /proc/self/ns/pid"#,
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let ns = out.trim();
+    assert!(processes_in(ns) > 0, "the background process runs in {ns}");
+
+    session_ns::stop_session_namespace_within("stubborn", std::time::Duration::from_secs(2));
+    assert!(processes_in(ns) > 0, "it has the grace period");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while processes_in(ns) > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(processes_in(ns), 0, "nothing outlives the session in {ns}");
+}
+
+/// A shell or a terminal has no work to finish: it ends with the session, not
+/// after the grace period.
+#[test]
+fn a_foreground_process_ends_with_the_session() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let shell = scope.spawn(|| fx.run("fg", "echo up; sleep 60; echo late"));
+        while !session_ns::has_session_namespace("fg") {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        session_ns::stop_session_namespace("fg");
+        let (_, out, err) = shell.join().unwrap();
+        assert_eq!(out.trim(), "up", "{err}");
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+/// The runtime may exit or crash without a stop: the hold sees its pipe close
+/// and ends what is left, from inside.
+#[test]
+fn the_hold_kills_what_outlives_the_runtime() {
+    let Some(_fx) = fixture() else { return };
+    let bash = store_path("-bash-", "bin/bash").unwrap();
+    let sleep = store_path("-coreutils-", "bin/sleep").unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_rig-runtime"));
+    let helper = exe.to_string_lossy().into_owned();
+    let mut argv = session_ns::holder_argv(&helper, &resolve_bwrap().unwrap(), exe, None, false);
+    // The hold's own command, behind a shell that leaves a process behind.
+    let hold = argv.split_off(argv.iter().rposition(|arg| arg == "/rig-hold").unwrap());
+    let script = format!(
+        "trap '' TERM HUP; ({sleep} 600 </dev/null >/dev/null 2>&1 &); exec {} 1500",
+        hold.join(" ")
+    );
+    argv.extend([bash, "-c".into(), script]);
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    std::io::BufRead::read_line(&mut stderr, &mut line).unwrap();
+    assert!(line.contains("holding"), "{line}");
+
+    drop(child.stdin.take());
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the process left behind has the grace period"
+    );
+    // bwrap's init exits once nothing is left in the namespace.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "it was not killed");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Counts environ entries naming the runtime token across every readable
 /// `/proc/*/environ`, and prints PID 1's command.
 const TOKEN_PROBE: &str = r#"[[ $(tr '\0' ' ' < /proc/1/cmdline) == *bwrap* ]] && echo pid1-bwrap

@@ -25,7 +25,7 @@ use crate::core::error::RigError;
 use crate::oci::archive::{append_bytes, blob_name, EMPTY_MEDIA_TYPE};
 use crate::oci::layer::{base_header, store_path_base, HashingWriter};
 use crate::oci::manifest::{
-    store_path_layer, Descriptor, ImageManifest, StorePathInfo, INDEX_MEDIA_TYPE,
+    parse_json, store_path_layer, Descriptor, ImageManifest, StorePathInfo, INDEX_MEDIA_TYPE,
     MANIFEST_MEDIA_TYPE,
 };
 
@@ -220,8 +220,7 @@ pub fn read_parts<R: Read>(
                     .take(RECORD_LIMIT)
                     .read_to_end(&mut bytes)
                     .map_err(|e| RigError::new(format!("unreadable overlay.json: {e}")))?;
-                let parsed: OverlayRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| RigError::new(format!("overlay.json is invalid: {e}")))?;
+                let parsed: OverlayRecord = parse_json(&bytes, "overlay.json")?;
                 if parsed.version != 1 {
                     return Err(RigError::new(format!(
                         "overlay version {} is not supported; update rig",
@@ -455,8 +454,8 @@ pub fn fetch(reference: &crate::oci::distribution::OciRef, out: &Path) -> Result
         let Some((_, manifest_bytes)) = registry.get_manifest(&reference.reference()).await? else {
             return Err(RigError::new(format!("{reference} does not exist")));
         };
-        let manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|e| RigError::new(format!("{reference}: the manifest is invalid: {e}")))?;
+        let manifest: ImageManifest =
+            parse_json(&manifest_bytes, &format!("{reference}: the manifest"))?;
         if manifest.artifact_type.as_deref() != Some(OVERLAY_ARTIFACT_TYPE) {
             return Err(RigError::new(format!(
                 "{reference} is not a session overlay"
@@ -527,8 +526,7 @@ pub fn peek_manifest(path: &Path) -> Result<Option<ImageManifest>, RigError> {
                 .take(RECORD_LIMIT)
                 .read_to_end(&mut bytes)
                 .map_err(|e| RigError::new(format!("unreadable index.json: {e}")))?;
-            let index: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| RigError::new(format!("index.json is invalid: {e}")))?;
+            let index: serde_json::Value = parse_json(&bytes, "index.json")?;
             let overlay = index["manifests"].as_array().and_then(|m| {
                 m.iter()
                     .find(|d| d["artifactType"] == OVERLAY_ARTIFACT_TYPE)
@@ -550,9 +548,7 @@ pub fn peek_manifest(path: &Path) -> Result<Option<ImageManifest>, RigError> {
                         "the overlay manifest does not match its digest",
                     ));
                 }
-                return serde_json::from_slice(&bytes)
-                    .map(Some)
-                    .map_err(|e| RigError::new(format!("the overlay manifest is invalid: {e}")));
+                return parse_json::<ImageManifest>(&bytes, "the overlay manifest").map(Some);
             }
         }
     }
@@ -678,8 +674,7 @@ pub fn unseal<W: Write>(
                     .take(RECORD_LIMIT)
                     .read_to_end(&mut bytes)
                     .map_err(|e| RigError::new(format!("cannot decrypt overlay.json: {e}")))?;
-                let parsed: OverlayRecord = serde_json::from_slice(&bytes)
-                    .map_err(|e| RigError::new(format!("overlay.json is invalid: {e}")))?;
+                let parsed: OverlayRecord = parse_json(&bytes, "overlay.json")?;
                 append_bytes(&mut tar, PART_RECORD, &bytes).map_err(write_err)?;
                 record = Some(parsed);
             } else {
@@ -711,10 +706,7 @@ pub fn unseal<W: Write>(
         };
         io::copy(&mut rest, &mut io::sink())
             .map_err(|e| RigError::new(format!("unreadable part {part}: {e}")))?;
-        let digest = format!(
-            "sha256:{}",
-            hex::encode(sha2::Digest::finalize(hasher.into_inner()))
-        );
+        let digest = crate::core::digest::sha256_finalize(hasher.into_inner());
         if digest != descriptor.digest {
             return Err(RigError::new(format!(
                 "part {part} does not match its digest; the file is damaged"
@@ -1084,11 +1076,24 @@ mod tests {
         .unwrap();
         assert_eq!(sealed.parts, 4);
 
-        // Nothing in the file is readable without the key.
+        // Nothing in the file is readable without the key. Each needle is long
+        // enough not to turn up in 200 KB of ciphertext by chance.
         let bytes = fs::read(&file).unwrap();
-        for secret in [&b"hunter2"[..], b"review-42", b"deepwriter", b"s1\""] {
+        let plain = parts();
+        let holds = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        for secret in [
+            &b"hunter2"[..],
+            b"review-42",
+            b"deepwriter",
+            b"\"sessionId\": \"s1\"",
+        ] {
             assert!(
-                !bytes.windows(secret.len()).any(|w| w == secret),
+                holds(&plain, secret),
+                "{} is not in the overlay at all",
+                String::from_utf8_lossy(secret)
+            );
+            assert!(
+                !holds(&bytes, secret),
                 "{} leaked",
                 String::from_utf8_lossy(secret)
             );
