@@ -18,8 +18,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use rig_core::core::error::RigError;
 use rig_runtime_core::homes::{self, artifacts::ArtifactCache};
-use rig_runtime_core::session::SessionRecord;
+use rig_runtime_core::session::{SessionRecord, SessionStatus};
 
 use crate::AppState;
 
@@ -152,7 +153,7 @@ fn session_url(state: &AppState, session: &SessionRecord) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}"))
 }
 
-fn home_token(state: &AppState, id: &str) -> Option<String> {
+pub(crate) fn home_token(state: &AppState, id: &str) -> Option<String> {
     // One mint per home at a time: two first logins must not each keep one.
     static MINTING: Mutex<()> = Mutex::new(());
     let _minting = MINTING
@@ -200,6 +201,52 @@ pub(crate) fn revoke_home_token(state: &AppState, session: &SessionRecord) {
             session.id,
             err.message()
         );
+    }
+}
+
+/// Whether `home` should start over on its agent's current image before the
+/// next process enters it: at once when it cannot be used as it is
+/// ([`homes::must_start_over`]), otherwise when there is a new image and nothing
+/// runs in it.
+pub(crate) async fn is_outdated(state: &AppState, home: &SessionRecord) -> bool {
+    if home.status == SessionStatus::Failed {
+        return true;
+    }
+    let must = homes::must_start_over(state.registry.homes(), home);
+    let unused = || {
+        matches!(
+            home.status,
+            SessionStatus::Running
+                | SessionStatus::Idle
+                | SessionStatus::Stopped
+                | SessionStatus::Suspended
+                | SessionStatus::Archived
+        ) && !rig_runtime_core::session_ns::has_session_namespace(&home.id)
+    };
+    // Looking for the image takes a while: something may have entered since.
+    (must || unused()) && state.registry.home_image_changed(home).await && (must || unused())
+}
+
+/// Start `home` over on its agent's current image. The answer is still
+/// `creating`; so it is when another caller is doing it already.
+pub(crate) async fn update(
+    state: &AppState,
+    home: &SessionRecord,
+) -> Result<SessionRecord, RigError> {
+    match state.registry.update_home(&home.id).await {
+        Ok((record, spec)) => {
+            let registry = state.registry.clone();
+            tokio::spawn(async move { registry.run_create(spec).await });
+            Ok(record)
+        }
+        Err(err) => match state.registry.get(&home.id) {
+            Ok(Some(home)) if home.status == SessionStatus::Creating => Ok(home),
+            _ => Err(RigError::new(format!(
+                "cannot update {}: {}",
+                home.address(),
+                err.message
+            ))),
+        },
     }
 }
 
@@ -278,8 +325,6 @@ async fn fetch_artifact(
             tracing::warn!("home {}: {}", home.address(), err.message);
             (StatusCode::BAD_GATEWAY, format!("{}\n", err.message)).into_response()
         }
-        Err(err) => crate::reject::internal(rig_core::core::error::RigError::new(format!(
-            "the fetch stopped: {err}"
-        ))),
+        Err(err) => crate::reject::internal(RigError::new(format!("the fetch stopped: {err}"))),
     }
 }

@@ -266,6 +266,10 @@
             early.home.runtimeAccess = true;
             later.home = {
               workspace = true;
+              service = {
+                command = [ "serve" ];
+                stopUnusedAfterMs = 60000;
+              };
               artifacts.tool = {
                 archive = "https://x.invalid/{version}/tool-{platform}.tar.gz";
                 checksums = "https://x.invalid/{version}/SUMS";
@@ -860,7 +864,7 @@
             ''
               jq -e '.tty == {"command":["bash","./later-tui.sh"],"service":"work","env":{"TUI_MODE":"full"}}' "$mat/runtime.json" >/dev/null
               jq -e 'has("tty") | not' "$none/runtime.json" >/dev/null
-              jq -e '.home == {"runtimeAccess":false,"workspace":true,"sessionView":false,"artifacts":{"tool":{"archive":"https://x.invalid/{version}/tool-{platform}.tar.gz","checksums":"https://x.invalid/{version}/SUMS","platforms":{"x86_64-linux":"x64"},"executable":"tool","files":{}}}}' "$mat/runtime.json" >/dev/null
+              jq -e '.home == {"runtimeAccess":false,"workspace":true,"sessionView":false,"service":{"command":["serve"],"stopUnusedAfterMs":60000},"artifacts":{"tool":{"archive":"https://x.invalid/{version}/tool-{platform}.tar.gz","checksums":"https://x.invalid/{version}/SUMS","platforms":{"x86_64-linux":"x64"},"executable":"tool","files":{}}}}' "$mat/runtime.json" >/dev/null
               jq -e 'has("home") | not' "$none/runtime.json" >/dev/null
               touch "$out"
             '';

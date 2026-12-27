@@ -227,6 +227,11 @@ pub struct SessionRecord {
     /// session itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_token_jti: Option<String>,
+    /// When a client was last connected to this personal home. Its declared
+    /// service runs for a while after that
+    /// ([`crate::homes::HomeService::stop_unused_after_ms`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,6 +317,21 @@ impl SessionRecord {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
         self.trigger_key = spec.trigger_key.clone();
+    }
+
+    /// Take from `stored`, the row a create replaces, what no backend knows and
+    /// what may have changed while the create ran: the ACP model selection, who
+    /// holds the turn, and the tokens of a personal home that starts over.
+    pub fn keep_from(&mut self, stored: SessionRecord) {
+        self.acp = stored.acp;
+        self.handed_to = stored.handed_to;
+        self.home_token = stored.home_token;
+        self.home_token_jti = stored.home_token_jti;
+        self.home_used_at = stored.home_used_at;
+        // A request carrying the token may have resealed the bag.
+        if stored.token_jti.is_some() && stored.token_jti == self.token_jti {
+            self.bag = stored.bag;
+        }
     }
 
     /// The record as a caller that only manages the session sees it
@@ -437,6 +457,35 @@ pub struct HomeSeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The administrator's grants name a home by its token's id, so a home that
+    /// starts over on a new image must come back with the same token.
+    #[test]
+    fn a_create_keeps_the_tokens_of_the_home_it_replaces() {
+        let stored = SessionRecord {
+            token_jti: Some("j-owner".into()),
+            bag: BTreeMap::from([("KEY".to_string(), "resealed".to_string())]),
+            home_token: Some("secret".into()),
+            home_token_jti: Some("j-home".into()),
+            home_used_at: Some("2026-12-27T00:00:00.000Z".into()),
+            ..Default::default()
+        };
+        let mut created = SessionRecord {
+            token_jti: Some("j-owner".into()),
+            ..Default::default()
+        };
+        created.keep_from(stored.clone());
+        assert_eq!(created.home_token, stored.home_token);
+        assert_eq!(created.home_token_jti, stored.home_token_jti);
+        assert_eq!(created.home_used_at, stored.home_used_at);
+        assert_eq!(created.bag, stored.bag);
+        let mut other = SessionRecord {
+            token_jti: Some("j-other".into()),
+            ..Default::default()
+        };
+        other.keep_from(stored);
+        assert!(other.bag.is_empty(), "another token's bag stays away");
+    }
 
     /// What a backend's create does before the session's first start, whose
     /// layer secrets resolve for the record's tenants.

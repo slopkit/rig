@@ -148,6 +148,9 @@ let
   exportHome = h:
     if h == null then null else {
       inherit (h) runtimeAccess workspace sessionView;
+      service =
+        if h.service == null then null
+        else { inherit (h.service) command stopUnusedAfterMs; };
       artifacts = lib.mapAttrs
         (_: a: { inherit (a) archive checksums platforms executable files; })
         h.artifacts;

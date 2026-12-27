@@ -296,9 +296,6 @@ impl SessionRegistry {
                     record.lifecycle = Some(lc);
                 }
                 record.last_active_at = Some(now_rfc3339_millis());
-                // The backend builds the record from the spec; the ACP model
-                // selection lives only on the stored row, and may have changed
-                // while the create ran.
                 // Who created the session is the spec's, whatever the
                 // backend copied.
                 record.creator_token = spec.creator_token.clone();
@@ -307,13 +304,7 @@ impl SessionRegistry {
                     record.set_bag(spec.bag.as_ref());
                 }
                 if let Ok(Some(stored)) = self.db.get(&record.id) {
-                    record.acp = stored.acp;
-                    record.handed_to = stored.handed_to;
-                    // A request carrying the token may have resealed the bag
-                    // while the create ran.
-                    if stored.token_jti.is_some() && stored.token_jti == record.token_jti {
-                        record.bag = stored.bag;
-                    }
+                    record.keep_from(stored);
                 }
                 // Write under the runtime lock, which a tombstoning DELETE
                 // holds from its stop to its tombstone: the write lands either

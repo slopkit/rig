@@ -326,6 +326,16 @@ impl crate::sessions::SessionRegistry {
         Ok(Some(record))
     }
 
+    /// Note that somebody uses the personal home `id` now.
+    pub fn mark_home_used(&self, id: &str) -> Result<(), RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(());
+        };
+        record.home_used_at = Some(rig_core::core::time::now_rfc3339_millis());
+        self.store().upsert(&record)?;
+        Ok(())
+    }
+
     /// Give a session that no token owns yet the bag of the token that just
     /// created it (an ACP `session/new` without an agent: the row exists before
     /// the create does). A session another token owns is left alone. Returns

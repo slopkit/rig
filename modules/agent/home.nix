@@ -39,6 +39,31 @@ in
         has it.
       '';
     };
+    service = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options = {
+            command = lib.mkOption {
+              type = lib.types.nonEmptyListOf lib.types.str;
+              description = "Runs inside the home like a command over SSH, and again when it ends.";
+            };
+            stopUnusedAfterMs = lib.mkOption {
+              type = lib.types.ints.positive;
+              description = ''
+                Stop the home, with everything in it, this long after the last
+                SSH connection to it closed. The next login starts it.
+              '';
+            };
+          };
+        }
+      );
+      default = null;
+      description = ''
+        One process the runtime keeps running in a home somebody uses, across
+        restarts of the runtime. It shares the home's processes and network with
+        what logins start.
+      '';
+    };
     artifacts = lib.mkOption {
       type = lib.types.attrsOf (
         lib.types.submodule {

@@ -488,6 +488,7 @@ impl SessionRegistry {
         record.handed_to = old.handed_to.clone();
         record.home_token = old.home_token.clone();
         record.home_token_jti = old.home_token_jti.clone();
+        record.home_used_at = old.home_used_at.clone();
         record.acp = old.acp.clone().map(|mut acp| {
             if acp.guest_workdir.is_none() {
                 acp.guest_workdir = spec.guest_workdir.clone();
@@ -636,7 +637,7 @@ impl SessionRegistry {
         // restart must be marked idle first, or recovery errors and the whole
         // workflow stalls until a human recreates them.
         if let Some(backend) = self.backends.get("nix") {
-            record.status = SessionStatus::Idle;
+            let listed = std::mem::replace(&mut record.status, SessionStatus::Idle);
             let mut running = record.clone();
             // Hold the runtime lock for the whole start so a webhook delivered
             // during recovery waits for the service instead of POSTing to a
@@ -644,8 +645,12 @@ impl SessionRegistry {
             let lock = self.runtime_lock(&running.id);
             let _guard = lock.lock().await;
             // Exact under the lock (see `resume`): a session deleted since
-            // `recover` listed it is not started at all.
-            if self.db.is_tombstone(&running.id).unwrap_or(false) {
+            // `recover` listed it is not started at all, and one that started
+            // over since (a login to a home with a new image) is not put back.
+            if !matches!(
+                self.db.get(&running.id),
+                Ok(Some(now)) if now.created_at == record.created_at && now.status == listed
+            ) {
                 return;
             }
             if let Err(err) = backend.resume(&mut running).await {

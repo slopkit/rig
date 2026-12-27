@@ -157,6 +157,7 @@ impl Server for RigSsh {
             user: String::new(),
             channels: HashMap::new(),
             minted: Vec::new(),
+            _home: None,
         }
     }
 }
@@ -187,6 +188,8 @@ struct Connection {
     channels: HashMap<ChannelId, Pending>,
     /// In-memory tokens handed to this connection's API channels.
     minted: Vec<String>,
+    /// Keeps the home this connection logged in to in use.
+    _home: Option<crate::home_service::Connected>,
 }
 
 impl Drop for Connection {
@@ -322,6 +325,12 @@ impl Handler for Connection {
         // token was revoked between the offer and the signature.
         self.token = self.known(key);
         self.user = user.to_string();
+        self._home = self
+            .token
+            .as_ref()
+            .filter(|_| self.state.registry.homes().agent(user).is_some())
+            .and_then(|token| target(&self.state, user, token))
+            .map(|home| crate::home_service::connected(&self.state, home));
         Ok(match self.token {
             Some(_) => Auth::Accept,
             None => Auth::reject(),
@@ -748,38 +757,14 @@ impl Job {
     /// its layers; it takes a new one while nothing runs in it, and at once
     /// when it cannot be used as it is ([`homes::must_start_over`]).
     async fn current(&self, home: SessionRecord, write: &Writer) -> Result<SessionRecord, Refusal> {
-        let registry = &self.state.registry;
-        let must = homes::must_start_over(registry.homes(), &home);
-        let may = matches!(
-            home.status,
-            SessionStatus::Running
-                | SessionStatus::Idle
-                | SessionStatus::Stopped
-                | SessionStatus::Suspended
-                | SessionStatus::Archived
-        ) && !rig_runtime_core::session_ns::has_session_namespace(&home.id);
-        let failed = home.status == SessionStatus::Failed;
-        if !failed && !((must || may) && registry.home_image_changed(&home).await) {
+        if !crate::homes::is_outdated(&self.state, &home).await {
             return Ok(home);
         }
         self.progress(write, &format!("updating {}", home.address()))
             .await;
-        match registry.update_home(&home.id).await {
-            Ok((record, spec)) => {
-                let create = registry.clone();
-                tokio::spawn(async move { create.run_create(spec).await });
-                Ok(record)
-            }
-            // Another connection is doing it: wait for that one.
-            Err(err) => match registry.get(&home.id) {
-                Ok(Some(home)) if home.status == SessionStatus::Creating => Ok(home),
-                _ => Err(Refusal::failed(format!(
-                    "cannot update {}: {}",
-                    home.address(),
-                    err.message
-                ))),
-            },
-        }
+        crate::homes::update(&self.state, &home)
+            .await
+            .map_err(|err| Refusal::failed(err.message))
     }
 
     /// A shell and a command take the same authority, on the WebSockets too:

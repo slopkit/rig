@@ -23,6 +23,7 @@ use serde_json::json;
 
 mod acp_transport;
 mod auth;
+mod home_service;
 mod homes;
 mod minting;
 mod overlay;
@@ -205,7 +206,7 @@ async fn serve(config: RuntimeConfig) {
 
     // Resume persisted sessions in the background, before serving.
     let recover = registry.clone();
-    tokio::spawn(async move { recover.recover().await });
+    let recovered = tokio::spawn(async move { recover.recover().await });
 
     let transcript_dist = rig_core::core::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
@@ -239,6 +240,7 @@ async fn serve(config: RuntimeConfig) {
     };
     homes::set_runtime_url(config.plain, config.port);
     session_view::start(&state);
+    home_service::start(&state, recovered);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;

@@ -40,8 +40,22 @@ pub struct HomeDeclaration {
     /// The workdirs of the sessions the home's owner reaches appear in the
     /// home, at [`views::GUEST_SESSIONS`].
     pub session_view: bool,
+    /// The process the runtime keeps running in the home.
+    pub service: Option<HomeService>,
     /// Releases the runtime fetches once for every home, by name.
     pub artifacts: BTreeMap<String, ArtifactSource>,
+}
+
+/// A process that runs in a home for as long as somebody uses the home, across
+/// restarts of the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HomeService {
+    /// Run inside the home like a command over SSH, and again when it ends.
+    pub command: Vec<String>,
+    /// How long after the last SSH connection to the home closed the home is
+    /// stopped, with everything in it. The next login starts it.
+    pub stop_unused_after_ms: u64,
 }
 
 /// The home declaration in an agent's materialized root, if it has one. One
