@@ -1,5 +1,7 @@
 # SlopKit Rig monorepo
 
+[![AI:X, written by AI](https://img.shields.io/badge/AI-EXECUTE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://wito.dev/blog/my-ai-philosophy)
+
 Three products (see [`AGENTS.md`](./AGENTS.md)):
 
 | Project | Path | Role |
