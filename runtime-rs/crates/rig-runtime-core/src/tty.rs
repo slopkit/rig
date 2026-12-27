@@ -39,13 +39,6 @@ pub fn read_tty(home_dir: &Path) -> Option<TtySurface> {
     (!surface.command.is_empty()).then_some(surface)
 }
 
-fn set(env: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match env.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_string(),
-        None => env.push((key.to_string(), value.to_string())),
-    }
-}
-
 /// The env the terminal starts with, before the secret guard.
 pub fn tty_env(
     session: &SessionRecord,
@@ -55,7 +48,7 @@ pub fn tty_env(
     let mut env = crate::session_secrets::session_secret_env(session, home_dir);
     let context = read_session_context(home_dir);
     for (key, value) in context_env_from_context(home_dir, &context) {
-        set(&mut env, &key, &value);
+        crate::session_secrets::set_env(&mut env, &key, &value);
     }
     if let Some(name) = &surface.service {
         let service = read_services_json(&home_dir.to_string_lossy())
@@ -63,15 +56,15 @@ pub fn tty_env(
             .flatten()
             .and_then(|file| file.services.get(name).cloned());
         for (key, value) in service.and_then(|s| s.env).unwrap_or_default() {
-            set(&mut env, &key, &value);
+            crate::session_secrets::set_env(&mut env, &key, &value);
         }
     }
     for (key, value) in &surface.env {
-        set(&mut env, key, value);
+        crate::session_secrets::set_env(&mut env, key, value);
     }
-    set(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
+    crate::session_secrets::set_env(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
     for (key, value) in session_identity_env(session) {
-        set(&mut env, &key, &value);
+        crate::session_secrets::set_env(&mut env, &key, &value);
     }
     env
 }

@@ -208,6 +208,14 @@ pub fn secret_files(root: &Path) -> BTreeMap<String, SecretFile> {
     }
 }
 
+/// Set `key` in an ordered env pair list, replacing the earlier source's value.
+pub(crate) fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    match env.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = value.to_string(),
+        None => env.push((key.to_string(), value.to_string())),
+    }
+}
+
 /// Runner-level secrets, then the bag, then create-time env, as pairs in that
 /// order of precedence (later wins). File secrets are left out.
 pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, String)> {
@@ -218,10 +226,7 @@ pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, 
         .map(|root| session_secrets_for_root(root, &session.agent, tenants_of_session(session)))
         .unwrap_or_default();
     for (key, value) in session.secret_env() {
-        match env.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 = value,
-            None => env.push((key, value)),
-        }
+        set_env(&mut env, &key, &value);
     }
     env.retain(|(key, _)| !files.contains_key(key));
     crate::harness_runner::withhold_runtime_secrets(&session.id, env)
