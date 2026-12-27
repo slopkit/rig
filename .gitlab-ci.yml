@@ -371,7 +371,7 @@ rig-cli-mr-artifact-darwin:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
-# Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
+# The x64 runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
   stage: package
@@ -383,10 +383,9 @@ rig-runtime-mr-artifact:
   script:
     - mkdir -p dist
     - bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/rig-runtime-linux-x64
-    - bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
     # Published gzipped (raw is over the upload limit); the checksum is of the
     # *uncompressed* binary, which is what the CLI verifies.
-    - bash scripts/ci/compress-runtime.sh dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64
+    - bash scripts/ci/compress-runtime.sh dist/rig-runtime-linux-x64
     - ls -lh dist
     - bash scripts/ci/upload-generic-package.sh rig-runtime "$CI_COMMIT_SHA" dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256
   # The gzipped x64 runtime is also kept as a job artifact so `deploy_review`'s
@@ -396,6 +395,25 @@ rig-runtime-mr-artifact:
       - dist/rig-runtime-linux-x64.gz
       - dist/rig-runtime-linux-x64.gz.sha256
     expire_in: 2 weeks
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+
+# The arm64 half of the same package. A separate job, so the preview, which
+# runs x64 only, does not wait for it.
+rig-runtime-mr-artifact-arm64:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  before_script:
+    - !reference [.mbx, before_script]
+  script:
+    - mkdir -p dist
+    - bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
+    - bash scripts/ci/compress-runtime.sh dist/rig-runtime-linux-arm64
+    - ls -lh dist
+    - bash scripts/ci/upload-generic-package.sh rig-runtime "$CI_COMMIT_SHA" dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
