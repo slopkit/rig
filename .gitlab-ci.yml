@@ -188,9 +188,11 @@ commit-version:
   tags:
     - nix
   stage: package
+  # Not `test`: the builds start beside it. The jobs that hand a build to users
+  # (`publish-cli`, `publish-images`, `deploy`) need `test`, so a red test still
+  # ships nothing; it only wastes the build.
   needs:
     - set-version
-    - test
   before_script:
     - !reference [.mbx, before_script]
     - . scripts/ci/publish-cli-env.sh
@@ -253,6 +255,7 @@ publish-cli:
   interruptible: false
   needs:
     - set-version
+    - test
     - build-linux-x64
     - build-linux-arm64
     - build-cli-darwin-arm64
@@ -428,6 +431,7 @@ publish-images:
   # Reuse the portable release CLI from build-linux-x64; publishing never
   # compiles the CLI from source in this job.
   needs:
+    - test
     - build-linux-x64
   # A layer or agent with `publish = false` is left out of `--all`, together
   # with everything that composes it, so this job never builds Chromium (an
@@ -478,6 +482,7 @@ deploy:
   # publish-images (catalog push is slow).
   needs:
     - set-version
+    - test
     - build-linux-x64
   # Skip the rollout when the runtime image is byte-identical to the one that is
   # already running: a docs, CLI, layer or release-only commit must not restart
