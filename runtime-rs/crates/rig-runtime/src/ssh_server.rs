@@ -2585,7 +2585,7 @@ mod tests {
         let home = runner.state.registry.get(&id).unwrap().unwrap();
         assert_eq!(home.home_token_jti, token.jti);
         assert!(!ws::may_enter(&token, &home), "never into its own home");
-        assert!(token.reaches_session(&home));
+        assert!(!token.reaches_session(&home));
 
         let outcome = exec(&handle, "printf %s \"$RIG_RUNTIME_TOKEN\"", b"").await;
         assert_eq!(outcome.stdout, home_token, "minted once");

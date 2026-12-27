@@ -219,12 +219,7 @@ pub async fn shell_ws(
 /// prompting an agent already runs arbitrary commands, so a shell is the same
 /// authority.
 ///
-/// A home's own home token never enters that home: a process inside holds it,
-/// and a `rig shell` from there would loop.
 pub(crate) fn may_enter(token: &Token, session: &SessionRecord) -> bool {
-    if rig_runtime_core::homes::is_own_home_token(token, session) {
-        return false;
-    }
     token.is_administrative() || (token.reaches_session(session) && token.allows(scope::ACP))
 }
 

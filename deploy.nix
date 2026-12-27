@@ -97,6 +97,14 @@ in
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
           "jwt:db1440a0557a4e61a01ad92c0bf85591|repo.slopkit.dev/*=DEEPSEEK_API_KEY"
         ];
+        # What the administrator's personal homes reach: the operator's own
+        # agents, never a hosted tenant's sessions (root labels `hosted/…`).
+        RIG_ADMIN_HOME_TENANTS = builtins.concatStringsSep ";" [
+          "operator"
+          "label:agency"
+          "trigger:slack-agent:slack:webhooks/slack"
+          "trigger:heckle-moderator:heckle:webhooks/heckle"
+        ];
         # Each session has its own firewalled network (the runtime runs as
         # root): private, cluster and node addresses are blocked unless a rule
         # below opens them. Push cannot pass the downward API's status.hostIP,

@@ -58,6 +58,21 @@ pub(crate) async fn require_bearer(
                 _ => not_found("session", &target),
             }
         }
+        // What a program in a personal home deletes: a session its owner
+        // reaches. Any other token leaves deleting to the administrator.
+        Some(EnterRoute::Delete(target))
+            if token.delegate_of().is_some() && token.allows(scope::ACP) =>
+        {
+            match state.registry.resolve(&target) {
+                Ok(Some(session))
+                    if ws::may_enter(&token, &session)
+                        && !state.registry.homes().is_home(&session) =>
+                {
+                    next.run(request).await
+                }
+                _ => not_found("session", &target),
+            }
+        }
         // Checked on the record the handler serves: by name, not id first.
         Some(EnterRoute::ByName(name)) if token.allows(scope::ACP) => {
             match state.registry.get_by_name(&name) {
@@ -76,6 +91,8 @@ enum EnterRoute {
     List,
     /// A read, the shell info or a resume of one session (id or name).
     Session(String),
+    /// `DELETE /v1/sessions/{id}`.
+    Delete(String),
     /// `GET /v1/sessions/by-name/{name}`.
     ByName(String),
 }
@@ -132,6 +149,9 @@ fn enter_route(method: &axum::http::Method, path: &str) -> Option<EnterRoute> {
             if !id.is_empty() && *id != "by-name" && *id != "import" =>
         {
             Some(EnterRoute::Session(id.to_string()))
+        }
+        (&Method::DELETE, [id]) if !id.is_empty() && *id != "by-name" && *id != "import" => {
+            Some(EnterRoute::Delete(id.to_string()))
         }
         _ => None,
     }
@@ -240,8 +260,13 @@ mod tests {
             enter_route(&Method::GET, "/sessions/a+b"),
             Some(EnterRoute::Session("a+b".to_string()))
         );
+        assert_eq!(
+            enter_route(&Method::DELETE, "/v1/sessions/s1"),
+            Some(EnterRoute::Delete("s1".to_string()))
+        );
         for (method, path) in [
-            (Method::DELETE, "/sessions/s1"),
+            (Method::DELETE, "/sessions/s1/token"),
+            (Method::DELETE, "/sessions"),
             (Method::POST, "/sessions/s1/stop"),
             (Method::POST, "/sessions/s1/export"),
             (Method::GET, "/sessions/s1/attach"),
@@ -286,6 +311,56 @@ mod tests {
         ] {
             assert_eq!(manage_route(&method, path), None, "{method} {path}");
         }
+    }
+
+    /// A home token deletes the sessions its owner owns, and no others; the
+    /// owner's own token deletes none.
+    #[tokio::test]
+    async fn only_a_home_token_deletes_what_it_reaches() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let owner = "0123456789abcdef0123456789abcdef";
+        let grant = |delegate_of: Option<&str>| {
+            state
+                .tokens
+                .mint_grant(&Token {
+                    scopes: vec![scope::ACP.into()],
+                    jti: Some(if delegate_of.is_some() { "home" } else { owner }.into()),
+                    delegate_of: delegate_of.map(str::to_string),
+                    ..Default::default()
+                })
+                .token
+        };
+        let (own, home) = (grant(None), grant(Some(owner)));
+        let seed = |jti: Option<&str>, is_home: bool| {
+            let id = seed_session_with_fs(&state, dir.path(), dir.path(), dir.path());
+            let mut record = state.registry.get(&id).unwrap().unwrap();
+            record.token_jti = jti.map(str::to_string);
+            record.home_token_jti = is_home.then(|| "home".to_string());
+            rig_runtime_core::store::SessionStore::open(dir.path())
+                .unwrap()
+                .upsert(&record)
+                .unwrap();
+            id
+        };
+        let mine = seed(Some(owner), false);
+        let theirs = seed(Some("someone-else"), false);
+        let the_home = seed(Some(owner), true);
+        let delete = |id: &str, token: &str| {
+            call(
+                state.clone(),
+                axum::http::Request::delete(format!("/v1/sessions/{id}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(delete(&mine, &own).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(delete(&theirs, &home).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(delete(&the_home, &home).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(delete(&mine, &home).await.0, StatusCode::NO_CONTENT);
+        assert!(state.registry.get(&mine).unwrap().is_none());
+        assert!(state.registry.get(&theirs).unwrap().is_some());
     }
 
     /// `rig shell <session>` and `rig shell .` with a token that may enter

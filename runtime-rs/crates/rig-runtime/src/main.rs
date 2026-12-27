@@ -482,7 +482,8 @@ fn open_tokens(
         TokenStore::DEFAULT_SESSION_TTL_MS,
         &runner_dir.join("tokens.json"),
     )?
-    .with_jwt(bags))
+    .with_jwt(bags)
+    .with_admin_home_tenants(rig_runtime_core::tokens::admin_home_tenants()?))
 }
 
 fn exit_with(message: String) -> ! {

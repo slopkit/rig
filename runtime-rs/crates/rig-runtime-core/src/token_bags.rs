@@ -127,6 +127,7 @@ impl TokenRecord {
             opaque_id: None,
             manages: self.manages.clone(),
             delegate_of: self.delegate_of.clone(),
+            home_tenants: Vec::new(),
         }
     }
 
@@ -522,6 +523,7 @@ impl TokenBags {
             opaque_id: None,
             manages: record.manages.clone(),
             delegate_of: claims.delegate_of,
+            home_tenants: Vec::new(),
         })
     }
 
@@ -2101,6 +2103,23 @@ mod tests {
         assert!(!token.reaches_session(&session(Some("anyone"), None)));
         assert!(!token.reaches_session(&session(None, None)));
         assert!(token.reaches_session(&session(Some(&admin_home.jti), None)));
+        // A runner that lists tenants lends it theirs and nobody else's.
+        let store = open(r.dir.path())
+            .with_admin_home_tenants(vec!["operator".into(), "trigger:slack".into()]);
+        let listed = store.validate(&admin_home.token).unwrap();
+        assert!(listed.reaches_session(&session(None, None)), "operator");
+        assert!(listed.reaches_session(&session(Some(&admin_home.jti), None)));
+        assert!(!listed.reaches_session(&session(Some("anyone"), None)));
+        assert!(!listed.reaches_session(&session(None, Some(&id))));
+        let mut by_trigger = session(None, None);
+        by_trigger.trigger_key = Some("slack".into());
+        assert!(listed.reaches_session(&by_trigger));
+        by_trigger.trigger_key = Some("other".into());
+        assert!(!listed.reaches_session(&by_trigger));
+        let mut home = session(None, None);
+        home.home_token_jti = Some("some-home".into());
+        assert!(!listed.reaches_session(&home), "never into a home");
+
         assert_eq!(token.creator_token(), None);
         let bag = r.store.creation_bag(&token).unwrap().expect("its own bag");
         assert_eq!(bag.jti, admin_home.jti);

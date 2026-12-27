@@ -286,7 +286,7 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
 // Every route a non-administrative token reaches answers with [`view_for`]:
 // a managing token gets `GET`/`DELETE /sessions/{id}`, `/stop`, by-name and
 // the list (`auth::manage_route`), a token that may enter gets the reads and
-// resume (`auth::enter_route`). `DELETE` answers no body, and a refusal names
+// resume, a home token `DELETE` too (`auth::enter_route`). `DELETE` answers no body, and a refusal names
 // the session's id or name only.
 
 async fn suspend_session(
