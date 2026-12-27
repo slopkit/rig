@@ -37,11 +37,15 @@ const say = (status) => {
   fs.writeFileSync(path.join(state.ROOT, 'status'), `${status}\n`)
 }
 
-/** Whether a session is one to show: not a home, nor one a program in a home started. */
-export const isShown = (session) => {
+/**
+ * Whether a session is one to show: not a home, nor one that works inside a home,
+ * as those that T3 starts do: below the home itself or in its ~/workdir, which is
+ * a folder of its own on the runtime.
+ */
+export const isShown = (session, home = process.env.RIG_SESSION_ID) => {
   if (['creating', 'unbound'].includes(session.status) || !state.isId(session.id)) return false
   const workdir = session.fs?.workdirHostPath ?? (session.workdir?.kind === 'host' ? session.workdir.path : '') ?? ''
-  return !/\/sessions\/[^/]+\/home(\/|$)/.test(workdir)
+  return !/\/sessions\/[^/]+\/home(\/|$)/.test(workdir) && !(home && `${workdir}/`.includes(`/workdirs/${home}/`))
 }
 
 class View {
@@ -157,7 +161,7 @@ class View {
         this.again = false
         const { status, body } = await api('GET', '/sessions')
         if (status !== 200) throw new Error(`the runtime answered ${status} to the list of sessions`)
-        const sessions = body.sessions.filter(isShown)
+        const sessions = body.sessions.filter((session) => isShown(session))
         const at = (s) => Date.parse(s.lastActiveAt ?? s.createdAt) || 0
         // What the owner most likely looks for comes first.
         sessions.sort((a, b) => (a.status === 'recycled') - (b.status === 'recycled') || at(b) - at(a))

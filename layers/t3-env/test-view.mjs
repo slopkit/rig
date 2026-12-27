@@ -52,6 +52,8 @@ test('homes and what runs in them are not shown', () => {
   assert.ok(isShown({ ...session, status: 'recycled', fs: { workdirHostPath: '/data/workdirs/a' } }))
   assert.ok(!isShown({ ...session, fs: { workdirHostPath: '/data/sessions/t3-1/home' } }))
   assert.ok(!isShown({ ...session, workdir: { kind: 'host', path: '/data/sessions/t3-1/home/projects/x' } }))
+  assert.ok(!isShown({ ...session, fs: { workdirHostPath: '/data/workdirs/h1/app' } }, 'h1'))
+  assert.ok(isShown({ ...session, fs: { workdirHostPath: '/data/workdirs/h11' } }, 'h1'))
   assert.ok(!isShown({ ...session, status: 'creating' }))
   assert.ok(!isShown({ ...session, id: '../x' }))
 })

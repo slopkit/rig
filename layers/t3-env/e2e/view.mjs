@@ -76,6 +76,7 @@ const env = {
   RIG_VIEW_SESSIONS: SESSIONS,
   RIG_VIEW_RIG: path.resolve(options.rig),
   RIG_VIEW_POLL_MS: '2000',
+  RIG_SESSION_ID: 'home-of-t3',
   RIG_RUNTIME_URL: `http://127.0.0.1:${await freePort()}`,
   RIG_RUNTIME_TOKEN: randomUUID(),
 }
@@ -187,7 +188,10 @@ const test = async () => {
 
   const remote = 'https://someone:secret@git.example.invalid/team/app.git'
   const [a, b, c, d] = [await create('a', { remote }), await create('b'), await create('c', { remote }), await create('d')]
-  const own = await create('own', { at: dir('data/sessions/home-of-t3/home/worktree') })
+  const own = [
+    await create('own-1', { at: dir('data/sessions/home-of-t3/home/worktree') }),
+    await create('own-2', { at: dir('data/workdirs/home-of-t3/app') }),
+  ]
   await (await elsewhere(a, 'OLD')).reason
 
   let helper = startHelper()
@@ -206,7 +210,7 @@ const test = async () => {
   check('sessions without one are in no project', thread(B).projectId === thread(D).projectId && thread(B).projectId !== thread(A).projectId)
   check('a thread works in the files of its session', thread(A).worktreePath === path.join(SESSIONS, 'a'), JSON.stringify(thread(A)))
   check('it names the agent of the session', JSON.stringify(thread(A)).includes('"model":"echo"'), JSON.stringify(thread(A)))
-  check('a session started in a home is not shown again', !threadOf(own))
+  check('sessions that work in the home are not shown again', !own.some(threadOf))
 
   let turn = await elsewhere(a, 'LIVE1 ', 3500, { tool: { name: 'bash', kind: 'execute', title: 'ls', status: 'completed', output: 'a.txt' } }, 'LIVE2')
   p = await shows(A, 'LIVE1', 'running')
