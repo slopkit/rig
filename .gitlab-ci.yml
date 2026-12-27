@@ -344,6 +344,24 @@ t3-env:
     - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *t3_env_changes
 
+# The session view against the newest T3 nightly: on a change to the layer, and
+# daily on the schedule that sets RIG_T3_NIGHTLY, which files what breaks.
+t3-nightly:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/ci/t3-nightly.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - layers/t3-env/**/*
+        - scripts/ci/t3-nightly*.sh
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $RIG_T3_NIGHTLY
+      variables:
+        T3_NIGHTLY_REPORT: "1"
+
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
 rig-cli-mr-artifact:

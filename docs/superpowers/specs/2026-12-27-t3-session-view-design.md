@@ -1,6 +1,6 @@
 # Design: a T3 home shows its owner's rig sessions, and T3 leaves the core
 
-**Status:** Agreed with the user on 2026-12-27. Sections 1 to 7 are built. Open: the daily check (Order, 7) and the proposal to T3 (Order, 8)
+**Status:** Agreed with the user on 2026-12-27. Built, with the daily check. Open: the proposal to T3 (Order, 8)
 **Date:** 2026-12-27
 **Related:** [hosted T3 environment](./2026-12-23-hosted-t3-environment-design.md), [ADR: personal homes](../../adr/2026-12-27-personal-homes-adr.md), [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [rig box](./2026-12-19-rig-box-design.md), [T3 session lifecycle](./2026-12-19-t3-session-lifecycle-design.md), [session isolation](../../architecture/session-isolation.md)
 
@@ -248,7 +248,8 @@ The helper also:
 API calls and the one T3 text the adapter knows ("Continue where you left off") may
 change between nightlies. When a call the view needs is refused, the helper stops,
 says so in the home, and leaves T3 working as it does today. The daily check runs
-the prototype's suite against the newest nightly.
+`layers/t3-env/e2e/view.mjs`, which grew from the prototype's suite, against the newest
+nightly.
 
 **Logins.** The layer adds `glab` and `gh`. The holder signs in once per host.
 
@@ -298,8 +299,8 @@ Existing boxes keep working, and a rerun of setup on one keeps its T3.
 4. **Reach and session view** (sections 3 and 4), starting with the mount proof.
 5. **Layer**: adapter, helper, logins; and the Agency prompt.
 6. **Security review and two-tenant test**, then deploy for every home.
-7. **Daily check** of the newest nightly in CI. A failure opens an issue that
-   Agency picks up.
+7. **Daily check** of the newest nightly in CI. A failure opens an issue, and a task
+   merge request for it, because Agency starts on merge requests and not on issues.
 8. **Upstream**: once it runs well, draft a proposal for the T3 project: show turns
    another client started, and let a client name a message's sender. The user
    approves the text before it is posted.
