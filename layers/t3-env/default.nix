@@ -81,6 +81,8 @@ in
 
   packages = [
     pkgs.procps
+    # T3's launcher compares with `cmp`; without it every login restarts the server.
+    pkgs.diffutils
     rig
     seed
     t3

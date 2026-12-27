@@ -171,7 +171,7 @@ export class View {
     try {
       do {
         this.again = false
-        const { status, body } = await api('GET', '/sessions')
+        const { status, body } = await api('GET', '/sessions?include=all')
         if (status !== 200) throw new Error(`the runtime answered ${status} to the list of sessions`)
         const sessions = body.sessions.filter((session) => isShown(session))
         const at = (s) => Date.parse(s.lastActiveAt ?? s.createdAt) || 0

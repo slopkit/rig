@@ -15,6 +15,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { parseArgs } from 'node:util'
 import { Runtime, T3 } from '../view/wire.mjs'
 
@@ -187,6 +188,9 @@ const test = async () => {
     RIG_DATA_DIR: dir('data'),
     RIG_RUNTIME_PLAIN: '1',
     RIG_RUNTIME_PORT: new URL(env.RIG_RUNTIME_URL).port,
+    // An hour in real life.
+    RIG_LIFECYCLE_TICK_MS: '1000',
+    RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS: '1000',
   })
   if (!(await until(() => fetch(`${env.RIG_RUNTIME_URL}/healthz`).then((r) => r.ok), 30_000))) throw new Error('the runtime did not start')
 
@@ -346,6 +350,30 @@ const test = async () => {
     check('a turn shows after the idle timeout', await shows(A, 'IDLE1', 'running'))
     check('which left the session alone', (await turn.reason) === 'end_turn')
   }
+
+  const old = await create('old')
+  await (await elsewhere(old, 'YOUNG')).reason
+  const O = await until(() => threadOf(old), 20_000)
+  await shows(O, 'YOUNG', 'completed')
+  const status = async () => (await api('GET', `/sessions/${old}`)).body.status
+  const settled = async () => JSON.stringify((await shell()).threads.find((t) => t.id === O) ?? '').includes('"settledAt":"')
+  await api('POST', `/sessions/${old}/stop`)
+  check('a session that rests is archived', await until(async () => (await status()) === 'archived', 20_000), await status())
+  // Longer than the helper takes to look at the sessions again.
+  await sleep(5000)
+  check('its thread stays as it was', threadOf(old) === O && !(await settled()) && (await status()) === 'archived', await status())
+  await say(O, old, script('AGAIN'))
+  check('a message from T3 wakes it', await shows(O, 'AGAIN', 'completed'))
+  await api('POST', `/sessions/${old}/stop`)
+  await until(async () => (await status()) === 'archived', 20_000)
+  // The agent's image says 23 hours.
+  const db = new DatabaseSync(path.join(W, 'data/rigdb.sqlite'), { timeout: 5000 })
+  db.prepare("UPDATE sessions SET record_json = json_set(record_json, '$.lifecycle.recycleAfterMs', 1) WHERE id = ?").run(old)
+  db.close()
+  check('a recycled one settles its thread', await until(settled, 40_000), await status())
+  check('and keeps it', (await status()) === 'recycled' && threadOf(old) === O && count(await projection(O), 'AGAIN') === 1, await status())
+  await say(O, old, script('ANEW'))
+  check('a message starts it over', await shows(O, 'ANEW', 'completed', 60_000), await status())
 
   const late = await create('late')
   await (await elsewhere(late, 'LATE')).reason
