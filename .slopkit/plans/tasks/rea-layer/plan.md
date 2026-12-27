@@ -5,6 +5,7 @@ kind: task
 spec: trending-2026-12-27
 source_mr_iid: 235
 split_from_mr_iid: 235
+mr_iid: 238
 ---
 # A rea layer gives an agent REA and Ghidra to reverse a shipped artifact offline
 
