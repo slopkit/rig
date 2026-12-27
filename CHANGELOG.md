@@ -123,6 +123,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `t3-env`: a login to a T3 home no longer restarts the T3 server that runs there. T3's launcher compares files with `cmp`, which the home did not have, so it took every login for an update.
 - A session whose turn was cancelled no longer stays `running`: its status went back to `idle` only when a turn ran to its end, so the reaper never parked it.
 - An editor that opens a session it did not create no longer stops it. ACP `session/close` stops a session only for the token whose `session/new` created it; for a session a trigger, the API or another client started it ends that connection's updates, and the running turn goes on. T3 Code closes every session it opens after two idle minutes, which killed agency's sessions mid-turn.
 - The `agentfile-base` skill says that the harness starts a layer's MCP servers, not devenv.
@@ -238,8 +239,3 @@ All notable changes to this project are documented here. The format follows [Kee
 - Sessions on a root runtime get a resolver of their own instead of the cluster's DNS: a stub on `127.0.0.53` in each session's network answers public names, refuses internal names (`*.cluster.local`, `*.local`, `*.svc`, reverse lookups, single labels) unless an allow rule names them, and refuses answers with private addresses. The firewall no longer lets DNS out to the pod's nameservers.
 
 [Unreleased]: https://gitlab.techtailors.net/slopkit/rig/-/commits/main
-
-### Fixed
-
-- `t3-env`: a login to a T3 home no longer restarts the T3 server that runs there. T3's launcher compares files with `cmp`, which the home did not have, so it took every login for an update.
-
