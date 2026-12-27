@@ -45,10 +45,12 @@ let
     };
   };
 
-  # The Chrome headless shell Remotion renders with. The session root links
-  # only /bin, /usr, /lib and /etc, so expose the shell under /bin: the root
-  # then references the browser store through that link and its closure
-  # carries the shell to runners that copy only the closure.
+  # The Chrome headless shell Remotion renders with and the kit's
+  # node_modules. The session root links only /bin, /usr, /lib and /etc, so
+  # expose the shell under /bin and put a share symlink to the kit in the same
+  # package: the root references this package through /bin, and this package
+  # references both store paths, so the root's closure carries the shell and
+  # the kit to runners that copy only the closure.
   browsers = pkgs.playwright-driver.browsers.override {
     withChromium = false;
     withFirefox = false;
@@ -57,8 +59,9 @@ let
   };
   headlessShell = "${browsers}/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell";
   browser = pkgs.runCommand "cinetic-browser" { } ''
-    mkdir -p "$out/bin"
+    mkdir -p "$out/bin" "$out/share"
     ln -s ${headlessShell} "$out/bin/chrome-headless-shell"
+    ln -s ${kit} "$out/share/cinetic-kit"
   '';
 
   python = pkgs.python3.withPackages (

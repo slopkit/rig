@@ -25,6 +25,31 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           catalog = workspace.rig.catalog;
+          marketingLayer = workspace.rig.layers."marketing-skills";
+          marketingSkillFields = s: {
+            inherit (s) name repo skill rev hash;
+          };
+          expectedMarketingSkills = map (name: {
+            inherit name;
+            repo = "coreyhaines31/marketingskills";
+            skill = name;
+            rev = "52e78c716af775e50b80f72025413872aa0b09b5";
+            hash = "sha256-BRvCSVklxa6rcq8IwlAZpbAPdPUCBP292KlNfepitaU=";
+          }) [
+            "product-marketing"
+            "copywriting"
+            "copy-editing"
+            "seo-audit"
+            "ai-seo"
+            "schema"
+            "site-architecture"
+            "launch"
+          ];
+          marketingAgents = lib.filter (
+            a: lib.elem "marketing-skills" a.compose
+          ) (lib.attrValues catalog.agents);
+          openrouterGlm =
+            workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free";
         in {
           bundled-layer-compose = pkgs.runCommand "rig-bundled-layer-compose" { } ''
             test "${workspace.rig.layers.git.name}" = git
@@ -298,7 +323,7 @@
                 test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
                 test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,ponytail-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
@@ -549,6 +574,27 @@
             test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
             test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
             test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
+            touch "$out"
+          '';
+          bundled-marketing-skills-layer = pkgs.runCommand "rig-bundled-marketing-skills-layer" { } ''
+            test "${marketingLayer.name}" = marketing-skills
+            test "${builtins.concatStringsSep "," marketingLayer.compose}" = node
+            test "${toString (builtins.length marketingLayer.packages)}" = 0
+            test "${toString (builtins.length marketingLayer.hooks)}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.mcp))}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.secrets))}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.tools))}" = 0
+            test "${toString (builtins.length marketingLayer.sandbox.networkAllow)}" = 0
+            test "${toString (builtins.length marketingLayer.sandbox.networkDeny)}" = 0
+            test "${toString (builtins.length marketingLayer.skills)}" = 8
+            test ${lib.escapeShellArg (builtins.toJSON (map marketingSkillFields marketingLayer.skills))} = ${lib.escapeShellArg (builtins.toJSON expectedMarketingSkills)}
+
+            test "${builtins.concatStringsSep "," catalog.agents.marketing-skills-demo.composeDeclared}" = "marketing-skills,opencode,openrouter"
+            test "${builtins.concatStringsSep "," catalog.agents.marketing-skills-demo.compose}" = "base,node,marketing-skills,opencode,openrouter"
+            test "${catalog.agents.marketing-skills-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+            test "${openrouterGlm.name}" = "GLM 5.3 (OpenRouter, free)"
+            test "${toString (builtins.length marketingAgents)}" = 1
+            test "${(builtins.head marketingAgents).name}" = marketing-skills-demo
             touch "$out"
           '';
           # Evaluation of the pinned decoy and jetlag sources; the packages

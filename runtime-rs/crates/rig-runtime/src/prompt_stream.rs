@@ -128,7 +128,7 @@ async fn run_turn(
         drop(turn);
         if was_active {
             rig_runtime_core::session_services::cancel_acp_work(&session_id);
-            bridge.clear_active_turn(&session_id);
+            bridge.end_turn(&session_id, "cancelled");
         }
         return;
     };

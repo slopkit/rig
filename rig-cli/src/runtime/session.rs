@@ -83,29 +83,6 @@ pub struct CreateSession {
     pub pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
-/// `attachInfo` / `shellInfo` response.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachInfo {
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub session_id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub websocket_path: String,
-    #[serde(default)]
-    pub live: bool,
-    #[serde(default)]
-    pub note: Option<String>,
-    /// The harness terminal's socket, when the agent declares a `tty`.
-    #[serde(default)]
-    pub tty: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

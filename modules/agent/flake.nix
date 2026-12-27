@@ -68,11 +68,10 @@
           };
           opencodeLayer = import ../../layers/opencode/default.nix;
           deepseekLayer = import ../../layers/deepseek/default.nix;
-          nodeLayer = import ../../layers/node/default.nix;
           cineticLayer = import ../../layers/cinetic/default.nix;
           cineticLayerModules = {
             base = fixture.base;
-            node = nodeLayer;
+            node = nodeLayerModule;
             cinetic = cineticLayer;
           };
           cineticAgentModule = { layers, ... }: {
@@ -200,6 +199,33 @@
             agentModule = { layers, ... }: {
               agent.name = "worktrunk-smoke";
               agent.compose = [ layers.worktrunk layers.opencode ];
+            };
+          };
+          nodeLayerModule = import ../../layers/node/default.nix;
+          nodeLayer = nodeLayerModule { inherit lib pkgs; };
+          # The shipped marketing-skills demo, built from its own declaration.
+          # The agent names only marketing-skills, so this also proves the
+          # layer's compose edge to node.
+          marketingSkillsMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              node = nodeLayerModule;
+              "marketing-skills" = import ../../layers/marketing-skills/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+            };
+            agentModule = import ../../agents/marketing-skills-demo/default.nix;
+          };
+          # The layer alone on node, to prove it adds no egress of its own.
+          marketingSkillsOnlyMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              node = nodeLayerModule;
+              "marketing-skills" = import ../../layers/marketing-skills/default.nix;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "marketing-skills-smoke";
+              agent.compose = [ layers."marketing-skills" ];
             };
           };
           # The shipped ponytail demo, built by the engine from its own layers.
@@ -828,15 +854,22 @@
               test -f "$HOME/skills/cinetic/SKILL.md"
               test -f "$HOME/skills/cinetic/kit/scripts/frames.mjs"
               test -f "$HOME/skills/cinetic-studio/SKILL.md"
-              grep -q 'cinetic' "$HOME/AGENTS.md"
+              instruction="$(grep -A1 '^<!-- rig:layer:cinetic -->' "$HOME/AGENTS.md")"
+              printf '%s\n' "$instruction" | grep -q '`cinetic` skill'
+              printf '%s\n' "$instruction" | grep -q -- '--no-install'
+              printf '%s\n' "$instruction" | grep -qF '$CINETIC_NODE_MODULES'
+              printf '%s\n' "$instruction" | grep -q 'frames.mjs check'
 
               ffmpeg -version >/dev/null
               ffprobe -version >/dev/null
               python3 -c 'import numpy, cv2'
 
               browser_store="$(printf '%s' "$browser" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
+              nodeModules_store="$(printf '%s' "$nodeModules" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
               grep -qxF "$browser_store" "$layerClosure"
               grep -qxF "$browser_store" "$agentClosure"
+              grep -qxF "$nodeModules_store" "$layerClosure"
+              grep -qxF "$nodeModules_store" "$agentClosure"
               test -x "$root/bin/chrome-headless-shell"
               test -x "$agentRoot/bin/chrome-headless-shell"
               test "$(readlink -f "$root/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
@@ -858,6 +891,33 @@
               test -s out/main-f0.png
 
               python3 "$HOME/skills/cinetic-studio/scripts/fx_preview.py" --help >/dev/null
+              touch "$out"
+            '';
+          marketing-skills-layer = pkgs.runCommand "rig-marketing-skills-layer"
+            {
+              mat = marketingSkillsMat;
+              only = marketingSkillsOnlyMat;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+              for skill in product-marketing copywriting copy-editing seo-audit ai-seo schema site-architecture launch; do
+                test -f "$mat/skills/$skill/SKILL.md"
+              done
+              test -f "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs"
+              grep -q '\.agents/product-marketing\.md' "$mat/AGENTS.md"
+              grep -q '`product-marketing` first' "$mat/AGENTS.md"
+              grep -q 'optional' "$mat/AGENTS.md"
+              # The layer adds no egress: the session allowlist is node's alone.
+              jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
+                '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
+                "$only/sandbox.json" >/dev/null
+              # The crawler runs on the node that marketing-skills composes.
+              test -x "$mat/packages/bin/node"
+              # The crawler checks a local robots.txt fixture with no network.
+              printf 'User-agent: OAI-SearchBot\nDisallow: /\n' > robots.txt
+              "$mat/packages/bin/node" "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
+              grep -q 'OAI-SearchBot.*robots=disallowed' report.txt
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"

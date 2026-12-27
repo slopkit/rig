@@ -86,27 +86,46 @@ where
     let session_id = session.id.clone();
     let prompt = work.and_then(|w| w.prompt.clone()).unwrap_or_default();
     let bridge = bridge.clone();
-    let turn_id = turn_id.map(str::to_string);
+    // A turn nobody names (a create's initial work, a replay) still gets an id,
+    // so a client that follows the session can tell its turns apart.
+    let turn_id = match turn_id {
+        Some(turn_id) => turn_id.to_string(),
+        None => uuid::Uuid::new_v4().to_string(),
+    };
     enqueue_session_work(&session_id, || {
         let bridge = bridge.clone();
         let session_id = session_id.clone();
         let turn_id = turn_id.clone();
         async move {
-            bridge.set_active_turn(&session_id, turn_id.as_deref());
+            let cancelled = bridge.begin_turn(&session_id, &turn_id);
             if record_prompt {
                 begin_session_turn(&bridge, &session_id, &prompt);
             }
             let on_update = bridge_update_callback(&bridge, &session_id);
-            let result = fill_empty_error_output(run(on_update).await);
-            complete_session_turn(
-                &bridge,
-                &session_id,
-                &result.output,
-                result.updates.as_deref(),
-                result.streamed_updates,
-                result.stop_reason == "error",
-            );
-            bridge.clear_active_turn(&session_id);
+            let result = tokio::select! {
+                result = run(on_update) => {
+                    let result = fill_empty_error_output(result);
+                    complete_session_turn(
+                        &bridge,
+                        &session_id,
+                        &result.output,
+                        result.updates.as_deref(),
+                        result.streamed_updates,
+                        result.stop_reason == "error",
+                    );
+                    result
+                }
+                // What it streamed is in the transcript already.
+                _ = cancelled.notified() => {
+                    crate::session_services::cancel_acp_work(&session_id);
+                    HarnessRunResult {
+                        stop_reason: "cancelled".to_string(),
+                        streamed_updates: true,
+                        ..Default::default()
+                    }
+                }
+            };
+            bridge.end_turn(&session_id, &result.stop_reason);
             result
         }
     })
@@ -191,8 +210,9 @@ impl SessionRegistry {
         // admitted order and the old outcome is recorded.
         let _ = self.resume_pending_turn(&session).await;
         let resumable = crate::harness_runner::session_work_is_resumable(&session);
+        // The turn's id is its key, so a replay continues the same turn.
         let key = if resumable {
-            uuid::Uuid::new_v4().to_string()
+            turn_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string)
         } else {
             String::new()
         };
@@ -337,6 +357,7 @@ pub(crate) async fn run_and_settle(
         .filter(|pending| !key.is_empty() && pending.key == key);
     let record_prompt = !resumed.is_some_and(|pending| pending.started);
     let after = resumed.and_then(|pending| pending.cursor.clone());
+    let turn_id = turn_id.or_else(|| Some(key.clone()).filter(|key| !key.is_empty()));
     let session_for_run = session.clone();
     let work_for_run = work.clone();
     let key_for_run = key.clone();
@@ -353,7 +374,7 @@ pub(crate) async fn run_and_settle(
             // the agent is actually working. Doing this inside the queued work
             // avoids a queued turn marking an idle session running while an
             // earlier turn is the one still executing.
-            set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
+            let _live = LiveTurn::begin(&status_db, &session_for_run.id);
             let turn = (!key_for_run.is_empty()).then(|| {
                 update_pending_turn(&status_db, &session_for_run.id, &key_for_run, |pending| {
                     pending.started = true;
@@ -372,8 +393,6 @@ pub(crate) async fn run_and_settle(
                 run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update), turn)
                     .await
                     .unwrap_or_else(|err| HarnessRunResult::failed(err.message, true));
-            set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
-            touch_last_active(&status_db, &session_for_run.id);
             result
         },
     )
@@ -415,6 +434,31 @@ pub(crate) async fn run_and_settle(
 /// Update a live session's status, ignoring sessions that have since left a
 /// live state (stopped, failed, suspended) so a settling turn never resurrects
 /// a session a client stopped.
+/// A session's status while a turn runs: `running` from the start, `idle` and
+/// a fresh `last_active_at` when dropped. A cancelled turn is dropped halfway,
+/// and a session it left `running` would never be parked.
+struct LiveTurn {
+    db: SessionStore,
+    id: String,
+}
+
+impl LiveTurn {
+    fn begin(db: &SessionStore, id: &str) -> Self {
+        set_live_status(db, id, SessionStatus::Running);
+        Self {
+            db: db.clone(),
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for LiveTurn {
+    fn drop(&mut self) {
+        set_live_status(&self.db, &self.id, SessionStatus::Idle);
+        touch_last_active(&self.db, &self.id);
+    }
+}
+
 fn set_live_status(db: &SessionStore, id: &str, status: SessionStatus) {
     if let Ok(Some(mut record)) = db.get(id) {
         let live = matches!(
@@ -708,6 +752,16 @@ mod registry_turn_tests {
     }
 
     #[test]
+    fn a_dropped_turn_leaves_the_session_idle() {
+        let (_dir, store) = store();
+        let turn = LiveTurn::begin(&store, "s1");
+        assert_eq!(status(&store), SessionStatus::Running);
+        drop(turn);
+        assert_eq!(status(&store), SessionStatus::Idle);
+        assert!(store.get("s1").unwrap().unwrap().last_active_at.is_some());
+    }
+
+    #[test]
     fn set_live_status_does_not_resurrect_terminal_sessions() {
         let (_dir, store) = store();
         if let Some(mut record) = store.get("s1").unwrap() {
@@ -945,5 +999,52 @@ mod tests {
         assert_eq!(turn_of("t2").as_deref(), Some("t2"));
         // No turn is left marked active once both settle.
         assert!(bridge.active_turn("s1").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_turn_ends_it_and_lets_the_next_one_run() {
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        let session = SessionRecord::new(
+            format!("s-cancel-{}", uuid::Uuid::new_v4()),
+            None,
+            "echo".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        let work = SessionWork {
+            prompt: Some("go".into()),
+            context: None,
+        };
+        let id = session.id.clone();
+        let mut events = bridge.turn_events();
+        let cancel = {
+            let bridge = bridge.clone();
+            let id = id.clone();
+            async move {
+                // An unnamed turn has an id too.
+                let turn = events.recv().await.expect("start").turn_id;
+                assert!(bridge.cancel_turn(&id, &turn));
+                events.recv().await.expect("end")
+            }
+        };
+        let stuck = enqueue_session_turn(&session, Some(&work), &bridge, None, |_| {
+            std::future::pending::<HarnessRunResult>()
+        });
+        let (result, ended) = tokio::join!(stuck, cancel);
+        assert_eq!(result.stop_reason, "cancelled");
+        assert_eq!(ended.stop_reason.as_deref(), Some("cancelled"));
+        assert_eq!(
+            bridge.transcript(&id).len(),
+            1,
+            "the prompt, and no made-up answer"
+        );
+        let next = enqueue_session_turn(&session, Some(&work), &bridge, None, |_| async {
+            HarnessRunResult {
+                stop_reason: "end_turn".into(),
+                output: "ok".into(),
+                ..Default::default()
+            }
+        });
+        assert_eq!(next.await.stop_reason, "end_turn");
     }
 }
