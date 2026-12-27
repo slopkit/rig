@@ -73,6 +73,20 @@ async fn create_session() -> Response {
         .into_response()
 }
 
+async fn record_create(
+    axum::extract::State(captured): axum::extract::State<
+        std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    >,
+    Json(body): Json<Value>,
+) -> Response {
+    captured.lock().unwrap().push(body);
+    (
+        StatusCode::CREATED,
+        Json(session("s2", "two", "a:latest", "nix", "running")),
+    )
+        .into_response()
+}
+
 async fn create_login_ticket() -> Response {
     Json(json!({ "token": "ticket" })).into_response()
 }
@@ -172,6 +186,93 @@ fn session_commands_round_trip_against_a_stub_runtime() {
         "create stdout: {stdout:?}"
     );
     assert_eq!(stdout.lines().count(), 5, "create stdout: {stdout:?}");
+
+    let _ = shutdown.send(());
+    drop(runtime);
+}
+
+#[test]
+fn session_create_request_body_is_pinned_as_todays_json() {
+    use std::sync::{Arc, Mutex};
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+    let seen = captured.clone();
+    let (addr, shutdown) = runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("local addr");
+        let app = Router::new()
+            .route("/v1/sessions", post(record_create))
+            .route("/v1/login-tickets", post(create_login_ticket))
+            .with_state(seen)
+            .layer(middleware::from_fn(auth));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+                .expect("serve stub");
+        });
+        (addr, tx)
+    });
+    let url = format!("http://{addr}");
+    let dir = common::temp_dir("stub-session-body");
+    std::thread::sleep(Duration::from_millis(50));
+
+    common::rig_in(&dir)
+        .env("RIG_RUNTIME_TOKEN", TOKEN)
+        .env("RIG_ROOT", &dir)
+        .args([
+            "session",
+            "create",
+            "--agent",
+            "a:latest",
+            "--name",
+            "demo",
+            "--backend",
+            "nix",
+            "--prompt",
+            "do it",
+            "--workdir",
+            "clone:https://gitlab.com/a/b.git#main",
+            "--clone-depth",
+            "1",
+            "--pull",
+            "always",
+            "--runtime",
+            &url,
+        ])
+        .assert()
+        .success();
+
+    let bodies = captured.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "one create request");
+    assert_eq!(
+        bodies[0],
+        json!({
+            "name": "demo",
+            "image": "a:latest",
+            "agent": "a:latest",
+            "backend": "nix",
+            "work": {"prompt": "do it"},
+            "workdir": {
+                "kind": "clone",
+                "url": "https://gitlab.com/a/b.git",
+                "ref": "main",
+                "depth": 1
+            },
+            "pull": "always"
+        }),
+        "the CLI create request body changed"
+    );
 
     let _ = shutdown.send(());
     drop(runtime);

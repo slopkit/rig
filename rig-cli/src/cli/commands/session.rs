@@ -11,13 +11,14 @@ use crate::core::root::workspace_root;
 use crate::core::url::encode_path_segment;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve_flag};
-use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
+use crate::runtime::session::{CreateSession, RuntimeSession};
 use crate::runtime::supervisor;
 use rig_core::analytics::lifecycle::{self, RuntimeConnected};
 use rig_core::analytics::sanitize::sanitize_agent_ref;
 use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
+use rig_core::session_wire::{SessionWork, WorkdirSpec};
 
 /// One row per session, matching `formatSessionRows` in the TypeScript CLI.
 pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
@@ -251,9 +252,10 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         image: Some(args.agent.to_string()),
         agent: resolved.agent.clone(),
         backend: Some(args.backend.unwrap_or("nix").to_string()),
-        work: args
-            .prompt
-            .map(|prompt| serde_json::json!({ "prompt": prompt })),
+        work: args.prompt.map(|prompt| SessionWork {
+            prompt: Some(prompt.to_string()),
+            context: None,
+        }),
         workdir,
         guest_workdir: None,
         workspace: (resolved.source == SessionSource::Catalog)

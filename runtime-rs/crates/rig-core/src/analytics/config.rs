@@ -10,8 +10,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::core::env::env_first;
 use crate::core::error::RigError;
+use crate::core::fs::read_text_or_empty;
 use crate::core::paths::Paths;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,10 +36,7 @@ impl Default for AnalyticsConfig {
 /// User-global config: `$RIG_USER_CONFIG` / `$KIT_USER_CONFIG`, else
 /// `<config_dir>/config.toml`.
 pub fn config_path() -> PathBuf {
-    if let Some(path) = env_first(&["RIG_USER_CONFIG", "KIT_USER_CONFIG"]) {
-        return PathBuf::from(path);
-    }
-    Paths::from_env().config_dir().join("config.toml")
+    Paths::from_env().user_config_path()
 }
 
 /// Read the user-global analytics settings. A missing file defaults to enabled.
@@ -133,16 +130,7 @@ fn toml_string(value: &str) -> String {
 /// Set `[analytics] enabled`, preserving every other section. Returns the new
 /// enabled value.
 pub fn set_enabled(path: &Path, enabled: bool) -> Result<bool, RigError> {
-    let existing = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => {
-            return Err(RigError::new(format!(
-                "cannot read {}: {err}",
-                path.display()
-            )))
-        }
-    };
+    let existing = read_text_or_empty(path)?;
 
     // Validate the existing document before rewriting it.
     let current = parse(&existing)?;
@@ -189,7 +177,7 @@ pub fn set_enabled(path: &Path, enabled: bool) -> Result<bool, RigError> {
         fs::create_dir_all(parent)
             .map_err(|err| RigError::new(format!("cannot create {}: {err}", parent.display())))?;
     }
-    fs::write(path, next)
+    crate::core::atomic::write(path, next)
         .map_err(|err| RigError::new(format!("cannot write {}: {err}", path.display())))?;
     Ok(enabled)
 }

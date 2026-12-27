@@ -24,8 +24,8 @@ use crate::core::error::RigError;
 use crate::oci::image::{store_path_source, BlobStore, ImageConfig};
 use crate::oci::layer::{encode_layer, store_path_base, EncodedLayer, Modes, LAYER_MEDIA_TYPE};
 use crate::oci::manifest::{
-    canonical_json, Descriptor, ImageManifest, Platform, StorePathInfo, ANNOTATION_TITLE,
-    MANIFEST_MEDIA_TYPE,
+    canonical_json, parse_json, Descriptor, ImageManifest, Platform, StorePathInfo,
+    ANNOTATION_TITLE, MANIFEST_MEDIA_TYPE,
 };
 
 pub const IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
@@ -258,8 +258,7 @@ fn read_copies(home: &Path) -> Result<HashMap<String, String>, RigError> {
     let Ok(text) = fs::read_to_string(home.join("copies.json")) else {
         return Ok(HashMap::new());
     };
-    let parsed: BTreeMap<String, Value> = serde_json::from_str(&text)
-        .map_err(|e| RigError::new(format!("copies.json is invalid: {e}")))?;
+    let parsed: BTreeMap<String, Value> = parse_json(text.as_bytes(), "copies.json")?;
     Ok(parsed
         .into_iter()
         .filter_map(|(dest, store)| {
@@ -298,8 +297,7 @@ pub fn harness_process(home: &Path) -> Result<HarnessProcess, RigError> {
     let Ok(text) = fs::read_to_string(home.join("services.json")) else {
         return Ok(shell);
     };
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|e| RigError::new(format!("services.json is invalid: {e}")))?;
+    let parsed: Value = parse_json(text.as_bytes(), "services.json")?;
     let Some(services) = parsed.get("services").and_then(Value::as_object) else {
         return Ok(shell);
     };

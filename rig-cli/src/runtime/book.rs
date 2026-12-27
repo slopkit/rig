@@ -15,8 +15,6 @@
 //! runtime and is never saved here unless the user saves one under that name.
 
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -136,28 +134,8 @@ pub fn save(paths: &Paths, book: &RunnerBook) -> Result<(), RigError> {
     };
     let text = toml::to_string_pretty(&file).expect("serialize runners.toml");
     let path = paths.runners_path();
-    write_private(&path, text.as_bytes())
+    crate::core::atomic::write_private(&path, text.as_bytes())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension(format!("partial-{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let result = options.open(&partial).and_then(|mut file| {
-        file.write_all(bytes)?;
-        file.sync_all()
-    });
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e);
-    }
-    std::fs::rename(&partial, path)
 }
 
 /// The runner commands use when nothing names one.

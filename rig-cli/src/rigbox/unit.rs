@@ -80,19 +80,7 @@ pub fn ensure_admin_token(path: &Path, legacy: &Path) -> std::io::Result<(String
     Ok((token, AdminToken::Generated))
 }
 
-/// Write `contents` to `path` atomically with mode 0600.
-pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::core::atomic::write(path, contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
+pub use crate::core::atomic::write_private;
 
 /// The token in `path`, when the file holds one.
 pub fn read_token(path: &Path) -> Option<String> {

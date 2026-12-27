@@ -1,6 +1,6 @@
 {
   description = "rig layer: slack-triggers — Slack webhook trigger provider";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

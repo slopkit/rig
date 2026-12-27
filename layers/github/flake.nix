@@ -1,6 +1,6 @@
 {
   description = "rig layer: github — forge skill, MCP, secrets, sandbox";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

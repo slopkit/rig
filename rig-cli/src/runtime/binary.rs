@@ -1,8 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-
 use crate::core::error::RigError;
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -185,7 +183,7 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
 pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), RigError> {
     let bytes = std::fs::read(path)
         .map_err(|e| RigError::new(format!("cannot read {}: {e}", path.display())))?;
-    let actual = hex::encode(Sha256::digest(&bytes));
+    let actual = rig_core::core::digest::sha256_hex(&bytes);
     if actual.eq_ignore_ascii_case(expected_hex.trim()) {
         Ok(())
     } else {

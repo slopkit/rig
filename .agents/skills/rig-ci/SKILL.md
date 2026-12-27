@@ -24,6 +24,15 @@ that cost a red `main` or a needless production restart to learn.
   daily `kit:` maintenance run, not a release.
 - Pin the Push deploy component to `@main`, not `@latest`.
 
+## CI shell lives in `scripts/ci/`
+
+`.gitlab-ci.yml` holds no multi-line shell: a job calls a script under `scripts/ci/`, sourced
+(`. scripts/ci/…`) when its effect on the job shell must outlive it (an export a later step
+reads, or an `exit 0` that ends the job before the next step), and run with `bash` otherwise.
+That keeps CI shell where shellcheck reads it. `gitlab-ci/shellcheck` and
+`gitlab-ci/no_heredocs` have no entry in `.protector/expect.nix`, so a block scalar added
+back to the YAML fails the protector gate.
+
 ## Version bump
 
 `set-version` / `commit-version` bump `VERSION` (mirrored in `package.json` and

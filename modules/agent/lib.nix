@@ -102,6 +102,14 @@ let
         header = p.auth.header;
         hmac = if p.auth.hmac == null then null else {
           inherit (p.auth.hmac) header algorithm prefix message;
+        } // lib.optionalAttrs (p.auth.hmac.timestamp != null) {
+          # An unsigned timestamp proves nothing: whoever replays the request
+          # would write a fresh one.
+          timestamp =
+            if lib.hasInfix "{{headers.${p.auth.hmac.timestamp.header}}}" p.auth.hmac.message then
+              { inherit (p.auth.hmac.timestamp) header toleranceSeconds; }
+            else
+              throw "triggerProvider '${p.id}': auth.hmac.message must contain {{headers.${p.auth.hmac.timestamp.header}}}, the timestamp header it checks.";
         };
       };
       routes = map (r: { inherit (r) path; }) p.routes;
@@ -411,6 +419,8 @@ rec {
         skills = collectSkills layersExport compose;
         hooks = collectHooks layersExport compose;
         models = collectModels layersExport compose (exportModels cfg.models);
+        # Later layers win on the same server name, as in materialize.nix.
+        mcp = lib.foldl' (acc: n: acc // layersExport.${n}.mcp) { } compose;
         disableNativeTools =
           collectDisableNativeTools layersExport compose cfg.disableNativeTools;
         keepPaths = lib.unique (lib.concatMap
@@ -420,6 +430,10 @@ rec {
         lifecycle = {
           inherit (cfg.lifecycle) idleTimeoutMs recycleAfterMs persistentHome;
           inherit keepPaths;
+        }
+        # Only when set, so an agent without a limit keeps its artifact as is.
+        // lib.optionalAttrs (cfg.lifecycle.retentionMs != 0) {
+          inherit (cfg.lifecycle) retentionMs;
         };
         generatedLayers = lib.genAttrs compose
           (n:
@@ -429,7 +443,7 @@ rec {
               generated =
                 if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; links = { }; copies = { }; initCapture = [ ]; }
                 else generator {
-                  inherit lib hooks models tools disableNativeTools;
+                  inherit lib hooks models tools mcp disableNativeTools;
                   inherit (cfg) conversation;
                 };
               textFiles = lib.mapAttrsToList
@@ -511,8 +525,8 @@ rec {
     { layerModules
     , layerDirs ? { }
     , agentModule
-    , harness ? "" # ignored: every supported harness is always applied
     , skipInit ? false
+    , ...
     }:
     import ./materialize.nix {
       inherit pkgs lib skillSrc skipInit;

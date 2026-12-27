@@ -49,13 +49,13 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
+use rig_core::session_wire::WorkdirSpec;
 use rig_runtime_core::acp::{update_turn_id, AcpUpdate};
 use rig_runtime_core::acp_catalog::{
     composite, same_agent, split_model_value, CatalogAgent, MODEL_CONFIG_ID,
 };
 use rig_runtime_core::acp_work::HarnessModel;
 use rig_runtime_core::harness_runner::HarnessRunResult;
-use rig_runtime_core::schemas::WorkdirSpec;
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
@@ -1915,8 +1915,8 @@ mod tests {
     use axum::http::Request;
     use axum::http::StatusCode;
     use futures_util::StreamExt as _;
+    use rig_core::session_wire::SessionWork;
     use rig_runtime_core::acp::AcpBridge;
-    use rig_runtime_core::session::SessionWork;
     use rig_runtime_core::session_logs::SessionLogStore;
     use rig_runtime_core::session_turn::enqueue_session_turn;
     use rig_runtime_core::store::SessionStore;

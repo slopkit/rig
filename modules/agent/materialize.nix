@@ -223,11 +223,10 @@ let
   mcpMerged = lib.foldl' (acc: layer: acc // layer.mcp) { } composeLayers;
 
   mcpJson = builtins.toJSON {
-    mcpServers = lib.mapAttrs (name: m: {
+    mcpServers = lib.mapAttrs (_: m: {
       inherit (m) command args;
       env = m.env;
       secretsScope = m.secretsScope;
-      privileged = lib.elem "mcp:${name}" (agent.secretGuard.privileged or [ ]);
     }) mcpMerged;
   };
 

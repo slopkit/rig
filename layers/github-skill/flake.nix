@@ -1,6 +1,6 @@
 {
   description = "rig layer: github-skill — pinned fetchFromGitHub skill (rev + sha256)";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

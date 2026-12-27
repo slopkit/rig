@@ -5,17 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::env::env_first;
 use crate::core::error::RigError;
+use crate::core::fs::read_text_or_empty;
 use crate::core::paths::Paths;
 
 /// The runner's user-global config: `$RIG_USER_CONFIG`, else
 /// `<config_dir>/config.toml`.
 pub fn user_config_path() -> PathBuf {
-    if let Some(path) = env_first(&["RIG_USER_CONFIG", "KIT_USER_CONFIG"]) {
-        return PathBuf::from(path);
-    }
-    Paths::from_env().config_dir().join("config.toml")
+    Paths::from_env().user_config_path()
 }
 
 /// `[acp] agents = [ … ]`, or `None` when the list is not set. Names are
@@ -83,16 +80,7 @@ pub fn set_agents(text: &str, agents: &[String]) -> Result<Option<String>, RigEr
 
 /// Write the list into the config at `path`. Returns whether the file changed.
 pub fn write_agents(path: &Path, agents: &[String]) -> Result<bool, RigError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => {
-            return Err(RigError::new(format!(
-                "cannot read {}: {err}",
-                path.display()
-            )))
-        }
-    };
+    let text = read_text_or_empty(path)?;
     match set_agents(&text, agents)? {
         None => Ok(false),
         Some(updated) => {
