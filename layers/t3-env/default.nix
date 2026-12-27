@@ -50,7 +50,7 @@ let
     cp ${./view}/*.mjs "$out/lib/rig-t3/"
     for command in rig-t3:adapter rig-t3-view:service; do
       printf '#!%s\nexec %s --disable-warning=ExperimentalWarning %s "$@"\n' \
-        ${pkgs.runtimeShell} ${lib.getExe pkgs.nodejs-slim} "$out/lib/rig-t3/''${command#*:}.mjs" >"$out/bin/''${command%:*}"
+        ${pkgs.runtimeShell} ${lib.getExe pkgs.nodejs-slim_26} "$out/lib/rig-t3/''${command#*:}.mjs" >"$out/bin/''${command%:*}"
     done
     chmod +x "$out"/bin/*
   '';
