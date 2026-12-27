@@ -4,7 +4,8 @@ use serde::Deserialize;
 
 use crate::core::error::RigError;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::{AttachInfo, CreateSession, RuntimeSession};
+use crate::runtime::session::{CreateSession, RuntimeSession};
+use rig_core::session_wire::AttachInfo;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Health {

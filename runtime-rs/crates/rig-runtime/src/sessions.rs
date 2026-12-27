@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
-use rig_core::session_wire::{parse_workdir_spec, SessionWork};
+use rig_core::session_wire::{parse_workdir_spec, AttachInfo, SessionWork};
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
 use serde::Deserialize;
@@ -348,16 +348,16 @@ fn socket_info_with(
         )
             .into_response();
     }
-    Json(json!({
-        "mode": "tty",
-        "status": session.status.as_str(),
-        "sessionId": session.id,
-        "name": session.name,
-        "websocketPath": websocket_path,
-        "live": matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
-        "note": note,
-        "tty": tty,
-    }))
+    Json(AttachInfo {
+        mode: "tty".to_string(),
+        status: session.status.as_str().to_string(),
+        session_id: session.id.clone(),
+        name: session.name.clone(),
+        websocket_path,
+        live: matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
+        note,
+        tty,
+    })
     .into_response()
 }
 
