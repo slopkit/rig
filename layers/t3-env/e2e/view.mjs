@@ -76,6 +76,7 @@ const env = {
   RIG_VIEW_SESSIONS: SESSIONS,
   RIG_VIEW_RIG: path.resolve(options.rig),
   RIG_VIEW_POLL_MS: '2000',
+  RIG_VIEW_SETTLE_MS: '3000',
   RIG_SESSION_ID: 'home-of-t3',
   RIG_RUNTIME_URL: `http://127.0.0.1:${await freePort()}`,
   RIG_RUNTIME_TOKEN: randomUUID(),
@@ -302,7 +303,7 @@ const test = async () => {
   now = await shell()
   const removed = thread(A).projectId
   await t3.call('projects.mutate', { type: 'project.delete', commandId: randomUUID(), projectId: removed, force: true })
-  await sleep(6000)
+  await sleep(8000)
   check('removing a project keeps its sessions', (await api('GET', `/sessions/${a}`)).status === 200 && (await api('GET', `/sessions/${c}`)).status === 200)
   check('and does not bring it back', !(await shell()).projects.some((x) => x.title === 'app'))
 

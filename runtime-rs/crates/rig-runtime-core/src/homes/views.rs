@@ -24,7 +24,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
@@ -49,14 +49,21 @@ pub struct View {
 }
 
 struct HomeViews {
-    opened: Instant,
-    mounted: BTreeMap<String, View>,
+    /// When a process last entered with the view.
+    opened: Mutex<Instant>,
+    /// Held while [`Views::sync`] mounts, which starts helper processes.
+    mounted: Mutex<BTreeMap<String, View>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The runtime's session views.
 pub struct Views {
     data_dir: PathBuf,
-    homes: Mutex<HashMap<String, HomeViews>>,
+    /// Never held while anything slow runs: every entry into a home takes it.
+    homes: Mutex<HashMap<String, Arc<HomeViews>>>,
 }
 
 impl Views {
@@ -113,10 +120,10 @@ impl Views {
     /// The directory to bind at [`GUEST_SESSIONS`] in a process of `home`.
     /// [`Self::sync`] fills it, also while the process runs.
     pub fn open(&self, home: &str) -> Result<PathBuf, RigError> {
-        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut homes = locked(&self.homes);
         let dir = self.home_dir(home);
-        if let Some(state) = homes.get_mut(home) {
-            state.opened = Instant::now();
+        if let Some(state) = homes.get(home) {
+            *locked(&state.opened) = Instant::now();
             return Ok(dir);
         }
         match std::fs::create_dir(&dir) {
@@ -130,31 +137,25 @@ impl Views {
         }
         homes.insert(
             home.to_string(),
-            HomeViews {
-                opened: Instant::now(),
-                mounted: BTreeMap::new(),
-            },
+            Arc::new(HomeViews {
+                opened: Mutex::new(Instant::now()),
+                mounted: Mutex::default(),
+            }),
         );
         Ok(dir)
     }
 
     /// Make the open view of `home` show exactly `wanted`, by name. A workdir
-    /// that cannot be mounted is logged and left out; it is tried again on the
-    /// next call. Starts one short process per new workdir: not for an async
+    /// that cannot be mounted or unmounted is logged and does not stop the
+    /// others; it is tried again on the next call. Starts one short process per new workdir: not for an async
     /// worker.
-    pub fn sync(
-        &self,
-        home: &str,
-        seen_as: Identity,
-        wanted: &BTreeMap<String, View>,
-    ) -> Result<(), RigError> {
-        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = self.home_dir(home);
-        let Some(state) = homes.get_mut(home) else {
-            return Ok(());
+    pub fn sync(&self, home: &str, seen_as: Identity, wanted: &BTreeMap<String, View>) {
+        let Some(state) = locked(&self.homes).get(home).cloned() else {
+            return;
         };
-        let gone: Vec<String> = state
-            .mounted
+        let dir = self.home_dir(home);
+        let mut mounted = locked(&state.mounted);
+        let gone: Vec<String> = mounted
             .iter()
             .filter(|(name, view)| wanted.get(*name) != Some(view))
             .map(|(name, _)| name.clone())
@@ -162,17 +163,15 @@ impl Views {
         for name in gone {
             match remove(&dir.join(&name)) {
                 Ok(()) => {
-                    state.mounted.remove(&name);
+                    mounted.remove(&name);
                 }
-                Err(e) => {
-                    return Err(RigError::new(format!(
-                        "home {home}: cannot unmount the workdir of session {name}: {e}"
-                    )))
-                }
+                Err(e) => crate::log::runtime_log(format!(
+                    "home {home}: cannot unmount the workdir of session {name}: {e}"
+                )),
             }
         }
         for (name, view) in wanted {
-            if state.mounted.contains_key(name) || !is_entry_name(name) {
+            if mounted.contains_key(name) || !is_entry_name(name) {
                 continue;
             }
             let added = (|| -> std::io::Result<()> {
@@ -181,34 +180,33 @@ impl Views {
             })();
             match added {
                 Ok(()) => {
-                    state.mounted.insert(name.clone(), view.clone());
+                    mounted.insert(name.clone(), view.clone());
                 }
                 Err(e) => crate::log::runtime_log(format!(
                     "home {home}: cannot show the workdir of session {name}: {e}"
                 )),
             }
         }
-        Ok(())
     }
 
     /// The homes with an open view, and how long ago a process last entered.
     pub fn open_homes(&self) -> Vec<(String, Duration)> {
-        self.homes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        locked(&self.homes)
             .iter()
-            .map(|(home, state)| (home.clone(), state.opened.elapsed()))
+            .map(|(home, state)| (home.clone(), locked(&state.opened).elapsed()))
             .collect()
     }
 
     /// Take `home`'s view down.
     pub fn close(&self, home: &str) {
-        let mut homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        // Held to the end: an entry that opens the view meanwhile would get a
+        // directory that is about to go.
+        let mut homes = locked(&self.homes);
         let Some(state) = homes.remove(home) else {
             return;
         };
         let dir = self.home_dir(home);
-        for name in state.mounted.keys() {
+        for name in locked(&state.mounted).keys() {
             if let Err(e) = remove(&dir.join(name)) {
                 crate::log::runtime_log(format!("home {home}: cannot unmount {name}: {e}"));
             }
@@ -240,8 +238,9 @@ fn unmount(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Unmount one view and remove its mount point. Processes of the home that
-/// have it open keep the files they opened, nothing else.
+/// Unmount one view and remove its mount point. No path in the home leads to
+/// the workdir afterwards, but a process that has its working directory or an
+/// open directory in it keeps the whole workdir until it ends or leaves.
 fn remove(target: &Path) -> std::io::Result<()> {
     match unmount(target) {
         // Not a mount point: the last call got no further than the unmount.

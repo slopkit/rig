@@ -138,9 +138,7 @@ fn update(state: &AppState) {
                 })
             })
             .unwrap_or_default();
-        if let Err(err) = views.sync(&id, seen_as, &wanted) {
-            tracing::warn!("{}", err.message);
-        }
+        views.sync(&id, seen_as, &wanted);
     }
 }
 

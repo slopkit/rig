@@ -175,6 +175,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Security
 
+- An SSH home login (`t3`) could enter a session that is not the caller's home: the administrator's home name is the hash of a constant, so any token with `session:create` could take it, and the administrator would then log in to that session. Session names of the form `<login>-<12 hex>` are now refused everywhere but in a home login, and a login enters or forwards to a session only when it is the token's own home.
+- Revoking a token ends its open SSH connections at once, with their shells, forwards and `rig-api` channels. Before, a connection kept the grant it started with until the client left. A connection also ends when its token expires or is replaced; the client then logs in again.
+- A harness can no longer fill the runtime's memory with one endless line: a message over 32 MiB is dropped and logged.
+- A home token that its home no longer holds is revoked. A home that was deleted, stopped or updated while a login minted its token could leave a valid one behind, or lose the one it had.
+- Fetching many versions of a home's artifact at once went past the limit on kept versions and could fill the runner's disk. The runtime fetches one version of a source at a time, and a home that asks for a second one meanwhile gets `429`.
 - A tokenless trigger's session came back as the runtime's operator, with the operator's secrets, after a restart recovered its create, after renewal from recycling, or after its agent was rebound: those recreates dropped `triggerKey`. They now keep the bag (jti), `creatorToken` and `triggerKey`.
 - At every start and resume the runtime withholds from a session's stored create env and bag any value that carries the administrative token or a trigger provider secret, and any runtime-token name, and logs `stored env <KEY> withheld`. A session stored before a rotation, or one whose env predates a check, no longer starts with it. The administrative token is the one the runtime serves with (`RIG_RUNTIME_TOKEN`, else `KIT_RUNTIME_TOKEN`).
 - The secret check matches a value that holds the administrative token or a provider secret (8 bytes or more) anywhere, in base64 (standard or URL-safe, padded or not) or percent-encoded, not only one equal to it. A secret split across keys still gets past it.

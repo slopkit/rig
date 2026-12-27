@@ -17,6 +17,7 @@ pub mod harness_runner;
 pub mod homes;
 pub mod jwt;
 pub mod lifecycle;
+pub mod lines;
 pub mod log;
 pub mod sandbox;
 pub mod secret_guard;

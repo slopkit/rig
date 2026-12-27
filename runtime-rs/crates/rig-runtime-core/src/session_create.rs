@@ -20,7 +20,28 @@ const HARNESS_MODEL_TIMEOUT_MS: u64 = 30_000;
 impl SessionRegistry {
     /// Begin a create: assign id/name, persist a `creating` record, and return
     /// it. The caller runs [`Self::run_create`] in the background.
+    ///
+    /// Refuses a name that only a home login gives ([`Self::begin_home`]).
     pub fn begin_create(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
+        if let Some(name) = spec
+            .name
+            .as_ref()
+            .filter(|name| self.homes().reserves(name))
+        {
+            return Err(RigError::new(format!(
+                "session name '{name}' is reserved for a personal home"
+            )));
+        }
+        self.begin(spec)
+    }
+
+    /// [`Self::begin_create`] for the personal home of the token that logged in
+    /// with a home login. The caller has computed its name from that token.
+    pub fn begin_home(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
+        self.begin(spec)
+    }
+
+    fn begin(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
         if !self.backends.contains_key(spec.backend.as_str()) {
             return Err(RigError::new(format!("unknown backend '{}'", spec.backend)));
         }

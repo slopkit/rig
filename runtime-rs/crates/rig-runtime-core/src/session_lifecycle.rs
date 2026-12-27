@@ -418,6 +418,12 @@ impl SessionRegistry {
             .get(old.backend.as_str())
             .ok_or_else(|| RigError::new(format!("unknown backend '{}'", old.backend)))?;
         backend.park(&mut old).await?;
+        // Parking takes a while. What another request wrote meanwhile counts,
+        // such as a resealed token bag.
+        let old = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
         self.start_over(old, "is a home with a new image")
     }
 
@@ -486,9 +492,6 @@ impl SessionRegistry {
         record.avatar_url = old.avatar_url.clone();
         record.extra = old.extra.clone();
         record.handed_to = old.handed_to.clone();
-        record.home_token = old.home_token.clone();
-        record.home_token_jti = old.home_token_jti.clone();
-        record.home_used_at = old.home_used_at.clone();
         record.acp = old.acp.clone().map(|mut acp| {
             if acp.guest_workdir.is_none() {
                 acp.guest_workdir = spec.guest_workdir.clone();
@@ -498,7 +501,11 @@ impl SessionRegistry {
         // The sealed bag is the creating token's, not the old home's: the
         // fresh start gets it back, and the token keeps owning the session.
         record.own_as(&spec);
-        self.db.upsert(&record)?;
+        if !self.db.upsert(&record)? {
+            return Err(RigError::new(format!("session '{id}' not found")));
+        }
+        // The store kept a home's token and time of use.
+        let record = self.db.get(id)?.unwrap_or(record);
         runtime_log(format!(
             "session {} {why}; starting it over in {}",
             record.address(),
@@ -1430,9 +1437,8 @@ mod tests {
         record.name = Some("desk-0123456789ab".into());
         record.status = SessionStatus::Idle;
         record.token_jti = Some("j-owner".into());
-        record.home_token = Some("secret".into());
-        record.home_token_jti = Some("j-home".into());
         store.upsert(&record).unwrap();
+        assert!(store.set_home_token("s1", "secret", "j-home").unwrap());
         let registry = SessionRegistry::new(
             dir.path(),
             dir.path(),

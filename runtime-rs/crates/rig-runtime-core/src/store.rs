@@ -231,6 +231,11 @@ impl SessionStore {
 
     /// Insert or update a session. `false` when the id is a tombstone: the
     /// write is refused, so a late create can tell the session was deleted.
+    ///
+    /// An update leaves the fields of a personal home as stored (its token, the
+    /// token's id, when it was used): a caller may have read `record` long
+    /// before, and a token it overwrites is lost but still valid. Only
+    /// [`Self::set_home_token`] and [`Self::set_home_used_at`] change them.
     pub fn upsert(&self, record: &SessionRecord) -> Result<bool, RigError> {
         // `SessionRecord::env` is `skip_serializing` so per-session credentials
         // never appear in API responses. Persist it here, out of band, so
@@ -272,7 +277,10 @@ impl SessionStore {
                    status = excluded.status,
                    created_at = excluded.created_at,
                    error = excluded.error,
-                   record_json = excluded.record_json
+                   record_json = json_patch(excluded.record_json, json_object(
+                     'homeTokenSealed', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeTokenSealed'),
+                     'homeTokenJti', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeTokenJti'),
+                     'homeUsedAt', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeUsedAt')))
                  WHERE sessions.deleted_at IS NULL",
                 params![
                     record.id,
@@ -294,6 +302,41 @@ impl SessionStore {
             })?;
         self.changed();
         Ok(written > 0)
+    }
+
+    /// Keep `token`, whose id is `jti`, as the home token of session `id`.
+    /// `false` when there is no such session (any more).
+    pub fn set_home_token(&self, id: &str, token: &str, jti: &str) -> Result<bool, RigError> {
+        let held = std::collections::BTreeMap::from([("token".to_string(), token.to_string())]);
+        let sealed = self.seal_map(&held)?;
+        self.set_home_fields(
+            "UPDATE sessions SET record_json =
+               json_set(record_json, '$.homeTokenSealed', ?2, '$.homeTokenJti', ?3)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, sealed.as_str(), jti],
+        )
+    }
+
+    /// Note that a client used the personal home `id` at `at` (RFC 3339).
+    pub fn set_home_used_at(&self, id: &str, at: &str) -> Result<bool, RigError> {
+        self.set_home_fields(
+            "UPDATE sessions SET record_json = json_set(record_json, '$.homeUsedAt', ?2)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, at],
+        )
+    }
+
+    fn set_home_fields(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<bool, RigError> {
+        let changed = self
+            .lock()
+            .execute(sql, params)
+            .map_err(|e| RigError::new(format!("cannot write a home's record: {e}")))?;
+        self.changed();
+        Ok(changed > 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
@@ -813,6 +856,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    /// Whoever writes a record may have read it before the home got its token.
+    #[test]
+    fn an_old_copy_of_a_home_does_not_overwrite_its_token() {
+        let (_dir, store) = store();
+        let old = SessionRecord {
+            id: "h1".into(),
+            agent: "desk-env".into(),
+            ..Default::default()
+        };
+        store.upsert(&old).unwrap();
+        assert!(store.set_home_token("h1", "secret", "j-home").unwrap());
+        assert!(store
+            .set_home_used_at("h1", "2026-12-27T00:00:00.000Z")
+            .unwrap());
+        store.upsert(&old).unwrap();
+        let home = store.get("h1").unwrap().unwrap();
+        assert_eq!(home.home_token.as_deref(), Some("secret"));
+        assert_eq!(home.home_token_jti.as_deref(), Some("j-home"));
+        assert_eq!(
+            home.home_used_at.as_deref(),
+            Some("2026-12-27T00:00:00.000Z")
+        );
+        // And the other way: these change nothing else, also not a deleted row.
+        let mut newer = home.clone();
+        newer.error = Some("newer".into());
+        newer.token_jti = Some("j-owner".into());
+        store.upsert(&newer).unwrap();
+        store.set_home_token("h1", "second", "j-second").unwrap();
+        let home = store.get("h1").unwrap().unwrap();
+        assert_eq!(home.token_jti.as_deref(), Some("j-owner"));
+        assert_eq!(home.error.as_deref(), Some("newer"));
+        assert_eq!(home.home_token.as_deref(), Some("second"));
+        store.tombstone("h1", "2026-12-27T00:00:00.000Z").unwrap();
+        assert!(!store.set_home_token("h1", "late", "j-late").unwrap());
     }
 
     #[test]

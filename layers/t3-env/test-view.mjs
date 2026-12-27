@@ -2,13 +2,15 @@
 // The rest is e2e/view.mjs.
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 
 process.env.T3CODE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'rig-view-'))
+process.env.RIG_VIEW_SETTLE_MS = '300'
 const { parseRemote } = await import('./view/repository.mjs')
-const { isShown } = await import('./view/service.mjs')
+const { isShown, View } = await import('./view/service.mjs')
 const state = await import('./view/state.mjs')
 
 test('a remote names a repository, and nothing else of it is kept', () => {
@@ -75,4 +77,54 @@ test('an announced message is known when T3 trims or wraps it', () => {
   assert.ok(state.sameMessage('<context>x</context>\nfix the bug', 'fix the bug'))
   assert.ok(!state.sameMessage('something else', 'fix the bug'))
   assert.ok(!state.sameMessage('anything', '  '))
+})
+
+test('only a thread deleted for itself deletes its session', async () => {
+  const deleted = []
+  const runtime = http.createServer((request, response) => {
+    deleted.push(`${request.method} ${request.url}`)
+    response.writeHead(204).end()
+  })
+  await new Promise((resolve) => runtime.listen(0, '127.0.0.1', resolve))
+  process.env.RIG_RUNTIME_URL = `http://127.0.0.1:${runtime.address().port}`
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  /** A view of one project with the sessions `ids`, each in the thread `t-<id>`. */
+  const view = (...ids) => {
+    const made = new View({}, {})
+    const threads = ids.map((id) => ({ id: `t-${id}`, projectId: 'p' }))
+    made.haveSnapshot = () => {}
+    made.shell({ kind: 'snapshot', snapshot: { projects: [{ id: 'p' }], threads } })
+    for (const id of ids) {
+      state.write(id, 'thread', `t-${id}`)
+      made.threads.set(id, `t-${id}`)
+    }
+    return made
+  }
+  const remove = (from, id) => from.shell({ kind: 'thread.removed', threadId: `t-${id}`, deleted: true })
+  try {
+    remove(view('one', 'two'), 'one')
+    await sleep(600)
+    assert.deepEqual(deleted.splice(0), ['DELETE /v1/sessions/one'])
+    assert.ok(!state.known('one'))
+
+    // A project of many threads takes longer to go than one wait.
+    const slow = view('a', 'b', 'c')
+    for (const id of ['a', 'b', 'c']) {
+      remove(slow, id)
+      remove(slow, id) // T3 may say it twice.
+      await sleep(200)
+    }
+    slow.shell({ kind: 'project.removed', projectId: 'p' })
+    const lost = view('d')
+    remove(lost, 'd')
+    lost.over = true
+    const unknown = view('e')
+    unknown.shells.clear()
+    remove(unknown, 'e')
+    await sleep(600)
+    assert.deepEqual(deleted, [])
+    for (const id of ['a', 'b', 'c', 'd', 'e']) assert.ok(state.has(id, 'hidden') && !state.has(id, 'thread'), id)
+  } finally {
+    runtime.close()
+  }
 })

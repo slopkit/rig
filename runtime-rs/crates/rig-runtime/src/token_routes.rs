@@ -165,6 +165,7 @@ async fn mint(
                 // The replaced token's sessions move first, so retiring its
                 // descendants' below never reaches them.
                 let moved = hand_over(&state, old, &minted.jti).await;
+                crate::ssh_server::recheck_logins();
                 let descendants: Vec<String> = minted
                     .revoked
                     .iter()
@@ -273,6 +274,7 @@ pub(crate) async fn retire_sessions(
     jtis: &[String],
     opaque_id: Option<&str>,
 ) -> Vec<String> {
+    crate::ssh_server::recheck_logins();
     let ids = match state.registry.sessions_created_by(jtis, opaque_id) {
         Ok(ids) => ids,
         Err(err) => {

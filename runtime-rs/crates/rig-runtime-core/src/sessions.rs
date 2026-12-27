@@ -316,7 +316,8 @@ impl SessionRegistry {
             .clone()
     }
 
-    pub(crate) fn runtime_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+    /// Held while the processes of a session start or stop.
+    pub fn runtime_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
         self.runtime_locks
             .lock()
             .expect("runtime locks")

@@ -153,12 +153,17 @@ fn session_url(state: &AppState, session: &SessionRecord) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}"))
 }
 
-pub(crate) fn home_token(state: &AppState, id: &str) -> Option<String> {
-    // One mint per home at a time: two first logins must not each keep one.
+/// One mint at a time: two first logins must not each keep one, and
+/// [`revoke_unheld_tokens`] must not see one that is not stored yet.
+fn minting() -> std::sync::MutexGuard<'static, ()> {
     static MINTING: Mutex<()> = Mutex::new(());
-    let _minting = MINTING
+    MINTING
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(crate) fn home_token(state: &AppState, id: &str) -> Option<String> {
+    let _minting = minting();
     let record = state.registry.get(id).ok()??;
     if let Some(token) = &record.home_token {
         if state.tokens.validate(token).is_some() {
@@ -177,11 +182,17 @@ pub(crate) fn home_token(state: &AppState, id: &str) -> Option<String> {
     };
     // An opaque owner revoked since: the token would not validate.
     state.tokens.validate(&minted.token)?;
-    if let Err(err) = state
+    let why = match state
         .registry
         .set_home_token(id, &minted.token, &minted.jti)
     {
-        tracing::warn!("session {id}: cannot keep its home token: {}", err.message);
+        Ok(true) => None,
+        Ok(false) => Some("the home is gone".to_string()),
+        Err(err) => Some(err.message),
+    };
+    if let Some(why) = why {
+        tracing::warn!("session {id}: cannot keep its home token: {why}");
+        revoke_token(state, &minted.jti);
         return None;
     }
     // The token it replaces does not validate; make sure it never does again.
@@ -191,16 +202,45 @@ pub(crate) fn home_token(state: &AppState, id: &str) -> Option<String> {
 
 /// Revoke `session`'s home token, when it has one: the home is gone.
 pub(crate) fn revoke_home_token(state: &AppState, session: &SessionRecord) {
-    let (Some(jti), Some(bags)) = (&session.home_token_jti, state.tokens.jwt()) else {
+    if let Some(jti) = &session.home_token_jti {
+        revoke_token(state, jti);
+    }
+}
+
+fn revoke_token(state: &AppState, jti: &str) {
+    let Some(bags) = state.tokens.jwt() else {
         return;
     };
     let admin = rig_runtime_core::tokens::Token::administrative();
     if let Err(err) = bags.revoke(&admin, jti) {
-        tracing::debug!(
-            "session {}: cannot revoke its home token: {}",
-            session.id,
-            err.message()
-        );
+        tracing::debug!("cannot revoke home token {jti}: {}", err.message());
+    }
+}
+
+/// Revoke every home token that no session holds: its home was deleted, by a
+/// request that read the record before the token was minted or by the reaper.
+pub(crate) fn revoke_unheld_tokens(state: &AppState) {
+    let Some(bags) = state.tokens.jwt() else {
+        return;
+    };
+    let _minting = minting();
+    let live = bags.delegates();
+    if live.is_empty() {
+        return;
+    }
+    let held: std::collections::HashSet<String> = match state.registry.list() {
+        Ok(sessions) => sessions
+            .into_iter()
+            .filter_map(|session| session.home_token_jti)
+            .collect(),
+        Err(err) => {
+            tracing::warn!("cannot look for unheld home tokens: {}", err.message);
+            return;
+        }
+    };
+    for jti in live.iter().filter(|jti| !held.contains(*jti)) {
+        tracing::info!("revoking home token {jti}: its home is gone");
+        revoke_token(state, jti);
     }
 }
 
@@ -280,6 +320,46 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new().route("/homes/artifacts/{name}", post(fetch_artifact))
 }
 
+/// What each home is fetching, and how many requests wait for it.
+type Fetches = HashMap<String, (String, String, usize)>;
+
+fn fetches() -> std::sync::MutexGuard<'static, Fetches> {
+    static ALL: OnceLock<Mutex<Fetches>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// One request of a home for a version, while it waits.
+struct Fetching(String);
+
+impl Fetching {
+    /// `None` when `home` is fetching something else.
+    fn begin(home: &str, name: &str, version: &str) -> Option<Self> {
+        let mut all = fetches();
+        let (n, v, waiting) = all
+            .entry(home.to_string())
+            .or_insert_with(|| (name.to_string(), version.to_string(), 0));
+        if n != name || v != version {
+            return None;
+        }
+        *waiting += 1;
+        Some(Self(home.to_string()))
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        let mut all = fetches();
+        if let Some((_, _, waiting)) = all.get_mut(&self.0) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct FetchArtifact {
     version: String,
@@ -314,11 +394,23 @@ async fn fetch_artifact(
     let Some(source) = source else {
         return crate::reject::not_found("artifact", &name);
     };
+    // A home fetches one version at a time, so it cannot queue up fetches that
+    // the other homes then wait for.
+    let Some(fetching) = Fetching::begin(&home.id, &name, &request.version) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "this home is already fetching another version; try again when it is done\n",
+        )
+            .into_response();
+    };
     // A task of its own: a caller that gives up does not stop the fill others
-    // may be waiting for.
+    // may be waiting for, and does not make room for the home's next one.
     let cache = ArtifactCache::of(&state.data_dir);
-    let fill =
-        tokio::spawn(async move { cache.ensure(&name, &source, &request.version).await }).await;
+    let fill = tokio::spawn(async move {
+        let _fetching = fetching;
+        cache.ensure(&name, &source, &request.version).await
+    })
+    .await;
     match fill {
         Ok(Ok(path)) => Json(serde_json::json!({ "path": path })).into_response(),
         Ok(Err(err)) => {
@@ -326,5 +418,40 @@ async fn fetch_artifact(
             (StatusCode::BAD_GATEWAY, format!("{}\n", err.message)).into_response()
         }
         Err(err) => crate::reject::internal(RigError::new(format!("the fetch stopped: {err}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_waits_for_one_version_at_a_time() {
+        let first = Fetching::begin("h1", "tool", "1.0.0").unwrap();
+        let same = Fetching::begin("h1", "tool", "1.0.0").unwrap();
+        assert!(Fetching::begin("h1", "tool", "1.0.1").is_none());
+        assert!(Fetching::begin("h2", "tool", "1.0.1").is_some());
+        drop(first);
+        assert!(Fetching::begin("h1", "tool", "1.0.1").is_none());
+        drop(same);
+        assert!(Fetching::begin("h1", "tool", "1.0.1").is_some());
+    }
+
+    #[test]
+    fn a_home_token_without_its_home_is_revoked() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = crate::test_support::test_state(dir.path());
+        let id =
+            crate::test_support::seed_session_with_fs(&state, dir.path(), dir.path(), dir.path());
+        let kept = home_token(&state, &id).unwrap();
+        let bags = state.tokens.jwt().unwrap();
+        let lost = bags
+            .mint_delegate(rig_runtime_core::tokens::ADMIN_OWNER, "a deleted home")
+            .unwrap();
+        revoke_unheld_tokens(&state);
+        assert!(state.tokens.validate(&kept).is_some());
+        assert!(state.tokens.validate(&lost.token).is_none());
+        // Nor is one minted for a home that is gone.
+        assert!(home_token(&state, "no-such-home").is_none());
     }
 }

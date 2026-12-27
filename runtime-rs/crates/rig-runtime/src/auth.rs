@@ -336,11 +336,11 @@ mod tests {
             let id = seed_session_with_fs(&state, dir.path(), dir.path(), dir.path());
             let mut record = state.registry.get(&id).unwrap().unwrap();
             record.token_jti = jti.map(str::to_string);
-            record.home_token_jti = is_home.then(|| "home".to_string());
-            rig_runtime_core::store::SessionStore::open(dir.path())
-                .unwrap()
-                .upsert(&record)
-                .unwrap();
+            let store = rig_runtime_core::store::SessionStore::open(dir.path()).unwrap();
+            store.upsert(&record).unwrap();
+            if is_home {
+                store.set_home_token(&id, "secret", "home").unwrap();
+            }
             id
         };
         let mine = seed(Some(owner), false);

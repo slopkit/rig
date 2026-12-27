@@ -10,7 +10,7 @@
 //     expect-<turn>    T3 is about to ask for this turn: {text, order}
 //     open-<turn>      T3 is showing this turn: how many updates it has so far
 //     archived         the user archived the thread
-//     hidden           the user removed the project: do not import it again
+//     hidden           the user removed the thread or its project: do not import it again
 //     settled          the session's files are gone and the thread was settled
 //
 // A session without a directory here is one T3 started, and stays T3's.

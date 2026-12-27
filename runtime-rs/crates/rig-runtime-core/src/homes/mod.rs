@@ -122,6 +122,19 @@ impl HomeLogins {
             .map(|(_, agent)| agent.as_str())
     }
 
+    /// Whether `name` is one a login gives its homes ([`home_name`]). The
+    /// administrator's home name is computable by anyone, so no other create
+    /// may take such a name.
+    pub fn reserves(&self, name: &str) -> bool {
+        name.split_once('-').is_some_and(|(login, digest)| {
+            self.agent(login).is_some()
+                && digest.len() == HOME_DIGEST_LEN
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+
     /// Whether `session` runs an agent the operator mapped. The agent must be
     /// the mapped value itself: another image of the same name is not it.
     pub fn is_home(&self, session: &SessionRecord) -> bool {
@@ -156,8 +169,10 @@ impl HomeLogins {
 /// collide on a home.
 pub fn home_name(login: &str, owner: &str) -> String {
     let digest = rig_core::core::digest::sha256_hex(owner.as_bytes());
-    format!("{login}-{}", &digest[..12])
+    format!("{login}-{}", &digest[..HOME_DIGEST_LEN])
 }
+
+const HOME_DIGEST_LEN: usize = 12;
 
 /// The owner id of the token that owns `home`: the JWT holding its bag, the
 /// opaque token that created it, else the administrative owner.
@@ -297,6 +312,22 @@ mod tests {
         assert!(must_start_over(&logins(), &session));
         session.agent = "other".into();
         assert_eq!(logins().declaration(&session), None);
+    }
+
+    #[test]
+    fn the_names_of_homes_are_reserved() {
+        assert!(logins().reserves(&home_name("desk", ADMIN_OWNER)));
+        assert!(logins().reserves(&home_name("desk", "j-owner")));
+        for name in [
+            "desk",
+            "desk-alpha",
+            "desk-0123456789a",
+            "desk-0123456789abc",
+            "desk-0123456789AB",
+            "other-0123456789ab",
+        ] {
+            assert!(!logins().reserves(name), "{name}");
+        }
     }
 
     #[test]

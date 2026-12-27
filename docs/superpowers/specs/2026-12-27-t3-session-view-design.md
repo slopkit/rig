@@ -34,7 +34,7 @@ Two constraints:
 | Session recycled by rig | The thread is settled and keeps its history |
 | Notifications | Every finished turn, T3's default |
 | Merge requests | The holder's own GitLab or GitHub login, entered in the home |
-| `human::question` answered in T3 | The role records the answer on the merge request and clears the label |
+| `human::question` answered in T3 | Agency does not change. The holder also replies on the merge request, or removes the label |
 | A T3 version breaks the view | The home runs it anyway and says the view is off; chats started in T3 keep working |
 | T3 server | Always on; stops after 48 hours without a connected client |
 | Rollout | Every home at once, after an independent security review and a two-tenant test. No separate user approval |
@@ -229,8 +229,9 @@ What building it added:
 - **T3's MCP server is left out.** T3 sends its own tools with a token on load; the
   session could not start them and the token is not for it.
 - **Deleting a project is not deleting sessions.** T3 removes a project's threads one
-  by one. The helper deletes a session only when its project is still there three
-  seconds later. A removed project's sessions stay and are not shown again. A thread
+  by one. The helper deletes a session only when its project is still there and
+  nothing went from it for 30 seconds. In every doubt (a removal reported twice, the
+  connection gone, an unknown project) the session stays and is hidden from T3. A thread
   that went while the helper was not running deletes nothing. T3 before 0.1.19 does
   not tell a deleted thread from an archived one, so there the session stays too.
 - **Projects** are clones in `~/projects/<host>/<path>`. A remote is text the session
@@ -269,10 +270,11 @@ last server again from the launcher's records, under the launcher's lock.
 
 ### 6. Agency
 
-A role that receives a human's answer in its session, while its merge request
-carries `human::question`, records the answer in a note, clears the label and
-continues. Roles had no way to clear that label, so this took a tool,
-`mr_record_answer`, next to the prompt addition (slopkit/agency!416). Nothing else in Agency refers to T3 or to this feature.
+Nothing in Agency changes, and nothing in it refers to T3. An answer to a
+`human::question` given in the session does not reach the merge request: the holder
+replies there too, or removes the label. A tool that lets the role record the answer
+was built and rejected (slopkit/agency!416), because only its instructions would keep
+a role from recording an answer nobody gave and so opening its own merge.
 
 ### 7. Rig box
 
@@ -297,7 +299,7 @@ Existing boxes keep working, and a rerun of setup on one keeps its T3.
 3. **Extension points** (section 2) and the box split (section 7), with no change
    in behaviour. An ADR records them and amends the T3 box ADR.
 4. **Reach and session view** (sections 3 and 4), starting with the mount proof.
-5. **Layer**: adapter, helper, logins; and the Agency prompt.
+5. **Layer**: adapter, helper, logins.
 6. **Security review and two-tenant test**, then deploy for every home.
 7. **Daily check** of the newest nightly in CI. A failure opens an issue, and a task
    merge request for it, because Agency starts on merge requests and not on issues.

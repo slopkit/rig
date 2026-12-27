@@ -13,9 +13,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt as _;
 use rig_runtime_core::homes::{HomeLogins, HomeService};
+use rig_runtime_core::lines::next_line;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
-use tokio::io::AsyncBufReadExt;
+use rig_runtime_core::session_ns;
 
 use crate::AppState;
 
@@ -27,8 +29,12 @@ const NOTE_USE: Duration = Duration::from_secs(600);
 /// within a minute, up to the maximum.
 const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(300);
-/// Lines of a service's stderr that reach the runtime log, per start.
+/// Lines of a service's stderr that reach the runtime log, per start, and how
+/// much of each.
 const LOG_LINES: usize = 50;
+const LOG_LINE_BYTES: usize = 1024;
+/// Homes looked after at the same time.
+const AT_ONCE: usize = 8;
 
 static LOGGED_IN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -78,8 +84,11 @@ impl Drop for Connected {
                 all.remove(&self.home);
             }
         }
-        if let Ok(Some(home)) = self.state.registry.resolve(&self.home) {
-            note_use(&self.state, &home);
+        let registry = &self.state.registry;
+        if let Ok(Some(home)) = registry.resolve(&self.home) {
+            if registry.homes().is_home(&home) {
+                note_use(&self.state, &home);
+            }
         }
     }
 }
@@ -134,65 +143,136 @@ impl Homes {
                 return;
             }
         };
-        self.running.retain(|_, task| !task.is_finished());
-        for home in sessions
+        let homes: Vec<&SessionRecord> = sessions
             .iter()
             .filter(|session| state.registry.homes().is_home(session))
-        {
-            self.tend_one(state, home).await;
+            .collect();
+        let deleted: Vec<String> = self
+            .running
+            .keys()
+            .filter(|id| !homes.iter().any(|home| home.id == **id))
+            .cloned()
+            .collect();
+        for id in deleted {
+            if let Some(task) = self.running.get(&id) {
+                task.abort();
+            }
+            // Kept, and so tried again, until nothing of it is left.
+            if end_leftovers(state, &id).await {
+                self.running.remove(&id);
+            }
         }
+        crate::homes::revoke_unheld_tokens(state);
+        self.running.retain(|_, task| !task.is_finished());
+        let mut work = Vec::new();
+        for home in homes {
+            let task = self.running.remove(&home.id);
+            // After a restart of the runtime nothing runs in the home, so this
+            // is when it takes a new image.
+            let first = is_on(home) && task.is_none() && self.checked.insert(home.id.clone());
+            work.push(async move { (home.id.clone(), tend_one(state, home, task, first).await) });
+        }
+        let tended: Vec<(String, Option<Task>)> = futures_util::stream::iter(work)
+            .buffer_unordered(AT_ONCE)
+            .collect()
+            .await;
+        self.running.extend(
+            tended
+                .into_iter()
+                .filter_map(|(id, task)| Some((id, task?))),
+        );
     }
+}
 
-    async fn tend_one(&mut self, state: &AppState, home: &SessionRecord) {
-        let connected = is_connected(home);
-        let unused = unused_for(home, Utc::now());
-        // A home from before the time was kept starts its clock now.
-        if unused.is_none() || (connected && unused.is_some_and(|unused| unused > NOTE_USE)) {
-            note_use(state, home);
-        }
-        let on = matches!(home.status, SessionStatus::Running | SessionStatus::Idle);
-        if !on {
-            if let Some(task) = self.running.remove(&home.id) {
-                task.abort();
-            }
-            return;
-        }
-        // After a restart of the runtime nothing runs in the home, so this is
-        // when it takes a new image. Before that it may not even declare a
-        // service.
-        if !self.running.contains_key(&home.id)
-            && self.checked.insert(home.id.clone())
-            && crate::homes::is_outdated(state, home).await
-        {
-            if let Err(err) = crate::homes::update(state, home).await {
-                tracing::warn!("{}", err.message);
-            }
-            return;
-        }
-        let Some(service) = state
-            .registry
-            .homes()
-            .declaration(home)
-            .and_then(|declared| declared.service)
-        else {
-            return;
-        };
-        let limit = Duration::from_millis(service.stop_unused_after_ms);
-        if !connected && unused.is_some_and(|unused| unused > limit) {
-            if let Some(task) = self.running.remove(&home.id) {
-                task.abort();
-            }
-            tracing::info!("home {}: nobody uses it, stopping it", home.address());
-            if let Err(err) = state.registry.stop(&home.id).await {
-                tracing::warn!("home {}: {}", home.address(), err.message);
-            }
-            return;
-        }
-        if !self.running.contains_key(&home.id) {
-            let task = tokio::spawn(keep_running(state.clone(), home.id.clone(), service));
-            self.running.insert(home.id.clone(), task);
-        }
+type Task = tokio::task::JoinHandle<()>;
+
+fn is_on(home: &SessionRecord) -> bool {
+    matches!(home.status, SessionStatus::Running | SessionStatus::Idle)
+}
+
+/// Look after one home, whose service `task` keeps running. Answers that task,
+/// if there is one now. `first` is whether its image was not checked yet.
+async fn tend_one(
+    state: &AppState,
+    home: &SessionRecord,
+    task: Option<Task>,
+    first: bool,
+) -> Option<Task> {
+    let connected = is_connected(home);
+    let unused = unused_for(home, Utc::now());
+    // A home from before the time was kept starts its clock now.
+    if unused.is_none() || (connected && unused.is_some_and(|unused| unused > NOTE_USE)) {
+        note_use(state, home);
     }
+    if !is_on(home) {
+        if let Some(task) = task {
+            task.abort();
+        }
+        // The service may have entered while the home was being stopped.
+        if session_ns::has_session_namespace(&home.id) {
+            end_leftovers(state, &home.id).await;
+        }
+        return None;
+    }
+    // Before the update the home may not even declare a service.
+    if first && crate::homes::is_outdated(state, home).await {
+        if let Err(err) = crate::homes::update(state, home).await {
+            tracing::warn!("{}", err.message);
+        }
+        return None;
+    }
+    let Some(service) = state
+        .registry
+        .homes()
+        .declaration(home)
+        .and_then(|declared| declared.service)
+    else {
+        return task;
+    };
+    let limit = Duration::from_millis(service.stop_unused_after_ms);
+    if !connected && unused.is_some_and(|unused| unused > limit) {
+        if let Some(task) = task {
+            task.abort();
+        }
+        tracing::info!("home {}: nobody uses it, stopping it", home.address());
+        if let Err(err) = state.registry.stop(&home.id).await {
+            tracing::warn!("home {}: {}", home.address(), err.message);
+        }
+        return None;
+    }
+    Some(
+        task.unwrap_or_else(|| tokio::spawn(keep_running(state.clone(), home.id.clone(), service))),
+    )
+}
+
+/// End every process of the home `id` if it is gone or off. `false` when
+/// something is starting or stopping it right now.
+async fn end_leftovers(state: &AppState, id: &str) -> bool {
+    let Ok(starting) = state.registry.runtime_lock(id).try_lock_owned() else {
+        return false;
+    };
+    let (state, id) = (state.clone(), id.to_string());
+    // It gives the processes time to end: not on the async threads.
+    tokio::task::spawn_blocking(move || {
+        let _starting = starting;
+        let over = match state.registry.get(&id) {
+            Ok(None) => true,
+            Ok(Some(home)) => matches!(
+                home.status,
+                SessionStatus::Stopped
+                    | SessionStatus::Archived
+                    | SessionStatus::Recycled
+                    | SessionStatus::Failed
+            ),
+            Err(_) => return false,
+        };
+        if over {
+            session_ns::stop_session_namespace(&id);
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Run `service` in the home `id` again and again, until the home is gone, off
@@ -203,9 +283,7 @@ async fn keep_running(state: AppState, id: String, service: HomeService) {
         let Ok(Some(home)) = state.registry.get(&id) else {
             return;
         };
-        if !matches!(home.status, SessionStatus::Running | SessionStatus::Idle)
-            || crate::homes::home_token(&state, &id).is_none()
-        {
+        if !is_on(&home) || crate::homes::home_token(&state, &id).is_none() {
             return;
         }
         let started = Instant::now();
@@ -227,11 +305,20 @@ async fn run_once(
     service: &HomeService,
 ) -> Result<std::process::ExitStatus, rig_core::core::error::RigError> {
     use rig_core::core::error::RigError;
-    let mut env = crate::ws::shell_env(home, &crate::ws::session_shell());
     let argv = {
+        // Entering starts the home's namespaces when it has none, so it takes
+        // turns with what stops or deletes the home.
+        let starting = state.registry.runtime_lock(&home.id).lock_owned().await;
+        let (state, id, command) = (state.clone(), home.id.clone(), service.command.clone());
         // Preparing the entry mounts and mints: not on the async threads.
-        let (state, home, command) = (state.clone(), home.clone(), service.command.clone());
         tokio::task::spawn_blocking(move || {
+            let _starting = starting;
+            let home = state
+                .registry
+                .get(&id)?
+                .filter(is_on)
+                .ok_or_else(|| RigError::new("the home is off"))?;
+            let mut env = crate::ws::shell_env(&home, &crate::ws::session_shell());
             env.extend(crate::homes::runtime_env(&state, &home));
             let binds = crate::homes::entry_binds(&state, &home);
             crate::ws::enter_session(&home, command, env, false, binds)
@@ -271,20 +358,19 @@ impl Drop for EndWithTask {
 /// away so it never blocks. The home writes them: they are cut and carry no
 /// control characters.
 async fn log_lines(stderr: tokio::process::ChildStderr, home: String) {
-    let mut lines = tokio::io::BufReader::new(stderr).split(b'\n');
-    let mut left = LOG_LINES;
-    while let Ok(Some(line)) = lines.next_segment().await {
-        if left == 0 {
-            continue;
-        }
-        left -= 1;
-        let line: String = String::from_utf8_lossy(&line)
+    let mut stderr = tokio::io::BufReader::new(stderr);
+    for _ in 0..LOG_LINES {
+        let Ok(Some(line)) = next_line(&mut stderr, LOG_LINE_BYTES).await else {
+            return;
+        };
+        let line: String = String::from_utf8_lossy(&line.bytes)
             .chars()
             .filter(|c| !c.is_control())
             .take(300)
             .collect();
         tracing::info!("home {home}: {line}");
     }
+    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
 }
 
 #[cfg(test)]
@@ -310,12 +396,18 @@ mod tests {
         record.name = Some(name.into());
         record.agent = "desk-env".into();
         record.fs.as_mut().unwrap().materialize_path = Some(root.to_string_lossy().into_owned());
-        record.home_used_at = used.map(|ago| {
-            (Utc::now() - chrono::Duration::from_std(ago).unwrap())
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        });
         store.upsert(&record).unwrap();
+        if let Some(ago) = used {
+            let at = Utc::now() - chrono::Duration::from_std(ago).unwrap();
+            let at = at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            store.set_home_used_at(&id, &at).unwrap();
+        }
         id
+    }
+
+    fn store_delete(state: &AppState, id: &str) {
+        let store = rig_runtime_core::store::SessionStore::open(&state.data_dir).unwrap();
+        assert!(store.delete(id).unwrap());
     }
 
     fn status(state: &AppState, id: &str) -> SessionStatus {
@@ -356,11 +448,18 @@ mod tests {
         assert!(used(&unknown), "its clock starts now");
         assert!(used(&open));
 
+        // The service of a deleted home ends.
+        store_delete(&state, &recent);
+        homes.tend(&state).await;
+        assert!(!runs(&homes, &recent));
+        assert!(runs(&homes, &unknown));
+
         // The last client that leaves starts the clock.
         let store = rig_runtime_core::store::SessionStore::open(&state.data_dir).unwrap();
-        let mut record = store.get(&open).unwrap().unwrap();
-        record.home_used_at = Some("2020-01-01T00:00:00.000Z".into());
-        store.upsert(&record).unwrap();
+        let record = store.get(&open).unwrap().unwrap();
+        store
+            .set_home_used_at(&open, "2020-01-01T00:00:00.000Z")
+            .unwrap();
         drop(client);
         assert!(!used(&open));
         assert!(is_connected(&record));

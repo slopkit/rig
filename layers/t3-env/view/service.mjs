@@ -24,6 +24,11 @@ const INSTANCE = 'rig'
 const ADAPTER = 'rig-t3'
 /** How often the list of sessions is read without a turn of an unknown one. */
 const POLL = Number(process.env.RIG_VIEW_POLL_MS || 30_000)
+/**
+ * How long nothing may have gone from a project before a deleted thread counts as
+ * deleted for itself. T3 deletes a project by deleting its threads one by one first.
+ */
+const SETTLE = Number(process.env.RIG_VIEW_SETTLE_MS || 30_000)
 /** T3 takes messages up to 120,000 characters. */
 const MESSAGE_LIMIT = 100_000
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -48,7 +53,7 @@ export const isShown = (session, home = process.env.RIG_SESSION_ID) => {
   return !/\/sessions\/[^/]+\/home(\/|$)/.test(workdir) && !(home && `${workdir}/`.includes(`/workdirs/${home}/`))
 }
 
-class View {
+export class View {
   constructor(t3, runtime) {
     this.t3 = t3
     this.runtime = runtime
@@ -57,6 +62,10 @@ class View {
     /** T3's projects and threads as its shell stream reports them. */
     this.projects = new Map()
     this.shells = new Map()
+    /** Project id → when a thread of it last went. */
+    this.removals = new Map()
+    /** The connection to T3 ended: what this knows of its projects is old. */
+    this.over = false
     this.busy = new Map()
     this.order = Date.now()
     /** Sessions whose cut turn T3 may still be asking for. */
@@ -124,7 +133,8 @@ class View {
         const { projectId } = this.shells.get(item.threadId) ?? {}
         if (!item.deleted) return id && void this.noteArchived(id, true)
         this.shells.delete(item.threadId)
-        if (id) void this.serial(id, () => this.threadDeleted(id, item.threadId, projectId))
+        if (projectId) this.removals.set(projectId, Date.now())
+        if (id) void this.threadDeleted(id, projectId).catch((error) => log('session', id, error.message))
       }
     }
   }
@@ -137,19 +147,21 @@ class View {
     return true
   }
 
-  async threadDeleted(id, thread, projectId) {
-    // Removing a project deletes its threads one by one and is about T3 only.
-    await sleep(3000)
+  /**
+   * Delete the session of a thread the user deleted. Removing a project deletes its
+   * threads too and is about T3 only, so in every doubt the session stays, hidden.
+   */
+  async threadDeleted(id, projectId) {
+    // At once: T3 may report the same removal twice.
     this.threads.delete(id)
-    if (projectId && !this.projects.has(projectId)) {
-      state.remove(id, 'thread')
-      state.write(id, 'hidden')
-      return log('the project of', id, 'was removed, the session stays')
-    }
+    state.remove(id, 'thread')
+    state.write(id, 'hidden')
+    const quiet = () => Date.now() - this.removals.get(projectId) >= SETTLE
+    while (projectId && !this.over && this.projects.has(projectId) && !quiet()) await sleep(Math.min(SETTLE, 1000))
+    if (!projectId || this.over || !this.projects.has(projectId)) return log('the thread of', id, 'went with its project, the session stays')
     const { status } = await api('DELETE', `/sessions/${id}`)
     log('deleted session', id, status)
     if (status < 300 || status === 404) state.forget(id)
-    else state.write(id, 'hidden')
   }
 
   /** Bring T3's threads in line with the sessions there are. */
@@ -348,8 +360,8 @@ const run = async (owner) => {
   }
   let runtime
   let timer
+  let view
   try {
-    let view
     runtime = await Runtime.open(process.env.RIG_RUNTIME_URL, process.env.RIG_RUNTIME_TOKEN, (method, params) => {
       if (method === '_rig/turn' && params.state === 'running') view.turnStarted(params.sessionId)
     })
@@ -366,6 +378,7 @@ const run = async (owner) => {
     await Promise.race([t3.closed, runtime.closed, view.failed])
   } finally {
     clearTimeout(timer)
+    if (view) view.over = true
     t3.close()
     runtime?.close()
   }

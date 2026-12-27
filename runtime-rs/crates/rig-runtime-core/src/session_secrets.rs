@@ -310,29 +310,15 @@ impl crate::sessions::SessionRegistry {
     }
 
     /// Keep `token` (its `jti` is `jti`) as the home token of the personal home
-    /// session `id`. Returns the updated record.
-    pub fn set_home_token(
-        &self,
-        id: &str,
-        token: &str,
-        jti: &str,
-    ) -> Result<Option<SessionRecord>, RigError> {
-        let Some(mut record) = self.store().get(id)? else {
-            return Ok(None);
-        };
-        record.home_token = Some(token.to_string());
-        record.home_token_jti = Some(jti.to_string());
-        self.store().upsert(&record)?;
-        Ok(Some(record))
+    /// session `id`. `false` when that session is gone.
+    pub fn set_home_token(&self, id: &str, token: &str, jti: &str) -> Result<bool, RigError> {
+        self.store().set_home_token(id, token, jti)
     }
 
     /// Note that somebody uses the personal home `id` now.
     pub fn mark_home_used(&self, id: &str) -> Result<(), RigError> {
-        let Some(mut record) = self.store().get(id)? else {
-            return Ok(());
-        };
-        record.home_used_at = Some(rig_core::core::time::now_rfc3339_millis());
-        self.store().upsert(&record)?;
+        self.store()
+            .set_home_used_at(id, &rig_core::core::time::now_rfc3339_millis())?;
         Ok(())
     }
 

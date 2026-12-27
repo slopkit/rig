@@ -753,6 +753,17 @@ impl TokenBags {
         })
     }
 
+    /// The ids of the live home tokens ([`Self::mint_delegate`]).
+    pub fn delegates(&self) -> Vec<String> {
+        let state = self.lock();
+        state
+            .records
+            .iter()
+            .filter(|(jti, record)| record.delegate_of.is_some() && !state.is_revoked(jti))
+            .map(|(jti, _)| jti.clone())
+            .collect()
+    }
+
     /// Mint the home token of a personal home whose owner is the
     /// owner id `owner` ([`Token::owner_id`]): `delegateOf: owner`, scopes
     /// `acp`, `session:create` and `upload`, the owner's `agents` claim, and

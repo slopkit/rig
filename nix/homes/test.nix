@@ -96,6 +96,7 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    import hashlib
     import json
     import shlex
 
@@ -179,6 +180,14 @@ pkgs.testers.runNixOSTest {
         for who, other in [("alice", "bob-1"), ("bob", "alice-1"), ("admin", "alice-1"), ("alice", "op-1")]:
             assert home(who, delete.replace("ID", ids[other])).strip() == "404", (who, other)
 
+    with subtest("nobody takes the name of the administrator's home"):
+        taken = "t3-" + hashlib.sha256(b"admin").hexdigest()[:12]
+        assert api("GET", f"/sessions/by-name/{taken}", ADMIN)["agent"] == "t3-env"
+        for name in [taken, "t3-0123456789ab"]:
+            code = api("POST", "/sessions", tokens["alice"], {"agent": "echo", "name": name}, status=True)
+            assert int(code) >= 400, (name, code)
+        runner.fail(f"curl -sf -H 'Authorization: Bearer {ADMIN}' http://127.0.0.1:7443/v1/sessions/by-name/t3-0123456789ab")
+
     with subtest("files belong to both sides"):
         disk = workdir("alice-1")
         owner = runner.succeed(f"stat -c %u {disk}").strip()
@@ -227,12 +236,16 @@ pkgs.testers.runNixOSTest {
             " -i /root/admin -p 2222 op-1@127.0.0.1 'grep -e idmapped -e /home/agent/sessions /proc/self/mountinfo'"
         )
 
-    with subtest("a revoked token takes the view with it"):
+    with subtest("a revoked token takes the view and the open connections with it"):
+        runner.succeed("(" + ssh("bob", "echo in > ~/sessions/bob-1/in; sleep 3000") + ") >/dev/null 2>&1 &")
+        runner.wait_until_succeeds("pgrep -f 'ssh .*/root/[b]ob '")
+        runner.wait_until_succeeds("ls /data/workdirs/*/in")
         jti = [t["id"] for t in api("GET", "/tokens", ADMIN)["tokens"] if t["label"] == "bob"][0]
         before = runner.succeed("grep -c ' /data/views/.*/bob-1 ' /proc/self/mountinfo").strip()
         assert before == "1", before
         api("DELETE", f"/tokens/{jti}", ADMIN)
         runner.wait_until_fails("grep -q ' /data/views/.*/bob-1 ' /proc/self/mountinfo", timeout=60)
+        runner.wait_until_fails("pgrep -f 'ssh .*/root/[b]ob '", timeout=20)
 
     with subtest("a restarted runtime starts with clean views"):
         runner.succeed("systemctl restart rig-runtime")
@@ -243,5 +256,23 @@ pkgs.testers.runNixOSTest {
     with subtest("and brings a used home's service back without a login"):
         runner.succeed("systemctl stop rig-runtime; find /data/sessions -path '*/home/started' -delete; systemctl start rig-runtime")
         runner.wait_until_succeeds("find /data/sessions -path '*/home/started' | grep -q .", timeout=180)
+
+    with subtest("nothing runs in a home that was stopped or deleted"):
+        rows = api("GET", "/sessions", ADMIN)["sessions"]
+        jti = [t["id"] for t in api("GET", "/tokens", ADMIN)["tokens"] if t["label"] == "alice"][0]
+        name = "t3-" + hashlib.sha256(jti.encode()).hexdigest()[:12]
+        alice = [row["id"] for row in rows if row["name"] == name][0]
+        uid = runner.succeed(f"stat -c %u /data/sessions/{alice}/home").strip()
+        runner.succeed(f"pgrep -u {uid}")
+        api("POST", f"/sessions/{alice}/stop", ADMIN)
+        runner.wait_until_fails(f"pgrep -u {uid}", timeout=60)
+        # Longer than the runtime takes to look after its homes again.
+        runner.sleep(15)
+        runner.fail(f"pgrep -u {uid}")
+        runner.wait_until_succeeds(ssh("alice", "pgrep -f lib/rig-t3/service.mjs"), timeout=120)
+        api("DELETE", f"/sessions/{alice}", ADMIN)
+        runner.wait_until_fails(f"pgrep -u {uid}", timeout=60)
+        runner.sleep(15)
+        runner.fail(f"pgrep -u {uid}")
   '';
 }

@@ -117,7 +117,9 @@ fn valid_name(name: &str) -> bool {
 /// The runner's artifact cache under `$RIG_DATA_DIR/cache/artifacts`.
 pub struct ArtifactCache {
     root: PathBuf,
-    /// One fill per version at a time; a second caller waits on the first.
+    /// One fill per source at a time, by the source's directory; other callers
+    /// wait for it. Fills side by side would each find room for one version
+    /// more than there is.
     fills: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -178,7 +180,7 @@ impl ArtifactCache {
     }
 
     /// Make version `version` of `source` present and answer where a home sees
-    /// it. A fill already running for the version is waited for.
+    /// it. A fill already running for the source is waited for.
     pub async fn ensure(
         &self,
         name: &str,
@@ -197,15 +199,20 @@ impl ArtifactCache {
         let dir = self.source_dir(name, source);
         let entry = dir.join(version);
         let guest = format!("{GUEST_DIR}/{name}/{version}");
+        // Only a finished copy is ever moved there.
+        if entry.is_dir() {
+            touch(&entry);
+            return Ok(guest);
+        }
         let gate = self
             .fills
             .lock()
             .expect("artifact fills")
-            .entry(entry.clone())
+            .entry(dir.clone())
             .or_default()
             .clone();
         let _fill = gate.lock().await;
-        // Only a finished copy is ever moved there.
+        // Another caller may have fetched it while this one waited.
         if !entry.is_dir() {
             self.make_source_dir(&dir)?;
             let in_use = executables_in_use();
@@ -714,6 +721,25 @@ mod tests {
             cache.source_dir("tool", &source),
             cache.source_dir("tool", &other)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fills_side_by_side_keep_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ArtifactCache::of(dir.path());
+        let (source, _) = release_server(None, Duration::from_millis(20)).await;
+        let source_dir = cache.source_dir("tool", &source);
+        let fills = (0..4 * MAX_VERSIONS).map(|patch| {
+            let (cache, source) = (cache.clone(), source.clone());
+            tokio::spawn(
+                async move { cache.ensure("tool", &source, &format!("1.0.{patch}")).await },
+            )
+        });
+        for fill in fills.collect::<Vec<_>>() {
+            fill.await.unwrap().unwrap();
+            assert!(versions(&source_dir).len() <= MAX_VERSIONS);
+        }
+        assert_eq!(versions(&source_dir).len(), MAX_VERSIONS);
     }
 
     #[tokio::test]
