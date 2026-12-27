@@ -12,7 +12,7 @@ You are running inside an **Agentfile** environment: capabilities arrive as orde
 
 1. Prefer tools and skills contributed by active layers over inventing parallel workflows.
 2. Never print or log secret values. Secrets are declared in SecretSpec and injected via scopes.
-3. MCP servers for each layer run as devenv processes; prefer them for forge/API work.
+3. Your harness starts each layer's MCP servers. When it offers their tools, prefer them for forge/API work.
 4. When a layer is missing for a task (e.g. need GitLab but only GitHub is stacked), say so and stop.
 
 ## Layout
