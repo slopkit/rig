@@ -8,6 +8,21 @@
 
 use std::path::Path;
 
+use crate::core::error::RigError;
+
+/// Read `path` as UTF-8 text, treating a missing file as empty: callers edit a
+/// user config that may not exist yet.
+pub(crate) fn read_text_or_empty(path: &Path) -> Result<String, RigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(RigError::new(format!(
+            "cannot read {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 /// Make `path` and every directory below it writable so it can be removed.
 ///
 /// Best effort: a path that cannot be described or listed is skipped, and the

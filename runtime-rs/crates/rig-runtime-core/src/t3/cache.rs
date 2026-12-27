@@ -660,7 +660,7 @@ mod tests {
         let platform = platform_key().unwrap();
         let name = format!("t3-{version}-{platform}.tar.gz");
         let body = archive(version);
-        let sum = listed.unwrap_or_else(|| hex::encode(Sha256::digest(&body)));
+        let sum = listed.unwrap_or_else(|| rig_core::core::digest::sha256_hex(&body));
         let sums = format!("{sum}  {name}\n{}  other.zip\n", "0".repeat(64));
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = hits.clone();

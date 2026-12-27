@@ -16,7 +16,7 @@ use crate::core::error::RigError;
 use crate::oci::archive::{read_archive_with, ReadArchive};
 use crate::oci::image::ImageConfig;
 use crate::oci::layer::HashingWriter;
-use crate::oci::manifest::{layer_store_path_info, ImageManifest, StorePathInfo};
+use crate::oci::manifest::{layer_store_path_info, parse_json, ImageManifest, StorePathInfo};
 use crate::oci::nar::tar_to_nar;
 use crate::registry::local_images::realized_store_path;
 use crate::registry::store_trust::StoreTarget;
@@ -98,10 +98,8 @@ fn import_into<R: Read>(
         },
         present,
     )?;
-    let card: ArtifactCard = serde_json::from_slice(&archive.card)
-        .map_err(|e| RigError::new(format!("the archive's card is invalid: {e}")))?;
-    let config: ImageConfig = serde_json::from_slice(&archive.config)
-        .map_err(|e| RigError::new(format!("the archive's image config is invalid: {e}")))?;
+    let card: ArtifactCard = parse_json(&archive.card, "the archive's card")?;
+    let config: ImageConfig = parse_json(&archive.config, "the archive's image config")?;
     let infos = manifest_infos(&archive.manifest);
     // The layers a partial archive left out are the receiver's: they must be
     // what this image names too.
@@ -111,16 +109,12 @@ fn import_into<R: Read>(
             .map(|info| (info.store_path.as_str(), info.nar_hash.as_str())),
     )?;
 
+    target.claim_untrusted(copied.iter().map(String::as_str), "import")?;
     install(
         staging,
         &infos,
         &format!("local?root={}", dest_store.display()),
         &copied,
-    )?;
-    target.record(
-        copied.iter().map(String::as_str),
-        crate::registry::store_trust::PathSource::Untrusted,
-        "import",
     )?;
     Ok(Imported {
         archive,
@@ -229,14 +223,10 @@ impl StoreInstaller {
 
     /// Copy everything decoded into the store; returns (copied, skipped).
     pub fn finish(self) -> Result<(Vec<String>, usize), RigError> {
-        let result =
-            install(&self.staging, &self.infos, &self.dest_url, &self.copied).and_then(|()| {
-                self.target.record(
-                    self.copied.iter().map(String::as_str),
-                    crate::registry::store_trust::PathSource::Untrusted,
-                    "upload",
-                )
-            });
+        let result = self
+            .target
+            .claim_untrusted(self.copied.iter().map(String::as_str), "upload")
+            .and_then(|()| install(&self.staging, &self.infos, &self.dest_url, &self.copied));
         let _ = fs::remove_dir_all(&self.staging);
         result.map(|_| (self.copied, self.skipped))
     }

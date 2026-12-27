@@ -107,7 +107,7 @@ impl BlobStore {
         let descriptor = Descriptor::of(media_type, bytes);
         let path = self.blob_path(&descriptor.digest);
         if !path.is_file() {
-            write_atomic(&path, |file| io::Write::write_all(file, bytes))?;
+            crate::core::atomic::write(&path, bytes)?;
         }
         Ok(descriptor)
     }
@@ -125,32 +125,41 @@ impl BlobStore {
             .join(format!("{base}.json"))
     }
 
-    /// The layer for one store path, encoding it only when no valid cached
-    /// blob exists. `source` is where the path's files are on disk.
-    pub fn layer(&self, store_path: &str, source: &Path) -> io::Result<EncodedLayer> {
-        let base = store_path_base(store_path)?.to_string();
-        let entry = self.path_entry(&base);
-        if let Ok(text) = fs::read_to_string(&entry) {
-            if let Ok(cached) = serde_json::from_str::<CachedLayer>(&text) {
-                let blob = self.blob_path(&cached.digest);
-                if fs::metadata(&blob).map(|m| m.len()).ok() == Some(cached.size) {
-                    return Ok(EncodedLayer {
-                        digest: cached.digest,
-                        size: cached.size,
-                        diff_id: cached.diff_id,
-                    });
-                }
-            }
+    /// A cached layer record, when its blob is still present at that size.
+    fn cached_layer(&self, entry: &Path) -> Option<EncodedLayer> {
+        let text = fs::read_to_string(entry).ok()?;
+        let cached = serde_json::from_str::<CachedLayer>(&text).ok()?;
+        let blob = self.blob_path(&cached.digest);
+        if fs::metadata(blob).map(|m| m.len()).ok() != Some(cached.size) {
+            return None;
         }
-        let encoded = self.put_layer(&base, |out| encode_store_path(source, store_path, out))?;
+        Some(EncodedLayer {
+            digest: cached.digest,
+            size: cached.size,
+            diff_id: cached.diff_id,
+        })
+    }
+
+    /// Record a layer under its cache entry.
+    fn write_cached(&self, entry: &Path, encoded: &EncodedLayer) -> io::Result<()> {
         let cached = CachedLayer {
             digest: encoded.digest.clone(),
             size: encoded.size,
             diff_id: encoded.diff_id.clone(),
         };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
+        crate::core::atomic::write(entry, serde_json::to_vec(&cached).expect("json"))
+    }
+
+    /// The layer for one store path, encoding it only when no valid cached
+    /// blob exists. `source` is where the path's files are on disk.
+    pub fn layer(&self, store_path: &str, source: &Path) -> io::Result<EncodedLayer> {
+        let base = store_path_base(store_path)?.to_string();
+        let entry = self.path_entry(&base);
+        if let Some(cached) = self.cached_layer(&entry) {
+            return Ok(cached);
+        }
+        let encoded = self.put_layer(&base, |out| encode_store_path(source, store_path, out))?;
+        self.write_cached(&entry, &encoded)?;
         Ok(encoded)
     }
 
@@ -171,30 +180,11 @@ impl BlobStore {
                 "{}.json",
                 sha256_digest(key.as_bytes()).trim_start_matches("sha256:")
             ));
-        if let Ok(text) = fs::read_to_string(&entry) {
-            if let Ok(cached) = serde_json::from_str::<CachedLayer>(&text) {
-                if fs::metadata(self.blob_path(&cached.digest))
-                    .map(|m| m.len())
-                    .ok()
-                    == Some(cached.size)
-                {
-                    return Ok(EncodedLayer {
-                        digest: cached.digest,
-                        size: cached.size,
-                        diff_id: cached.diff_id,
-                    });
-                }
-            }
+        if let Some(cached) = self.cached_layer(&entry) {
+            return Ok(cached);
         }
         let encoded = self.put_layer(label, encode)?;
-        let cached = CachedLayer {
-            digest: encoded.digest.clone(),
-            size: encoded.size,
-            diff_id: encoded.diff_id.clone(),
-        };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
+        self.write_cached(&entry, &encoded)?;
         Ok(encoded)
     }
 
@@ -226,25 +216,6 @@ impl BlobStore {
         fs::rename(&staging, &blob)?;
         Ok(encoded)
     }
-}
-
-fn write_atomic(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
-    let parent = path.parent().expect("blob path has a parent");
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        write(&mut file)?;
-        file.sync_all()?;
-    }
-    fs::rename(tmp, path)
 }
 
 /// Where a store path's files are: under `real_root` for a chroot store

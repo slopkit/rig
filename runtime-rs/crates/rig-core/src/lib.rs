@@ -12,3 +12,4 @@ pub mod oci;
 pub mod registry;
 pub mod runner;
 pub mod session;
+pub mod session_wire;

@@ -242,7 +242,7 @@ fn pick_by_workdir<'a>(
     sessions: &'a [crate::runtime::session::RuntimeSession],
     path: &std::path::Path,
 ) -> WorkdirPick<'a> {
-    use crate::runtime::session::WorkdirSpec;
+    use rig_core::session_wire::WorkdirSpec;
     let works_in = |session: &crate::runtime::session::RuntimeSession| {
         let guest = session
             .fs
@@ -346,7 +346,7 @@ mod tests {
         crate::runtime::session::RuntimeSession {
             id: id.into(),
             status: "unbound".into(),
-            workdir: Some(crate::runtime::session::WorkdirSpec::Host { path: path.into() }),
+            workdir: Some(rig_core::session_wire::WorkdirSpec::Host { path: path.into() }),
             created_at: Some(created_at.into()),
             ..Default::default()
         }
@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn shell_by_path_matches_a_host_bind() {
         let mut host = session("host", "idle", "/home/agent/workdir", "t");
-        host.workdir = Some(crate::runtime::session::WorkdirSpec::Host {
+        host.workdir = Some(rig_core::session_wire::WorkdirSpec::Host {
             path: "/home/dev/repo".into(),
         });
         let sessions = vec![host];

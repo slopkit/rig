@@ -319,7 +319,7 @@ pub fn store_path_base(store_path: &str) -> io::Result<&str> {
 
 /// `sha256:<hex>` of a byte slice.
 pub fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    format!("sha256:{}", crate::core::digest::sha256_hex(bytes))
 }
 
 /// `sha256:<hex>` of everything a reader yields.
@@ -335,7 +335,7 @@ pub fn sha256_reader<R: Read>(mut reader: R) -> io::Result<(String, u64)> {
         hasher.update(&buffer[..n]);
         size += n as u64;
     }
-    Ok((format!("sha256:{}", hex::encode(hasher.finalize())), size))
+    Ok((crate::core::digest::sha256_finalize(hasher), size))
 }
 
 /// A writer that hashes and counts what passes through it.
@@ -355,7 +355,7 @@ impl<W: Write> HashingWriter<W> {
     }
 
     pub(crate) fn finish(self) -> (W, String, u64) {
-        let digest = format!("sha256:{}", hex::encode(self.hasher.finalize()));
+        let digest = crate::core::digest::sha256_finalize(self.hasher);
         (self.inner, digest, self.size)
     }
 }

@@ -146,9 +146,7 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
 }
 
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|e| RigError::new(format!("services.json: {e}")))?;
-    write_home_file(home_dir, "services.json", format!("{json}\n").as_bytes())
+    write_home_json(home_dir, "services.json", file)
 }
 
 /// File the runtime keeps in the session home with the ACP conversation its
@@ -175,9 +173,14 @@ pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
 }
 
 pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))?;
-    write_home_file(home_dir, ACP_SESSION_FILE, format!("{json}\n").as_bytes())
+    write_home_json(home_dir, ACP_SESSION_FILE, file)
+}
+
+/// Write `value` as pretty JSON plus a newline to `name` in the session home.
+fn write_home_json<T: Serialize>(home_dir: &str, name: &str, value: &T) -> Result<(), RigError> {
+    let json =
+        serde_json::to_string_pretty(value).map_err(|e| RigError::new(format!("{name}: {e}")))?;
+    write_home_file(home_dir, name, format!("{json}\n").as_bytes())
 }
 
 /// Replace `name` in the session home by descriptor: never through a link the
@@ -537,6 +540,7 @@ async fn start_each(
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     for (name, service) in &bound.services {
         let env = service_env(session, &opts.env, service);
+        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
@@ -546,6 +550,12 @@ async fn start_each(
             env: env.into_iter().collect(),
             raw: false,
         })?;
+        let mcp_servers = if is_acp {
+            let harness_env = guard.env.iter().cloned().collect();
+            crate::session_mcp::acp_mcp_servers(&fs.home_dir, &harness_env)
+        } else {
+            Vec::new()
+        };
         let session_ns = guard.session_ns(&session.id);
         let net_session = guard.net_session(&session.id);
         let no_workspace_env = guard.privileged;
@@ -599,7 +609,6 @@ async fn start_each(
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
 
         // Non-ACP: stdout is a plain process stream.
         if !is_acp {
@@ -706,6 +715,7 @@ async fn start_each(
                 stdout,
                 opts.acp_handshake_timeout_ms,
                 &guest_workdir,
+                &mcp_servers,
                 resume.as_deref(),
             )
             .await?;

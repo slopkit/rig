@@ -19,9 +19,6 @@
       env = {
         GITLAB_API_URL = "https://gitlab.com/api/v4";
       };
-      # Node on a shared libssl: the secretGuard exec/stdio and SSL_write wrap
-      # already carries the fake env to the network, so this server needs no
-      # `agent.layers."secret-guard".privileged` entry.
     };
 
     secrets = {

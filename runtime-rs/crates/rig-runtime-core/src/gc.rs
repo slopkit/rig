@@ -300,6 +300,16 @@ impl SessionRegistry {
                                 &self.data_dir.join("store"),
                                 &doomed,
                             );
+                        // Still under the store lock: no install runs.
+                        let store = rig_core::registry::store_trust::StoreTarget::chroot(
+                            &self.data_dir.join("store"),
+                        );
+                        if let Err(err) = store.forget_absent() {
+                            runtime_log(format!(
+                                "gc: cannot forget who installed the deleted paths: {}",
+                                err.message
+                            ));
+                        }
                     }
                     None => runtime_log(
                         "gc: store GC skipped: cannot compute the store closure of referenced roots; \
@@ -449,8 +459,7 @@ impl SessionRegistry {
                 Ok(Some(fresh)) if crate::lifecycle::is_expired(&fresh, now) => fresh,
                 _ => continue,
             };
-            if crate::session_processes::session_has_processes(id)
-                || crate::session_services::session_has_agent_process(id)
+            if crate::session_services::session_has_agent_process(id)
                 || crate::harness_runner::turn_in_flight(id)
             {
                 continue;
@@ -584,7 +593,7 @@ impl SessionRegistry {
             // worker that would stall /healthz for minutes. GC removes it
             // from a blocking thread.
         }
-        if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
+        if let Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
                 remove_contained(
                     &self.data_dir.join("workdirs").join(name),
@@ -602,9 +611,9 @@ impl SessionRegistry {
 pub(crate) fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
     let fs = record.fs.as_ref()?;
     let owned = match &record.workdir {
-        Some(crate::schemas::WorkdirSpec::Clone { .. }) => true,
-        Some(crate::schemas::WorkdirSpec::Persistent { name }) => name == &record.id,
-        Some(crate::schemas::WorkdirSpec::Host { .. }) | None => false,
+        Some(rig_core::session_wire::WorkdirSpec::Clone { .. }) => true,
+        Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) => name == &record.id,
+        Some(rig_core::session_wire::WorkdirSpec::Host { .. }) | None => false,
     };
     if owned || fs.workdir_host_path.is_empty() {
         return None;
@@ -762,13 +771,6 @@ fn is_store_name(name: &str) -> bool {
     !name.starts_with('.') && !name.ends_with(".lock")
 }
 
-/// Seconds since the epoch of an RFC 3339 timestamp.
-fn rfc3339_secs(text: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|time| time.timestamp())
-}
-
 /// The latest time the record shows the session working: created, last
 /// active or stopped; now for one that is running.
 fn session_pin_secs(record: &SessionRecord) -> i64 {
@@ -790,7 +792,7 @@ fn session_pin_secs(record: &SessionRecord) -> i64 {
     ]
     .into_iter()
     .flatten()
-    .filter_map(rfc3339_secs)
+    .filter_map(|text| crate::lifecycle::parse_time(text).map(|time| time.timestamp()))
     .max()
     .unwrap_or(i64::MAX)
 }
@@ -1977,7 +1979,7 @@ mod tests {
         let mut fs = fs_for(&workdir.to_string_lossy(), "");
         fs.home_dir = session.join("home").to_string_lossy().into_owned();
         let mut record = record(id, status, Some(&at), Some(fs));
-        record.workdir = Some(crate::schemas::WorkdirSpec::Persistent { name: id.into() });
+        record.workdir = Some(rig_core::session_wire::WorkdirSpec::Persistent { name: id.into() });
         record.created_at = at.clone();
         record.last_active_at = Some(at.clone());
         record.lifecycle = Some(crate::session::SessionLifecycle {
