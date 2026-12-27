@@ -255,7 +255,7 @@ pub(super) fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &Sessio
         }),
     );
     // Git runs on the workdir by path; a home mapping's is the home's to
-    // change, and T3 shows its own worktree's status.
+    // change, and the home shows its own status.
     if fs.is_home_mapped() {
         return;
     }

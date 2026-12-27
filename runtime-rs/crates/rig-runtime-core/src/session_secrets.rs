@@ -314,21 +314,22 @@ impl crate::sessions::SessionRegistry {
         self.refresh_bag(id, &bag.jti, &bag.values)
     }
 
-    /// Keep `token` (its `jti` is `jti`) as the home token of `t3-env`
-    /// session `id`. Returns the updated record.
-    pub fn set_home_token(
-        &self,
-        id: &str,
-        token: &str,
-        jti: &str,
-    ) -> Result<Option<SessionRecord>, RigError> {
-        let Some(mut record) = self.store().get(id)? else {
-            return Ok(None);
-        };
-        record.home_token = Some(token.to_string());
-        record.home_token_jti = Some(jti.to_string());
-        self.store().upsert(&record)?;
-        Ok(Some(record))
+    /// Keep `token` (its `jti` is `jti`) as the home token of the personal home
+    /// session `id`. `false` when that session is gone.
+    pub fn set_home_token(&self, id: &str, token: &str, jti: &str) -> Result<bool, RigError> {
+        self.store().set_home_token(id, token, jti)
+    }
+
+    /// The ids of the home tokens that homes hold.
+    pub fn held_home_tokens(&self) -> Result<std::collections::HashSet<String>, RigError> {
+        self.store().held_home_tokens()
+    }
+
+    /// Note that somebody uses the personal home `id` now.
+    pub fn mark_home_used(&self, id: &str) -> Result<(), RigError> {
+        self.store()
+            .set_home_used_at(id, &rig_core::core::time::now_rfc3339_millis())?;
+        Ok(())
     }
 
     /// Give a session that no token owns yet the bag of the token that just
@@ -430,16 +431,29 @@ impl crate::sessions::SessionRegistry {
     /// Hand every session token `from` owns to token `to` (a replacement,
     /// `POST /v1/tokens` with `replaces`): ownership over ACP, shells and
     /// reseal follow `token_jti`. The stored bag stays until a request with
-    /// `to` reseals it. Returns the ids moved.
-    pub fn transfer_token_sessions(&self, from: &str, to: &str) -> Result<Vec<String>, RigError> {
+    /// `to` reseals it. A home gets the name `to` finds it by. Returns the ids
+    /// moved.
+    pub async fn transfer_token_sessions(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>, RigError> {
         let mut moved = Vec::new();
-        for mut record in self.store().list()? {
-            if record.token_jti.as_deref() != Some(from) {
+        for id in self.sessions_of_token(from)? {
+            // Whoever starts the session writes the record they read before.
+            let runtime = self.runtime_lock(&id);
+            let _runtime = runtime.lock().await;
+            let Some(mut record) = self.store().get(&id)? else {
                 continue;
-            }
+            };
             record.token_jti = Some(to.to_string());
+            if let Some(name) = self.homes().renamed(&record, from, to) {
+                if self.store().get_by_name(&name)?.is_none() {
+                    record.name = Some(name);
+                }
+            }
             self.store().upsert(&record)?;
-            moved.push(record.id);
+            moved.push(id);
         }
         crate::workdir_claims::transfer(
             self.data_dir(),
@@ -1002,8 +1016,8 @@ mod tests {
         assert_eq!(record.secret_env()["GITLAB_TOKEN"], "from-create");
     }
 
-    #[test]
-    fn a_replacement_token_takes_over_the_sessions_and_their_bag() {
+    #[tokio::test]
+    async fn a_replacement_token_takes_over_the_sessions_and_their_bag() {
         let (_dir, registry) = registry();
         let mut mine = spec_with_bag(&[("A", "1")]);
         let mine = registry.begin_create(&mut mine).unwrap().id;
@@ -1012,7 +1026,7 @@ mod tests {
         let other = registry.begin_create(&mut other).unwrap().id;
 
         assert_eq!(
-            registry.transfer_token_sessions("j1", "j2").unwrap(),
+            registry.transfer_token_sessions("j1", "j2").await.unwrap(),
             vec![mine.clone()]
         );
         assert!(registry.sessions_of_token("j1").unwrap().is_empty());
@@ -1030,5 +1044,30 @@ mod tests {
         let next: BTreeMap<String, String> = BTreeMap::new();
         assert!(!registry.refresh_bag(&mine, "j1", &next).unwrap());
         assert!(registry.refresh_bag(&mine, "j2", &next).unwrap());
+    }
+
+    /// The next login with the new token looks for its home by that name.
+    #[tokio::test]
+    async fn a_replacement_token_finds_the_home_of_the_old_one() {
+        use crate::homes::{home_name, HomeLogins};
+        let (_dir, registry) = registry();
+        registry.set_homes(HomeLogins::parse("desk=desk-env").unwrap());
+        let create = |name: &str, agent: &str, jti: &str| {
+            let mut spec = spec_with_bag(&[]);
+            spec.name = Some(name.into());
+            spec.agent = agent.into();
+            spec.bag.as_mut().unwrap().jti = jti.into();
+            registry.begin_home(&mut spec).unwrap().id
+        };
+        let home = create(&home_name("desk", "j1"), "desk-env", "j1");
+        let named = create("mine", "desk-env", "j1");
+        let name = |id: &str| registry.get(id).unwrap().unwrap().name.unwrap();
+        registry.transfer_token_sessions("j1", "j2").await.unwrap();
+        assert_eq!(name(&home), home_name("desk", "j2"));
+        assert_eq!(name(&named), "mine");
+        // One that is there already keeps its name.
+        create(&home_name("desk", "j3"), "desk-env", "j3");
+        registry.transfer_token_sessions("j2", "j3").await.unwrap();
+        assert_eq!(name(&home), home_name("desk", "j2"));
     }
 }

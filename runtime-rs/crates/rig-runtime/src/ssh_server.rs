@@ -17,27 +17,26 @@
 //! - `direct-tcpip` connects to a loopback port of the addressed session: its
 //!   own network's on a root runtime, and on a runtime that shares its
 //!   network with sessions only a port the session's processes listen on.
-//! - The username `t3` addresses the caller's `t3-env` home session
-//!   ([`rig_runtime_core::t3`]), created on the first login. An exec there
-//!   that carries T3's launcher script fills the runner's T3 server cache
-//!   first ([`rig_runtime_core::t3::cache`]).
+//! - A username the operator mapped (`RIG_HOME_LOGINS`) addresses the caller's
+//!   personal home ([`rig_runtime_core::homes`]), created on the first login.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::http::{header, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::Router;
 use futures_util::future::BoxFuture;
+use rig_runtime_core::homes;
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
-use rig_runtime_core::t3;
 use rig_runtime_core::tokens::{scope, Token};
-use russh::server::{Auth, Handler, Msg, Server, Session};
+use russh::server::{Auth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelWriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
+use crate::cut_stream::{CutStream, Cutter};
 use crate::session_listeners;
 use crate::ws::{self, PtyProcess};
 use crate::AppState;
@@ -47,10 +46,6 @@ pub(crate) const API_SUBSYSTEM: &str = "rig-api";
 
 /// Usernames that address the runner rather than a session.
 const RUNNER_USERS: [&str; 2] = ["", "rig"];
-
-/// How long a T3 server cache fill may hold an exec channel. The launcher
-/// allows 900 s for an archive launch.
-const T3_FILL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a channel waits for a `creating` session to settle.
 const SETTLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
@@ -71,10 +66,6 @@ pub(crate) struct Options {
     shell: String,
     agents: AgentLookup,
     serves: ServesLookup,
-    /// The agent a `t3` login's home session runs: `RIG_T3_AGENT`, else
-    /// `t3-env`. Resolved by name, not through the ACP catalog, which leaves
-    /// it out of the editor's model picker.
-    home_agent: String,
 }
 
 impl Options {
@@ -83,10 +74,6 @@ impl Options {
             shell: ws::session_shell(),
             agents: Arc::new(|state, name| Box::pin(async move { catalog_agent(&state, &name) })),
             serves: Arc::new(session_listeners::session_serves),
-            home_agent: rig_core::core::env::var("RIG_T3_AGENT")
-                .ok()
-                .filter(|agent| !agent.is_empty())
-                .unwrap_or_else(|| t3::AGENT.to_string()),
         }
     }
 }
@@ -141,15 +128,37 @@ async fn serve_on(
         nodelay: true,
         ..Default::default()
     };
-    let mut server = RigSsh {
+    let config = Arc::new(config);
+    let server = RigSsh {
         state,
         app,
         options: Arc::new(options),
     };
-    server
-        .run_on_socket(Arc::new(config), &listener)
-        .await
-        .map_err(|e| e.to_string())
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _peer)) => stream,
+            Err(err) => {
+                // One connection's trouble, or no descriptors left for now.
+                tracing::warn!("ssh: cannot accept a connection: {err}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let (config, server) = (config.clone(), server.clone());
+        tokio::spawn(async move {
+            let _ = stream.set_nodelay(true);
+            let (stream, cutter) = CutStream::new(stream);
+            // An error is the client's: a scanner, or one that hung up.
+            match russh::server::run_stream(config, stream, server.connection(cutter)).await {
+                Ok(session) => {
+                    if let Err(err) = session.await {
+                        tracing::debug!("ssh connection ended: {err}");
+                    }
+                }
+                Err(err) => tracing::debug!("ssh connection refused: {err}"),
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -159,18 +168,20 @@ struct RigSsh {
     options: Arc<Options>,
 }
 
-impl Server for RigSsh {
-    type Handler = Connection;
-
-    fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Connection {
+impl RigSsh {
+    fn connection(&self, cutter: Cutter) -> Connection {
         Connection {
             state: self.state.clone(),
             app: self.app.clone(),
             options: self.options.clone(),
-            token: None,
+            login: None,
+            cutter: Some(cutter),
+            _guard: None,
             user: String::new(),
-            channels: HashMap::new(),
-            minted: Vec::new(),
+            channels: Arc::default(),
+            minted: Arc::default(),
+            ended: watch::channel(false).0,
+            _home: None,
         }
     }
 }
@@ -195,26 +206,119 @@ struct Connection {
     app: Router,
     options: Arc<Options>,
     /// What the client logged in as.
-    token: Option<Token>,
+    login: Option<Login>,
+    /// Ends the connection whatever the client does.
+    cutter: Option<Cutter>,
+    /// Does that when the login no longer holds.
+    _guard: Option<AbortOnDrop>,
     /// The username it logged in with: the session or agent it addresses.
     user: String,
-    channels: HashMap<ChannelId, Pending>,
+    channels: Arc<Mutex<HashMap<ChannelId, Pending>>>,
     /// In-memory tokens handed to this connection's API channels.
-    minted: Vec<String>,
+    minted: Arc<Mutex<Vec<String>>>,
+    /// `true` once the login no longer holds: the connection's channels end.
+    ended: watch::Sender<bool>,
+    /// Keeps the home this connection logged in to in use.
+    _home: Option<crate::home_service::Connected>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        for secret in &self.minted {
-            self.state.tokens.revoke(secret);
-        }
+        revoke_minted(&self.state, &self.minted);
     }
 }
 
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Settles once the login no longer holds, and never when the client just left.
+async fn revoked(ended: &watch::Receiver<bool>) {
+    if ended.clone().wait_for(|ended| *ended).await.is_err() {
+        std::future::pending().await
+    }
+}
+
+/// Copy between a channel and `other` until both are done or the login no longer
+/// holds. The connection waits for whoever holds a full channel, so nothing else
+/// may hold this one.
+async fn carry<S>(channel: Channel<Msg>, mut other: S, ended: watch::Receiver<bool>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut channel = channel.into_stream();
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut channel, &mut other) => {}
+        () = revoked(&ended) => {}
+    }
+}
+
+fn revoke_minted(state: &AppState, minted: &Mutex<Vec<String>>) {
+    for secret in locked(minted).drain(..) {
+        state.tokens.revoke(&secret);
+    }
+}
+
+/// A key and the token it logged in as.
+#[derive(Clone)]
+struct Login {
+    key: String,
+    token: Token,
+}
+
+impl Login {
+    /// What `key` logs in as now.
+    fn of(state: &AppState, key: &russh::keys::PublicKey) -> Option<Self> {
+        let key = key.to_openssh().ok()?;
+        let token = state.tokens.ssh_key_token(&key)?;
+        Some(Self { key, token })
+    }
+
+    /// The token as it is now. `None` once it was revoked or replaced, has
+    /// expired or lost the key.
+    fn current(&self, state: &AppState) -> Option<Token> {
+        let who = |token: &Token| {
+            (
+                token.jti.clone(),
+                token.opaque_id.clone(),
+                token.session_id.clone(),
+            )
+        };
+        state
+            .tokens
+            .ssh_key_token(&self.key)
+            .filter(|token| who(token) == who(&self.token))
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How often a connection checks its login without being told to: a token
+/// expires on its own.
+const RECHECK: Duration = Duration::from_secs(30);
+/// What a `rig-api` channel holds of either direction.
+const API_BUFFER: usize = 64 * 1024;
+/// How long a client that is told to leave may take.
+const LEAVE: Duration = Duration::from_secs(2);
+
+static TOKENS_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Have every connection check its login now: a token was revoked or replaced.
+pub(crate) fn recheck_logins() {
+    TOKENS_CHANGED.notify_waiters();
+}
+
 impl Connection {
-    fn known(&self, key: &russh::keys::PublicKey) -> Option<Token> {
-        let line = key.to_openssh().ok()?;
-        self.state.tokens.ssh_key_token(&line)
+    /// The token of this connection, looked up again: a channel opened after a
+    /// revocation gets nothing, even before the connection ends.
+    fn token(&self) -> Option<Token> {
+        self.login.as_ref()?.current(&self.state)
     }
 
     /// Start `mode` on channel `id` in the background: finding (or creating)
@@ -226,7 +330,8 @@ impl Connection {
         mode: Mode,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let (Some(token), Some(pending)) = (self.token.clone(), self.channels.remove(&id)) else {
+        let (Some(token), Some(pending)) = (self.token(), locked(&self.channels).remove(&id))
+        else {
             session.channel_failure(id)?;
             return Ok(());
         };
@@ -235,6 +340,8 @@ impl Connection {
             state: self.state.clone(),
             options: self.options.clone(),
             token,
+            login: self.login.clone(),
+            ended: self.ended.subscribe(),
             user: self.user.clone(),
             mode,
             terminal: pending.terminal,
@@ -257,10 +364,7 @@ impl Connection {
         if RUNNER_USERS.contains(&self.user.as_str()) {
             return fallback;
         }
-        let Some(name) = target(&self.user, token) else {
-            return fallback;
-        };
-        match addressed(&self.state, &name) {
+        match reached(&self.state, &self.user, token) {
             Ok(Some(session)) if admin => Forward::Session {
                 session: Box::new(session),
                 served_only: false,
@@ -293,14 +397,33 @@ enum Forward {
     Refused,
 }
 
-/// The session name `user` addresses for `token`: the user itself, or for
-/// `t3` the token's home ([`t3::home_name`]). `None` when a `t3` login has
-/// no home (a session-bound token).
-fn target(user: &str, token: &Token) -> Option<String> {
-    if user != t3::LOGIN_USER {
+/// The session name `user` addresses for `token`: the user itself, or for a
+/// home login ([`homes::HomeLogins`]) the token's home. `None` when such a
+/// login has no home (a session-bound token).
+fn target(state: &AppState, user: &str, token: &Token) -> Option<String> {
+    if state.registry.homes().agent(user).is_none() {
         return Some(user.to_string());
     }
-    token.owner_id().map(|owner| t3::home_name(&owner))
+    token.owner_id().map(|owner| homes::home_name(user, &owner))
+}
+
+/// The session `user` addresses for `token`: the one it names, or for a home
+/// login the token's own home and nothing else that has its name.
+fn reached(state: &AppState, user: &str, token: &Token) -> Result<Option<SessionRecord>, String> {
+    let Some(name) = target(state, user, token) else {
+        return Ok(None);
+    };
+    let session = addressed(state, &name)?;
+    let homes = state.registry.homes();
+    match session {
+        Some(session) if homes.agent(user).is_some() && !homes.owns(token, &session) => {
+            Err(format!(
+                "session {name} is not a {user} home of this key's token; ask who runs this \
+                 runner to rename or delete it"
+            ))
+        }
+        session => Ok(session),
+    }
 }
 
 /// The session `user` names, by id or name. One that has no agent yet
@@ -321,7 +444,7 @@ impl Handler for Connection {
         _user: &str,
         key: &russh::keys::PublicKey,
     ) -> Result<Auth, Self::Error> {
-        Ok(match self.known(key) {
+        Ok(match Login::of(&self.state, key) {
             Some(_) => Auth::Accept,
             None => Auth::reject(),
         })
@@ -334,12 +457,56 @@ impl Handler for Connection {
     ) -> Result<Auth, Self::Error> {
         // Ownership of the key is proven by now; look it up again in case the
         // token was revoked between the offer and the signature.
-        self.token = self.known(key);
+        self.login = Login::of(&self.state, key);
         self.user = user.to_string();
-        Ok(match self.token {
+        self._home = self
+            .login
+            .as_ref()
+            .map(|login| &login.token)
+            .filter(|_| self.state.registry.homes().agent(user).is_some())
+            .and_then(|token| target(&self.state, user, token))
+            .map(|home| crate::home_service::connected(&self.state, home));
+        Ok(match self.login {
             Some(_) => Auth::Accept,
             None => Auth::reject(),
         })
+    }
+
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        let Some(login) = self.login.clone() else {
+            return Ok(());
+        };
+        let (state, handle) = (self.state.clone(), session.handle());
+        let (minted, ended) = (self.minted.clone(), self.ended.clone());
+        let channels = self.channels.clone();
+        let cutter = self.cutter.take();
+        self._guard = Some(AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let changed = TOKENS_CHANGED.notified();
+                if login.current(&state).is_none() {
+                    let why = "the key's token was revoked, replaced or has expired";
+                    revoke_minted(&state, &minted);
+                    // Every channel goes: the connection waits for one that is
+                    // full, and then neither leaves nor notices the cut.
+                    let _ = ended.send_replace(true);
+                    locked(&channels).clear();
+                    // The client may ignore this, or never let it be sent.
+                    let reason = russh::Disconnect::ByApplication;
+                    let leave = handle.disconnect(reason, why.to_string(), "en".to_string());
+                    let _ = tokio::time::timeout(LEAVE, leave).await;
+                    tokio::time::sleep(LEAVE).await;
+                    if let Some(cutter) = cutter {
+                        cutter.cut();
+                    }
+                    return;
+                }
+                tokio::select! {
+                    () = changed => {}
+                    () = tokio::time::sleep(RECHECK) => {}
+                }
+            }
+        })));
+        Ok(())
     }
 
     async fn channel_open_session(
@@ -347,7 +514,10 @@ impl Handler for Connection {
         channel: Channel<Msg>,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        self.channels.insert(
+        if self.token().is_none() {
+            return Ok(false);
+        }
+        locked(&self.channels).insert(
             channel.id(),
             Pending {
                 channel,
@@ -363,7 +533,7 @@ impl Handler for Connection {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.channels.remove(&channel);
+        locked(&self.channels).remove(&channel);
         Ok(())
     }
 
@@ -379,7 +549,7 @@ impl Handler for Connection {
         _modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        match self.channels.get_mut(&channel) {
+        match locked(&self.channels).get_mut(&channel) {
             Some(pending) => {
                 pending.terminal = Some(Terminal {
                     term: term.to_string(),
@@ -403,7 +573,7 @@ impl Handler for Connection {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let locale = variable_name == "LANG" || variable_name.starts_with("LC_");
-        match self.channels.get_mut(&channel) {
+        match locked(&self.channels).get_mut(&channel) {
             Some(pending) if locale => {
                 pending
                     .env
@@ -421,22 +591,25 @@ impl Handler for Connection {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let (Some(token), true) = (self.token.clone(), name == API_SUBSYSTEM) else {
+        let (Some(token), true) = (self.token(), name == API_SUBSYSTEM) else {
             session.channel_failure(id)?;
             return Ok(());
         };
-        let Some(pending) = self.channels.remove(&id) else {
+        let Some(pending) = locked(&self.channels).remove(&id) else {
             session.channel_failure(id)?;
             return Ok(());
         };
         // The whole grant: a JWT's `agents` and the sessions it owns hold over
         // the API exactly as over its own bearer.
         let minted = self.state.tokens.mint_grant(&token);
-        self.minted.push(minted.token.clone());
+        locked(&self.minted).push(minted.token.clone());
         session.channel_success(id)?;
         let app = with_bearer(self.app.clone(), &minted.token);
+        // A request's handler may keep its end for as long as it likes.
+        let (near, far) = tokio::io::duplex(API_BUFFER);
+        tokio::spawn(carry(pending.channel, far, self.ended.subscribe()));
         tokio::spawn(async move {
-            let io = hyper_util::rt::TokioIo::new(pending.channel.into_stream());
+            let io = hyper_util::rt::TokioIo::new(near);
             let service = hyper_util::service::TowerToHyperService::new(app);
             if let Err(err) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -476,7 +649,7 @@ impl Handler for Connection {
         _originator_port: u32,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        let Some(token) = self.token.clone() else {
+        let Some(token) = self.token() else {
             return Ok(false);
         };
         let (Some(ip), Ok(port)) = (loopback(host_to_connect), u16::try_from(port_to_connect))
@@ -532,17 +705,14 @@ impl Handler for Connection {
             Duration::from_secs(10),
         )
         .await;
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(stream) => stream,
             Err(err) => {
                 tracing::info!("ssh: forward to {host_to_connect}:{port_to_connect} failed: {err}");
                 return Ok(false);
             }
         };
-        tokio::spawn(async move {
-            let mut channel = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
-        });
+        tokio::spawn(carry(channel, stream, self.ended.subscribe()));
         Ok(true)
     }
 }
@@ -625,23 +795,60 @@ struct Job {
     state: AppState,
     options: Arc<Options>,
     token: Token,
+    login: Option<Login>,
+    /// Turns `true` when the login no longer holds.
+    ended: watch::Receiver<bool>,
     user: String,
     mode: Mode,
     terminal: Option<Terminal>,
     env: Vec<(String, String)>,
 }
 
-type Writer = ChannelWriteHalf<Msg>;
+/// The client's end of a channel that runs something.
+struct Writer {
+    channel: ChannelWriteHalf<Msg>,
+    ended: watch::Receiver<bool>,
+}
+
+impl Writer {
+    /// Write to stream `stream` (0 data, 1 stderr), as fast as the client reads.
+    /// `false` when nobody will: the login no longer holds, or the client left.
+    async fn send(&self, stream: u32, data: &[u8]) -> bool {
+        let write = async {
+            match stream {
+                0 => self.channel.data(data).await,
+                ext => self.channel.extended_data(ext, data).await,
+            }
+        };
+        let mut ended = self.ended.clone();
+        tokio::select! {
+            sent = write => sent.is_ok(),
+            // Ends also with the connection, which wakes no writer.
+            _ = ended.wait_for(|ended| *ended) => false,
+        }
+    }
+}
 
 impl Job {
     async fn run(self, channel: Channel<Msg>) {
         let (mut read, write) = channel.split();
+        let write = Writer {
+            channel: write,
+            ended: self.ended.clone(),
+        };
         // Drain the channel from the start: the connection stalls while one
         // channel's queue is full, and a client may send its whole stdin
         // before the session is ready.
         let (input_tx, mut input) = mpsc::unbounded_channel::<Input>();
+        let ended = self.ended.clone();
         let forward = tokio::spawn(async move {
-            while let Some(message) = read.wait().await {
+            loop {
+                // A login that ended closes the input, which ends the command.
+                let message = tokio::select! {
+                    message = read.wait() => message,
+                    () = revoked(&ended) => None,
+                };
+                let Some(message) = message else { break };
                 let item = match message {
                     ChannelMsg::Data { data } => Input::Data(data.to_vec()),
                     ChannelMsg::Eof => Input::Eof,
@@ -658,17 +865,30 @@ impl Job {
                 }
             }
         });
-        let code = match self.prepare(&write).await {
+        let prepared = match self.prepare(&write).await {
+            // Preparing can take minutes.
+            Ok(session) => self.still_valid().map(|()| session),
+            refused => refused,
+        };
+        let code = match prepared {
             Ok(session) => self.execute(&session, &write, &mut input).await,
             Err(refusal) => {
                 self.stderr(&write, &refusal.message).await;
                 refusal.code
             }
         };
-        let _ = write.exit_status(code).await;
-        let _ = write.eof().await;
-        let _ = write.close().await;
+        let _ = write.channel.exit_status(code).await;
+        let _ = write.channel.eof().await;
+        let _ = write.channel.close().await;
         forward.abort();
+    }
+
+    /// Refuse to go on for a token that was revoked meanwhile.
+    fn still_valid(&self) -> Result<(), Refusal> {
+        match self.login.as_ref().and_then(|l| l.current(&self.state)) {
+            Some(_) => Ok(()),
+            None => Err(Refusal::failed("this key's token is no longer valid")),
+        }
     }
 
     /// Text for the client's stderr; a terminal needs carriage returns.
@@ -678,7 +898,7 @@ impl Job {
         } else {
             text.to_string()
         };
-        let _ = write.extended_data(1, text.as_bytes()).await;
+        write.send(1, text.as_bytes()).await;
     }
 
     async fn progress(&self, write: &Writer, line: &str) {
@@ -691,8 +911,8 @@ impl Job {
         if RUNNER_USERS.contains(&self.user.as_str()) {
             return Err(Refusal::usage(None));
         }
-        if self.user == t3::LOGIN_USER {
-            return self.home(write).await;
+        if let Some(agent) = self.state.registry.homes().agent(&self.user) {
+            return self.home(agent.to_string(), write).await;
         }
         match addressed(&self.state, &self.user).map_err(Refusal::failed)? {
             Some(session) => {
@@ -719,45 +939,59 @@ impl Job {
         }
     }
 
-    /// The caller's `t3-env` home session (`t3-<owner>`), created as an
-    /// agent login creates its session when it does not exist yet.
-    async fn home(&self, write: &Writer) -> Result<SessionRecord, Refusal> {
+    /// The caller's home behind the login name, running `agent`: created as an
+    /// agent login creates its session when it does not exist yet, and started
+    /// over when its agent has a new image and nothing runs in it.
+    async fn home(&self, agent: String, write: &Writer) -> Result<SessionRecord, Refusal> {
         let Some(owner) = self.token.owner_id() else {
             return Err(Refusal::failed(
                 "permission denied: this key's token is bound to one session and cannot own \
-                 a T3 home; bind the key to a runner token (`rig runner add`)",
+                 a home; bind the key to a runner token (`rig runner add`)",
             ));
         };
-        let agent = self.options.home_agent.clone();
-        if !self.token.admits_agent(t3::AGENT) || !self.token.admits_agent(&agent) {
+        if !self.token.admits_agent(&agent) {
             return Err(Refusal::failed(format!(
-                "permission denied: this token's `agents` claim does not name {}, so it \
-                 cannot open a T3 home",
-                t3::AGENT
+                "permission denied: this token's `agents` claim does not name {agent}, so it \
+                 cannot open a {} home",
+                self.user
             )));
         }
-        let name = t3::home_name(&owner);
-        match addressed(&self.state, &name).map_err(Refusal::failed)? {
-            Some(session) => {
-                self.authorize(&session)?;
-                if let Err(err) =
-                    self.state
-                        .registry
-                        .reseal_from(&self.state.tokens, &self.token, &session.id)
-                {
-                    tracing::warn!(
-                        "session {}: cannot reseal its token bag: {}",
-                        session.id,
-                        err.message
-                    );
+        let name = homes::home_name(&self.user, &owner);
+        let session =
+            match reached(&self.state, &self.user, &self.token).map_err(Refusal::failed)? {
+                Some(session) => {
+                    self.authorize(&session)?;
+                    if let Err(err) = self.state.registry.reseal_from(
+                        &self.state.tokens,
+                        &self.token,
+                        &session.id,
+                    ) {
+                        tracing::warn!(
+                            "session {}: cannot reseal its token bag: {}",
+                            session.id,
+                            err.message
+                        );
+                    }
+                    self.current(session, write).await?
                 }
-                self.ready(session, write).await
-            }
-            None => {
-                let session = self.create_as(write, agent, name).await?;
-                self.ready(session, write).await
-            }
+                None => self.create_as(write, agent, name).await?,
+            };
+        self.ready(session, write).await
+    }
+
+    /// `home` on its agent's current image. A home outlives many versions of
+    /// its layers; it takes a new one while nothing runs in it, and at once
+    /// when it cannot be used as it is ([`homes::must_start_over`]).
+    async fn current(&self, home: SessionRecord, write: &Writer) -> Result<SessionRecord, Refusal> {
+        if !crate::homes::is_outdated(&self.state, &home).await {
+            return Ok(home);
         }
+        self.progress(write, &format!("updating {}", home.address()))
+            .await;
+        self.still_valid()?;
+        crate::homes::update(&self.state, &home)
+            .await
+            .map_err(|err| Refusal::failed(err.message))
     }
 
     /// A shell and a command take the same authority, on the WebSockets too:
@@ -803,7 +1037,11 @@ impl Job {
         if !may_create {
             return Err(Refusal::failed(format!(
                 "permission denied: this key cannot start a session of {} (needs `session:create` and `acp`)",
-                if self.user == t3::LOGIN_USER { &agent } else { &self.user }
+                if self.state.registry.homes().agent(&self.user).is_some() {
+                    &agent
+                } else {
+                    &self.user
+                }
             )));
         }
         if !self.token.admits_agent(&agent) {
@@ -832,7 +1070,16 @@ impl Job {
             creator_token: self.token.creator_token(),
             trigger_key: None,
         };
-        match self.state.registry.begin_create(&mut spec) {
+        let registry = &self.state.registry;
+        let handing_over = crate::homes::HANDING_OVER.read().await;
+        self.still_valid()?;
+        let begun = if registry.homes().agent(&self.user).is_some() {
+            registry.begin_home(&mut spec)
+        } else {
+            registry.begin_create(&mut spec)
+        };
+        drop(handing_over);
+        match begun {
             Ok(record) => {
                 self.progress(write, &format!("starting {agent} as {name}"))
                     .await;
@@ -841,7 +1088,7 @@ impl Job {
                 Ok(record)
             }
             // Another connection created it first.
-            Err(err) => match addressed(&self.state, &name) {
+            Err(err) => match reached(&self.state, &self.user, &self.token) {
                 Ok(Some(session)) => {
                     self.authorize(&session)?;
                     Ok(session)
@@ -894,6 +1141,7 @@ impl Job {
                 .when_settled(&session.id, SETTLE_TIMEOUT_MS)
                 .await;
         }
+        self.still_valid()?;
         match session.status {
             SessionStatus::Running | SessionStatus::Idle => Ok(session),
             SessionStatus::Suspended | SessionStatus::Stopped | SessionStatus::Archived => {
@@ -934,17 +1182,7 @@ impl Job {
             }
         }
         env.extend(self.env.iter().cloned());
-        env.extend(crate::t3_home::runtime_env(&self.state, session));
-        // T3's launcher script on stdin names the server version: put it in
-        // the shared cache before the entry binds what the cache holds.
-        let replay = match (&self.mode, &self.terminal) {
-            (Mode::Exec(_), None) if t3::is_t3_env(&session.agent) => {
-                let (replay, head) = peek_stdin(input).await;
-                self.fill_t3_cache(&head).await;
-                replay
-            }
-            _ => Vec::new(),
-        };
+        env.extend(crate::homes::runtime_env(&self.state, session));
         let command = match (&self.mode, &self.terminal) {
             (Mode::Exec(line), _) => vec![shell, "-c".into(), line.clone()],
             (Mode::Shell, Some(_)) => {
@@ -954,7 +1192,7 @@ impl Job {
                 vec![shell, "--noprofile".into(), "--norc".into(), "-s".into()]
             }
         };
-        let binds = crate::t3_home::entry_binds(&self.state, session);
+        let binds = crate::homes::entry_binds(&self.state, session);
         let (argv, guest_workdir) =
             match ws::enter_session(session, command, env, self.terminal.is_some(), binds) {
                 Ok(entered) => entered,
@@ -966,7 +1204,7 @@ impl Job {
             };
         let ran = match &self.terminal {
             Some(terminal) => run_pty(&argv, &guest_workdir, terminal, write, input).await,
-            None => run_piped(&argv, replay, write, input).await,
+            None => run_piped(&argv, write, input).await,
         };
         match ran {
             Ok(code) => code,
@@ -976,68 +1214,6 @@ impl Job {
             }
         }
     }
-}
-
-impl Job {
-    /// Fill the runner's T3 server cache for the version the launcher script
-    /// in `head` names. Anything short of that leaves the launcher to
-    /// download into the session's own home, as on any host.
-    async fn fill_t3_cache(&self, head: &[u8]) {
-        let Some(launch) = t3::cache::parse_launcher(head) else {
-            return;
-        };
-        let cache = t3::cache::T3Cache::of(&self.state.data_dir);
-        let allowed = t3::cache::allowed_bases();
-        match tokio::time::timeout(T3_FILL_TIMEOUT, cache.ensure(&launch, &allowed)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => tracing::warn!(
-                "t3 cache: T3 {} not cached; the launcher downloads it itself: {}",
-                launch.version,
-                err.message
-            ),
-            Err(_) => tracing::warn!(
-                "t3 cache: filling T3 {} took too long; the launcher downloads it itself",
-                launch.version
-            ),
-        }
-    }
-}
-
-/// Read the start of an exec channel's stdin, up to
-/// [`t3::cache::SCAN_BYTES`]: until the launcher's version and base URL
-/// lines have arrived, the input ends, or it pauses. Answers what was read,
-/// to replay into the command unchanged, and its data bytes.
-async fn peek_stdin(input: &mut mpsc::UnboundedReceiver<Input>) -> (Vec<Input>, Vec<u8>) {
-    /// How long to wait for the first byte, and for more after a pause.
-    const FIRST: Duration = Duration::from_secs(2);
-    const PAUSE: Duration = Duration::from_millis(500);
-    let mut replay = Vec::new();
-    let mut head = Vec::new();
-    loop {
-        let wait = if head.is_empty() { FIRST } else { PAUSE };
-        match tokio::time::timeout(wait, input.recv()).await {
-            Ok(Some(Input::Data(data))) => {
-                head.extend_from_slice(&data);
-                replay.push(Input::Data(data));
-                let complete = head
-                    .iter()
-                    .rposition(|b| *b == b'\n')
-                    .map(|end| &head[..=end])
-                    .and_then(t3::cache::parse_launcher);
-                if complete.is_some() || head.len() >= t3::cache::SCAN_BYTES {
-                    break;
-                }
-            }
-            Ok(Some(Input::Eof)) => {
-                replay.push(Input::Eof);
-                break;
-            }
-            Ok(Some(other)) => replay.push(other),
-            // Gone or quiet: the command sees whatever came.
-            Ok(None) | Err(_) => break,
-        }
-    }
-    (replay, head)
 }
 
 fn unusable(session: &SessionRecord, status: SessionStatus) -> Refusal {
@@ -1057,7 +1233,6 @@ fn unusable(session: &SessionRecord, status: SessionStatus) -> Refusal {
 /// to stdin until its EOF. Answers the exit code (`128 + n` for a signal).
 async fn run_piped(
     argv: &[String],
-    replay: Vec<Input>,
     write: &Writer,
     input: &mut mpsc::UnboundedReceiver<Input>,
 ) -> Result<u32, String> {
@@ -1068,18 +1243,6 @@ async fn run_piped(
     let mut stdin_tx = Some(stdin_tx);
     if let Some(stdin) = child.stdin.take() {
         tokio::spawn(feed(stdin, stdin_rx));
-    }
-    // What was read ahead (`peek_stdin`) goes in first, as it came.
-    for item in replay {
-        match item {
-            Input::Data(data) => {
-                if let Some(stdin) = &stdin_tx {
-                    let _ = stdin.send(data);
-                }
-            }
-            Input::Eof => stdin_tx = None,
-            Input::Resize(..) => {}
-        }
     }
     let (tx, mut output) = mpsc::channel::<(u32, Vec<u8>)>(64);
     if let Some(stdout) = child.stdout.take() {
@@ -1093,7 +1256,12 @@ async fn run_piped(
     let code = loop {
         tokio::select! {
             chunk = output.recv(), if output_open => match chunk {
-                Some(chunk) => send(write, chunk).await,
+                Some((stream, data)) => {
+                    if !write.send(stream, &data).await {
+                        let _ = child.kill().await;
+                        return Ok(255);
+                    }
+                }
                 None => output_open = false,
             },
             item = input.recv() => match item {
@@ -1121,7 +1289,7 @@ async fn run_piped(
     // What the command wrote before it exited is still in the pipes.
     while output_open {
         match tokio::time::timeout(OUTPUT_GRACE, output.recv()).await {
-            Ok(Some(chunk)) => send(write, chunk).await,
+            Ok(Some((stream, data))) => output_open = write.send(stream, &data).await,
             Ok(None) | Err(_) => output_open = false,
         }
     }
@@ -1134,13 +1302,6 @@ fn exit_code(status: std::process::ExitStatus) -> u32 {
         Some(code) => code as u32,
         None => 128 + status.signal().unwrap_or(0) as u32,
     }
-}
-
-async fn send(write: &Writer, (stream, data): (u32, Vec<u8>)) {
-    let _ = match stream {
-        0 => write.data(&data[..]).await,
-        ext => write.extended_data(ext, &data[..]).await,
-    };
 }
 
 /// Write what arrives on `rx` to a child's stdin; closing `rx` closes it.
@@ -1182,7 +1343,10 @@ async fn run_pty(
         tokio::select! {
             bytes = pty.output.recv() => match bytes {
                 Some(bytes) => {
-                    let _ = write.data(&bytes[..]).await;
+                    if !write.send(0, &bytes).await {
+                        pty.kill();
+                        return Ok(255);
+                    }
                 }
                 None => break,
             },
@@ -1242,6 +1406,7 @@ pub(crate) fn advertised() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::spec_named;
     use rig_runtime_core::session_fs::SessionFs;
     use rig_runtime_core::tokens::TokenSpec;
     use russh::client;
@@ -1311,6 +1476,7 @@ mod tests {
             "proc",
             "etc",
             "bin",
+            "run",
         ] {
             std::fs::create_dir_all(root.join(path)).unwrap();
         }
@@ -1327,12 +1493,12 @@ mod tests {
         root.to_string_lossy().into_owned()
     }
 
-    /// A session named `name` in `status`, rooted at `root`.
     /// Mark `port` as one the session `name` (seeded under `dir`) listens on.
     fn serve(dir: &std::path::Path, name: &str, port: u32) {
         std::fs::write(dir.join(format!("{name}-home/.serves-{port}")), "").unwrap();
     }
 
+    /// A session of `echo` named `name` in `status`, rooted at `root`.
     fn seed(
         state: &AppState,
         dir: &std::path::Path,
@@ -1341,22 +1507,10 @@ mod tests {
         status: SessionStatus,
     ) -> String {
         let mut spec = SessionSpec {
-            id: uuid::Uuid::new_v4().to_string(),
             name: Some(name.to_string()),
-            agent: "echo".to_string(),
-            backend: "nix".to_string(),
-            work: None,
-            workdir: None,
-            guest_workdir: None,
-            env: Default::default(),
-            workspace: None,
-            pull: Default::default(),
-            home_seed: None,
-            bag: None,
-            creator_token: None,
-            trigger_key: None,
+            ..spec_named("echo")
         };
-        let id = state.registry.begin_create(&mut spec).expect("create").id;
+        let id = state.registry.begin_home(&mut spec).expect("create").id;
         let home = dir.join(format!("{name}-home"));
         let workdir = dir.join(format!("{name}-workdir"));
         std::fs::create_dir_all(&home).unwrap();
@@ -1404,7 +1558,6 @@ mod tests {
                     .join(format!(".serves-{port}"))
                     .exists()
             }),
-            home_agent: t3::AGENT.to_string(),
         };
         tokio::spawn(serve_on(
             listener,
@@ -2486,11 +2639,11 @@ mod tests {
         assert!(!outcome.stderr.contains("no session"), "{outcome:?}");
     }
 
-    /// `t3` lands in the key's own home, `t3-<owner>`, created on the first
+    /// `desk` lands in the key's own home, `desk-<owner>`, created on the first
     /// login as an agent login creates its session; another token gets
     /// another home.
     #[tokio::test]
-    async fn a_t3_login_lands_in_a_home_per_token() {
+    async fn a_home_login_lands_in_a_home_per_token() {
         let runner = runner().await;
         let (first, first_key) = jwt_key(
             &runner,
@@ -2502,35 +2655,40 @@ mod tests {
             &runner,
             "desktop",
             &[scope::ACP, scope::SESSION_CREATE],
-            Some(&["t3-env", "claude-code"]),
+            Some(&["desk-env", "claude-code"]),
         );
         for (jti, key) in [(&first, &first_key), (&second, &second_key)] {
-            let handle = runner.connect("t3", key).await;
+            let handle = runner.connect("desk", key).await;
             let outcome = exec(&handle, "true", b"").await;
-            let name = t3::home_name(jti);
+            let name = homes::home_name("desk", jti);
             assert!(
                 outcome
                     .stderr
-                    .contains(&format!("starting t3-env as {name}")),
+                    .contains(&format!("starting desk-env as {name}")),
                 "{outcome:?}"
             );
             let home = runner.state.registry.resolve(&name).unwrap().unwrap();
-            assert_eq!(home.agent, "t3-env");
+            assert_eq!(home.agent, "desk-env");
             assert_eq!(home.token_jti.as_deref(), Some(jti.as_str()));
         }
-        assert_ne!(t3::home_name(&first), t3::home_name(&second));
+        assert_ne!(
+            homes::home_name("desk", &first),
+            homes::home_name("desk", &second)
+        );
         // The next login finds the home instead of creating another.
-        let handle = runner.connect("t3", &first_key).await;
+        let handle = runner.connect("desk", &first_key).await;
         let outcome = exec(&handle, "true", b"").await;
         assert!(!outcome.stderr.contains("starting"), "{outcome:?}");
         // Nobody reaches another's home by its name.
-        let handle = runner.connect(&t3::home_name(&second), &first_key).await;
+        let handle = runner
+            .connect(&homes::home_name("desk", &second), &first_key)
+            .await;
         let outcome = exec(&handle, "true", b"").await;
         assert_eq!(outcome.code, Some(2), "{outcome:?}");
     }
 
     #[tokio::test]
-    async fn t3_is_refused_without_a_home_to_own() {
+    async fn a_home_login_is_refused_without_a_home_to_own() {
         let runner = runner().await;
         let id = seed(
             &runner.state,
@@ -2540,7 +2698,7 @@ mod tests {
             SessionStatus::Idle,
         );
         let bound = runner.scoped_key("bound", &[scope::ACP, scope::SESSION_CREATE], Some(&id));
-        let handle = runner.connect("t3", &bound).await;
+        let handle = runner.connect("desk", &bound).await;
         let outcome = exec(&handle, "true", b"").await;
         assert_eq!(outcome.code, Some(1), "{outcome:?}");
         assert!(
@@ -2554,32 +2712,32 @@ mod tests {
             &[scope::ACP, scope::SESSION_CREATE],
             Some(&["claude-code"]),
         );
-        let handle = runner.connect("t3", &narrow).await;
+        let handle = runner.connect("desk", &narrow).await;
         let outcome = exec(&handle, "true", b"").await;
         assert_eq!(outcome.code, Some(1), "{outcome:?}");
         assert!(
             outcome
                 .stderr
-                .contains("`agents` claim does not name t3-env"),
+                .contains("`agents` claim does not name desk-env"),
             "{outcome:?}"
         );
 
         let (jti, reader) = jwt_key(&runner, "reader", &[scope::ACP], None);
-        let handle = runner.connect("t3", &reader).await;
+        let handle = runner.connect("desk", &reader).await;
         let outcome = exec(&handle, "true", b"").await;
         assert_eq!(outcome.code, Some(1), "{outcome:?}");
         assert!(outcome.stderr.contains("session:create"), "{outcome:?}");
         assert!(runner
             .state
             .registry
-            .resolve(&t3::home_name(&jti))
+            .resolve(&homes::home_name("desk", &jti))
             .unwrap()
             .is_none());
     }
 
-    /// A `t3-env` home `name` owned by the JWT `jti`, rooted at `root`.
+    /// A `desk-env` home owned by the JWT `jti`, rooted at `root`.
     fn seed_home(runner: &Runner, jti: &str, root: &str) -> String {
-        let name = t3::home_name(jti);
+        let name = homes::home_name("desk", jti);
         let id = seed(
             &runner.state,
             runner.dir.path(),
@@ -2589,18 +2747,30 @@ mod tests {
         );
         let store = rig_runtime_core::store::SessionStore::open(runner.dir.path()).unwrap();
         let mut record = store.get(&id).unwrap().unwrap();
-        record.agent = "t3-env".into();
+        record.agent = "desk-env".into();
         record.token_jti = Some(jti.to_string());
+        let agent_dir = runner.dir.path().join(format!("{name}-agent"));
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("runtime.json"),
+            r#"{"home":{"runtimeAccess":true,"workspace":true,"artifacts":{"tool":{
+                "archive":"https://x.invalid/{version}.tar.gz",
+                "checksums":"https://x.invalid/{version}/SUMS",
+                "platforms":{},"executable":"tool"}}}}"#,
+        )
+        .unwrap();
+        record.fs.as_mut().unwrap().materialize_path =
+            Some(agent_dir.to_string_lossy().into_owned());
         store.upsert(&record).unwrap();
         id
     }
 
     /// Every entry into a home gets the home token: a delegate of the owner
     /// that is minted once, reaches the owner's sessions, and never enters
-    /// the home itself. The T3 cache is bound at the launcher's path, and
-    /// the launcher script reaches the command byte for byte.
+    /// the home itself. What its layers declare as artifacts is there,
+    /// read-only, also a version fetched while the entry runs.
     #[tokio::test]
-    async fn a_home_entry_gets_the_home_token_and_the_t3_cache() {
+    async fn a_home_entry_gets_the_home_token_and_the_artifacts() {
         let Some(tools) = tools() else { return };
         let runner = runner().await;
         let root = fake_root(runner.dir.path(), &tools);
@@ -2611,12 +2781,7 @@ mod tests {
             None,
         );
         let id = seed_home(&runner, &jti, &root);
-        let cached = runner.dir.path().join("cache/t3/0.1.18");
-        std::fs::create_dir_all(&cached).unwrap();
-        std::fs::write(cached.join("t3"), "#!/bin/sh\n").unwrap();
-        std::fs::write(cached.join(".install-complete"), "0.1.18\n").unwrap();
-
-        let handle = runner.connect("t3", &key).await;
+        let handle = runner.connect("desk", &key).await;
         let outcome = exec(
             &handle,
             "printf '%s\\n' \"$RIG_RUNTIME_URL\" \"$RIG_RUNTIME_TOKEN\"",
@@ -2632,35 +2797,68 @@ mod tests {
         let home = runner.state.registry.get(&id).unwrap().unwrap();
         assert_eq!(home.home_token_jti, token.jti);
         assert!(!ws::may_enter(&token, &home), "never into its own home");
-        assert!(token.reaches_session(&home));
+        assert!(!token.reaches_session(&home));
 
         let outcome = exec(&handle, "printf %s \"$RIG_RUNTIME_TOKEN\"", b"").await;
         assert_eq!(outcome.stdout, home_token, "minted once");
 
-        let script = include_str!("../../rig-runtime-core/src/t3/fixtures/launch-0.1.18.sh");
+        let declared = runner.state.registry.homes().declaration(&home).unwrap();
+        let cached = rig_runtime_core::homes::artifacts::ArtifactCache::of(runner.dir.path())
+            .source_dir("tool", &declared.artifacts["tool"]);
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            std::fs::create_dir_all(cached.join("1.0.0")).unwrap();
+            std::fs::write(cached.join("1.0.0/tool"), "here").unwrap();
+        });
         let outcome = exec(
             &handle,
-            "cat ~/.t3/runtime/versions/0.1.18/.install-complete; wc -c",
-            script.as_bytes(),
+            "f=/run/rig/artifacts/tool/1.0.0/tool; for i in 1 2 3 4 5 6 7 8 9 10; do \
+             [ -e $f ] && break; sleep 0.3; done; cat $f; echo x > $f",
+            b"",
         )
         .await;
-        assert_eq!(outcome.code, Some(0), "{outcome:?}");
-        assert_eq!(
-            outcome.stdout.split_whitespace().collect::<Vec<_>>(),
-            ["0.1.18", &script.len().to_string()]
-        );
-        let outcome = exec(&handle, "touch ~/.t3/runtime/versions/0.1.18/t3", b"").await;
+        late.await.unwrap();
+        assert_eq!(outcome.stdout, "here", "{outcome:?}");
         assert_ne!(outcome.code, Some(0), "the cache is read-only: {outcome:?}");
 
+        // Only the home's own token asks for a version, and only of what its
+        // layers declare.
+        let path = "/v1/homes/artifacts/tool";
+        let body = r#"{"version":"../1.0.0"}"#;
+        let ask = |path: &str, token: &str| {
+            crate::test_support::call_raw(
+                runner.state.clone(),
+                crate::test_support::post(path, Some(token), body),
+            )
+        };
+        let (status, text) = ask(path, &home_token).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY, "{text}");
+        assert!(text.contains("not a release version"), "{text}");
+        let (status, _) = ask("/v1/homes/artifacts/other", &home_token).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        let (status, _) = ask(path, "global-token").await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+
+        // A home whose image lost the declaration gets nothing.
+        let agent_dir = home.fs.as_ref().unwrap().materialize_path.clone().unwrap();
+        std::fs::write(format!("{agent_dir}/runtime.json"), "{}").unwrap();
+        assert!(crate::homes::runtime_env(&runner.state, &home).is_empty());
+        assert!(crate::homes::entry_binds(&runner.state, &home)
+            .read_only
+            .is_empty());
+
+        // A token its home holds stays.
+        crate::homes::revoke_unheld_tokens(&runner.state);
+        assert!(runner.state.tokens.validate(&home_token).is_some());
         // Deleting the home revokes its token.
-        crate::t3_home::revoke_home_token(&runner.state, &home);
+        crate::homes::revoke_home_token(&runner.state, &home);
         assert!(runner.state.tokens.validate(&home_token).is_none());
     }
 
-    /// A forward as `t3` goes to the caller's home and only to what that
-    /// home serves: another holder's `t3` login does not reach it.
+    /// A forward as `desk` goes to the caller's home and only to what that
+    /// home serves: another holder's `desk` login does not reach it.
     #[tokio::test]
-    async fn a_t3_forward_reaches_only_the_callers_home() {
+    async fn a_home_forward_reaches_only_the_callers_home() {
         let runner = runner().await;
         let (jti, key) = jwt_key(&runner, "one", &[scope::ACP, scope::SESSION_CREATE], None);
         let (other_jti, other_key) =
@@ -2671,19 +2869,280 @@ mod tests {
         let home = runner
             .dir
             .path()
-            .join(format!("{}-home", t3::home_name(&jti)));
+            .join(format!("{}-home", homes::home_name("desk", &jti)));
         std::fs::write(home.join(format!(".serves-{port}")), "").unwrap();
 
-        let handle = runner.connect("t3", &key).await;
+        let handle = runner.connect("desk", &key).await;
         assert!(handle
             .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 1)
             .await
             .is_ok());
-        let handle = runner.connect("t3", &other_key).await;
+        let handle = runner.connect("desk", &other_key).await;
         assert!(handle
             .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 1)
             .await
             .is_err());
+    }
+
+    /// Anyone can compute the administrator's home name. A session that has it
+    /// and is not the administrator's home is not logged in to.
+    #[tokio::test]
+    async fn a_home_login_does_not_enter_another_session_of_that_name() {
+        let runner = runner().await;
+        let name = homes::home_name("desk", rig_runtime_core::tokens::ADMIN_OWNER);
+        let mut spec = SessionSpec {
+            name: Some(name.clone()),
+            ..spec_named("desk-env")
+        };
+        let err = runner.state.registry.begin_create(&mut spec).unwrap_err();
+        assert!(err.message.contains("reserved"), "{}", err.message);
+        // Nor by way of the agent's name.
+        let agent = format!("repo.example/x/{name}:latest");
+        let mut spec = spec_named(&agent);
+        let created = runner.state.registry.begin_create(&mut spec).unwrap();
+        assert_eq!(created.name, Some(format!("{name}-alpha")));
+        let registry = &runner.state.registry;
+        registry.begin_unbound("u1", "nix", None, None).unwrap();
+        let bound = registry.bind_agent("u1", &agent, None).await.unwrap();
+        assert_eq!(bound.name, Some(format!("{name}-bravo")));
+
+        // One from before names were reserved.
+        let (jti, _) = jwt_key(&runner, "one", &[scope::ACP, scope::SESSION_CREATE], None);
+        let id = seed(
+            &runner.state,
+            runner.dir.path(),
+            &name,
+            "/nix/store/none",
+            SessionStatus::Idle,
+        );
+        let store = rig_runtime_core::store::SessionStore::open(runner.dir.path()).unwrap();
+        let mut record = store.get(&id).unwrap().unwrap();
+        let port = echo_server().await;
+        serve(runner.dir.path(), &name, port as u32);
+        let admin = runner.admin_key();
+        for (agent, owner) in [("echo", None), ("desk-env", Some(jti))] {
+            record.agent = agent.into();
+            record.token_jti = owner;
+            store.upsert(&record).unwrap();
+            let handle = runner.connect("desk", &admin).await;
+            let outcome = exec(&handle, "true", b"").await;
+            assert_eq!(outcome.code, Some(1), "{outcome:?}");
+            assert!(outcome.stderr.contains("is not a desk home"), "{outcome:?}");
+            assert!(handle
+                .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 1)
+                .await
+                .is_err());
+        }
+        // The administrator's own home is one that no token owns.
+        record.agent = "desk-env".into();
+        record.token_jti = None;
+        store.upsert(&record).unwrap();
+        let handle = runner.connect("desk", &admin).await;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 1)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn revoking_a_token_ends_its_connections() {
+        let runner = runner().await;
+        let (gone, gone_key) = jwt_key(&runner, "one", &[scope::ACP], None);
+        let (_, kept_key) = jwt_key(&runner, "two", &[scope::ACP], None);
+        let gone_connection = runner.connect("echo", &gone_key).await;
+        let kept_connection = runner.connect("echo", &kept_key).await;
+        // What `DELETE /v1/tokens/<id>` does.
+        let admin = Token::administrative();
+        let bags = runner.state.tokens.jwt().unwrap();
+        bags.revoke(&admin, &gone).unwrap();
+        // Before the connection noticed: no new channel gets anything.
+        if let Ok(channel) = gone_connection.channel_open_session().await {
+            let _ = channel.exec(true, "true").await;
+            let mut channel = channel;
+            let outcome = collect(&mut channel).await;
+            assert_eq!(outcome.code, None, "{outcome:?}");
+        }
+        recheck_logins();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !gone_connection.is_closed() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the connection ends");
+        assert!(!kept_connection.is_closed());
+    }
+
+    /// A client can keep its end open after the disconnect, or keep the server
+    /// from sending it: the server reads its own queue only once a key
+    /// exchange that has begun is over.
+    #[tokio::test]
+    async fn a_client_that_does_not_leave_loses_its_connection() {
+        for stalls in [false, true] {
+            let runner = runner().await;
+            let (gone, key) = jwt_key(&runner, "one", &[scope::ACP], None);
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = relay.local_addr().unwrap();
+            let server = runner.addr;
+            let (silence, silent) = tokio::sync::oneshot::channel();
+            let ended = tokio::spawn(async move {
+                let (client, _) = relay.accept().await.unwrap();
+                let server = tokio::net::TcpStream::connect(server).await.unwrap();
+                let (mut client_in, mut client_out) = client.into_split();
+                let (mut server_in, mut server_out) = server.into_split();
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let up = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut client_in, &mut server_out) => {}
+                        _ = stopped => {}
+                    }
+                    server_out
+                });
+                // From here on the client hears nothing.
+                tokio::select! {
+                    _ = tokio::io::copy(&mut server_in, &mut client_out) => panic!("closed"),
+                    _ = silent => {}
+                }
+                let _ = server_in.read_to_end(&mut Vec::new()).await;
+                if !stalls {
+                    // It said all it had to say, which is not yet the end: it
+                    // is when the server answers what arrives with a reset.
+                    stop.send(()).unwrap();
+                    let mut server_out = up.await.unwrap();
+                    tokio::time::sleep(LEAVE * 2).await;
+                    let _ = server_out.write_all(b"x").await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    assert!(server_out.write_all(b"x").await.is_err());
+                }
+            });
+            let mut config = client::Config::default();
+            if stalls {
+                config.limits.rekey_time_limit = Duration::from_millis(500);
+            }
+            let mut handle = client::connect(Arc::new(config), addr, Client)
+                .await
+                .unwrap();
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
+            let auth = handle.authenticate_publickey("echo", key).await.unwrap();
+            assert!(auth.success());
+            silence.send(()).unwrap();
+            if stalls {
+                // Its next packet begins an exchange that never goes on.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let open = handle.channel_open_session();
+                let _ = tokio::time::timeout(Duration::from_millis(500), open).await;
+            }
+            let bags = runner.state.tokens.jwt().unwrap();
+            bags.revoke(&Token::administrative(), &gone).unwrap();
+            let told = std::time::Instant::now();
+            recheck_logins();
+            tokio::time::timeout(Duration::from_secs(20), ended)
+                .await
+                .unwrap_or_else(|_| panic!("the connection stays (stalls: {stalls})"))
+                .unwrap();
+            assert!(told.elapsed() >= LEAVE, "stalls: {stalls}");
+        }
+    }
+
+    /// A session at `root` that a new token owns, the token and its key.
+    fn owned(runner: &Runner, root: &str) -> (String, russh::keys::PrivateKey) {
+        let (jti, key) = jwt_key(runner, "one", &[scope::ACP], None);
+        let (state, dir) = (&runner.state, runner.dir.path());
+        let id = seed(state, dir, "mine", root, SessionStatus::Idle);
+        let store = rig_runtime_core::store::SessionStore::open(dir).unwrap();
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.token_jti = Some(jti.clone());
+        store.upsert(&record).unwrap();
+        (jti, key)
+    }
+
+    async fn within_20s(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not in time: {what}");
+    }
+
+    /// Commands that run when the token is revoked end, also one whose output
+    /// the client does not take.
+    #[tokio::test]
+    async fn revoking_a_token_ends_what_its_connection_runs() {
+        let Some(tools) = tools() else { return };
+        for flood in ["", "head -c 100000000 /dev/zero & "] {
+            let runner = runner().await;
+            let root = fake_root(runner.dir.path(), &tools);
+            let (gone, key) = owned(&runner, &root);
+            let handle = runner.connect("mine", &key).await;
+            let mut channel = handle.channel_open_session().await.unwrap();
+            // Ends with its input, and leaves a mark.
+            let command =
+                format!("echo on; {flood}cat <&0 > /dev/null; echo off > /home/agent/ended");
+            channel.exec(true, command).await.unwrap();
+            while !matches!(channel.wait().await, Some(ChannelMsg::Data { .. })) {}
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let ended = runner.dir.path().join("mine-home/ended");
+            assert!(!ended.exists());
+            let bags = runner.state.tokens.jwt().unwrap();
+            bags.revoke(&Token::administrative(), &gone).unwrap();
+            recheck_logins();
+            within_20s("the command ends", || ended.exists()).await;
+        }
+    }
+
+    /// The connection waits for a channel that nobody reads, and must end all
+    /// the same.
+    #[tokio::test]
+    async fn a_full_channel_does_not_keep_a_revoked_connection() {
+        let deaf = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = u32::from(deaf.local_addr().unwrap().port());
+        for forward in [true, false] {
+            let runner = runner().await;
+            let (gone, key) = owned(&runner, "/nix/store/none");
+            serve(runner.dir.path(), "mine", port);
+            let handle = runner.connect("mine", &key).await;
+            let channel = if forward {
+                handle
+                    .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+                    .await
+                    .unwrap()
+            } else {
+                // One that never says what it is for.
+                handle.channel_open_session().await.unwrap()
+            };
+            let flood = vec![0u8; 32 * 1024 * 1024];
+            let sent = tokio::time::timeout(Duration::from_secs(2), channel.data(&flood[..]));
+            assert!(sent.await.is_err(), "it is full");
+            let bags = runner.state.tokens.jwt().unwrap();
+            bags.revoke(&Token::administrative(), &gone).unwrap();
+            recheck_logins();
+            within_20s("the connection ends", || handle.is_closed()).await;
+        }
+    }
+
+    /// The new token has the key before it has the home.
+    #[tokio::test]
+    async fn a_login_waits_for_a_home_that_changes_hands() {
+        let runner = runner().await;
+        let (jti, key) = jwt_key(&runner, "one", &[scope::ACP, scope::SESSION_CREATE], None);
+        let handing_over = crate::homes::HANDING_OVER.write().await;
+        let handle = runner.connect("desk", &key).await;
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "true").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let registry = &runner.state.registry;
+        assert!(registry.list().unwrap().is_empty());
+        let mut spec = SessionSpec {
+            name: Some(homes::home_name("desk", &jti)),
+            ..spec_named("desk-env")
+        };
+        let home = registry.begin_home(&mut spec).unwrap().id;
+        drop(handing_over);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ids: Vec<String> = registry.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, [home]);
     }
 
     #[test]

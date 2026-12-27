@@ -30,6 +30,9 @@ in
         # Reported by `/healthz` instead of a version baked into the binary, so a
         # release bump alone does not change the image (see `scripts/deploy-gate.sh`).
         RIG_RELEASE_VERSION = variables.RIG_RELEASE_VERSION or "dev";
+        # `ssh t3@…` opens the caller's T3 home, a session of the t3-env agent.
+        # Only the agents named here get what their layers declare in `home`.
+        RIG_HOME_LOGINS = "t3=t3-env";
         # Drain budget, smaller than the pod's terminationGracePeriodSeconds:
         # turns already running may finish for this long, then session processes
         # get the service window to exit before SIGKILL.
@@ -93,6 +96,14 @@ in
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
           "jwt:db1440a0557a4e61a01ad92c0bf85591|repo.slopkit.dev/*=DEEPSEEK_API_KEY"
+        ];
+        # What the administrator's personal homes reach: the operator's own
+        # agents, never a hosted tenant's sessions (root labels `hosted/…`).
+        RIG_ADMIN_HOME_TENANTS = builtins.concatStringsSep ";" [
+          "operator"
+          "label:agency"
+          "trigger:slack-agent:slack:webhooks/slack"
+          "trigger:heckle-moderator:heckle:webhooks/heckle"
         ];
         # Each session has its own firewalled network (the runtime runs as
         # root): private, cluster and node addresses are blocked unless a rule

@@ -124,7 +124,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// Make this Linux host a rig box: runtime and T3 Code side by side.
+    /// Make this Linux host a rig box: the runtime as a service, with add-ons.
     #[command(name = "box")]
     RigBox {
         #[command(subcommand)]
@@ -585,26 +585,28 @@ pub enum BoxCmd {
         /// still printed, never run.
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Agents T3's model picker offers, written to `[acp] agents` in the
-        /// rig config. Comma-separated or repeated.
+        /// Agents editors are offered, written to `[acp] agents` in the rig
+        /// config. Comma-separated or repeated.
         #[arg(long, value_name = "AGENT,...")]
         agents: Vec<String>,
-        /// Hostname for the direct URL route: prints a Caddy site for it.
-        #[arg(long, value_name = "HOST")]
-        hostname: Option<String>,
-        /// Ask this T3 account to add the host through T3 Connect
-        /// (`t3 connect --for`).
-        #[arg(long = "connect-for", value_name = "EMAIL")]
-        connect_for: Option<String>,
-        /// T3 Code version to install when `t3` is missing, or `latest`.
-        #[arg(long = "t3-version", value_name = "VERSION", default_value = crate::cli::commands::rigbox::T3_PINNED_VERSION)]
-        t3_version: String,
+        /// Also set up an add-on beside the runtime: `t3-env` (T3 Code, with
+        /// a "Rig" provider). One set up here before is included anyway.
+        #[arg(long, value_name = "ADD-ON", value_delimiter = ',')]
+        with: Vec<String>,
+        /// A setting of an add-on. `t3-env`: `hostname`, `connect-for`,
+        /// `version`.
+        #[arg(long, value_name = "KEY=VALUE")]
+        set: Vec<String>,
     },
     /// Show each setup step's state.
-    Status,
-    /// Make sure T3's runtime token (`~/.config/rig/box-runtime-token`) is a
-    /// scoped JWT the runtime accepts; mint one with the administrative token
-    /// when it is not. The new token takes over the old one's sessions.
+    Status {
+        /// Also show an add-on that is not set up here.
+        #[arg(long, value_name = "ADD-ON", value_delimiter = ',')]
+        with: Vec<String>,
+    },
+    /// Make sure an add-on's runtime token (`~/.config/rig/box-runtime-token`)
+    /// is a scoped JWT the runtime accepts; mint one with the administrative
+    /// token when it is not. The new token takes over the old one's sessions.
     Token {
         /// The box runtime (default `http://127.0.0.1:$RIG_RUNTIME_PORT`, 7443).
         #[arg(long, value_name = "URL")]
@@ -612,10 +614,10 @@ pub enum BoxCmd {
         /// The administrative token's file (default `~/.config/rig/box-admin-token`).
         #[arg(long = "admin-token-file", value_name = "PATH")]
         admin_token_file: Option<std::path::PathBuf>,
-        /// T3's token file (default `~/.config/rig/box-runtime-token`).
+        /// The add-on's token file (default `~/.config/rig/box-runtime-token`).
         #[arg(long = "token-file", value_name = "PATH")]
         token_file: Option<std::path::PathBuf>,
-        /// The token's label (default `t3 on <hostname>`).
+        /// The token's label (default `box on <hostname>`).
         #[arg(long, value_name = "TEXT")]
         label: Option<String>,
         /// Seconds to wait for the runtime to answer.

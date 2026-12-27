@@ -40,8 +40,8 @@ pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -
 /// an editor's `session/close` stops the session it created, and nothing else would ever
 /// move it on. Once archived it takes the session's own recycle timer.
 ///
-/// A timer of `0` never fires: `t3-env` declares `idleTimeoutMs = 0` and
-/// `recycleAfterMs = 0` so the T3 server it runs between logins is never
+/// A timer of `0` never fires: a personal home declares `idleTimeoutMs = 0` and
+/// `recycleAfterMs = 0` so a server it runs between logins is never
 /// parked under it.
 pub fn due_actions(
     records: &[SessionRecord],
@@ -337,7 +337,7 @@ mod tests {
         );
     }
 
-    /// `0` is "never" for both timers: a `t3-env` home keeps its T3 server.
+    /// `0` is "never" for both timers: a personal home keeps its servers.
     #[test]
     fn a_zero_timer_never_fires() {
         let mut idle = record(SessionStatus::Idle, Some("2026-01-01T00:00:00.000Z"), None);

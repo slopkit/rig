@@ -610,6 +610,14 @@
             test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
             touch "$out"
           '';
+          # T3's launch script against the t3-env layer's `t3` stand-in, and the
+          # parts of the session view that need no T3.
+          t3-env-launcher = pkgs.runCommand "rig-t3-env-launcher" { nativeBuildInputs = [ pkgs.curl pkgs.jq pkgs.nodejs-slim pkgs.procps pkgs.python3 ]; } ''
+            cp -r ${./layers/t3-env} t3-env
+            bash t3-env/test-t3.sh
+            node --test t3-env/test-view.mjs
+            touch "$out"
+          '';
         };
       lib = nixpkgs.lib;
       linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
@@ -623,18 +631,25 @@
             version = lib.trim (builtins.readFile ./VERSION);
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ];
+              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ./layers/t3-env/box ];
             };
           };
         in {
           rig = rigPackages.rig;
           rig-runtime = rigPackages.runtime;
-          t3code = pkgs.callPackage ./nix/t3code.nix { };
+          t3code = pkgs.callPackage ./layers/t3-env/box/t3code.nix { };
         };
       packages = builtins.mapAttrs
         (system: packages: packages // lib.optionalAttrs (builtins.elem system linuxSystems) (boxPackages system))
         workspace.packages;
       rigBoxModule = import ./nix/rig-box/module.nix { rigPackages = packages; };
+      # The box with an add-on beside the runtime: T3 Code.
+      rigBoxT3Module = {
+        imports = [
+          rigBoxModule
+          (import ./layers/t3-env/box/module.nix { rigPackages = packages; })
+        ];
+      };
       # The VM test's agent workspace: this repo cut down to the echo agent.
       # Its echo outputs are the same store paths as this flake's.
       boxTestWorkspace = lib.fileset.toSource {
@@ -650,14 +665,50 @@
           ./agents/echo
         ];
       };
+      # The homes test runs the real T3 home beside echo. `rig` in it is built
+      # from the Rust trees, so they come along.
+      homesTestWorkspace = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./flake.nix
+          ./flake.lock
+          ./VERSION
+          ./modules
+          ./nix
+          ./layers/base
+          ./layers/echo
+          ./layers/fhs-loader
+          ./layers/git
+          ./layers/node
+          ./layers/shell
+          ./layers/t3-env
+          ./layers/unix-tools
+          ./agents/echo
+          ./agents/t3-env
+          ./rig-cli
+          ./runtime-rs
+        ];
+      };
       boxChecks = {
         x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          rigModule = rigBoxModule;
+          rigModule = rigBoxT3Module;
           nixpkgsSrc = nixpkgs.outPath;
           workspaceSrc = boxTestWorkspace;
           echoAgent = packages.x86_64-linux.agents-echo;
           echoRoot = packages.x86_64-linux.agents-echo-root;
+        };
+        x86_64-linux.homes = import ./nix/homes/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          runtime = packages.x86_64-linux.rig-runtime;
+          nixpkgsSrc = nixpkgs.outPath;
+          workspaceSrc = homesTestWorkspace;
+          agents = with packages.x86_64-linux; [
+            agents-echo
+            agents-echo-root
+            agents-t3-env
+            agents-t3-env-root
+          ];
         };
       };
     in {
@@ -667,6 +718,7 @@
       rig = workspace.rig;
       inherit packages;
       nixosModules.rig-box = rigBoxModule;
+      nixosModules.rig-box-t3-env = rigBoxT3Module;
       cross = builtins.listToAttrs (map
         (target: {
           name = target;

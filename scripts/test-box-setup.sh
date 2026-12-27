@@ -121,7 +121,7 @@ export RIG_RUNTIME_PORT="$BOX_PORT" RIG_BOX_RUNTIME_WAIT_SECS=10
 mkdir -p "$HOME/.config/rig"
 printf '[analytics]\nenabled = false\n' > "$HOME/.config/rig/config.toml"
 set +e
-/opt/rig/rig box setup --yes --agents echo,claude-code --hostname t3.box.test > /tmp/first.log 2>&1
+/opt/rig/rig box setup --yes --agents echo,claude-code --with t3-env --set hostname=t3.box.test > /tmp/first.log 2>&1
 first=$?
 set -e
 cat /tmp/first.log

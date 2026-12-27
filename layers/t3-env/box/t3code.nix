@@ -11,8 +11,8 @@
 #
 # Bump: change `version`, then take both hashes from the release's SHA256SUMS
 # (`nix hash to-sri --type sha256 <hex>`). The box seeds T3 settings only for
-# the release lines in TESTED_MIN..TESTED_MAX of nix/rig-box/seed-t3.py (and
-# rig-cli/src/rigbox/t3_settings.rs); widen both once the VM test passes.
+# the release lines in TESTED_MIN..TESTED_MAX of seed-t3.py (and
+# layers/t3-env/box/settings.rs); widen both once the VM test passes.
 {
   lib,
   stdenv,

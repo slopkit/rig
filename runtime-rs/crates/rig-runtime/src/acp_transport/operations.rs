@@ -201,7 +201,7 @@ pub(super) fn build_agent(
                 }
                 let registry = new_context.registry.clone();
                 let rig = rig_meta(&req.meta)?;
-                // A thread of a T3 home works on the home's worktree; an
+                // A session of a home's owner may work in the home; an
                 // explicit `_meta.rig.workdir` keeps its own meaning.
                 let mapped = match (caller.as_ref(), rig.workdir.is_none()) {
                     (Some(token), true) => {
@@ -843,6 +843,7 @@ fn list_infos(
 
 /// `_meta.rig` on a request: what the proxy knows and ACP does not.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RigMeta {
     agent: Option<String>,
     backend: Option<String>,
@@ -1066,10 +1067,18 @@ mod tests {
         let mut meta = Meta::new();
         meta.insert(
             "rig".to_string(),
-            serde_json::json!({"agent": "deepwriter", "unknown": true}),
+            serde_json::json!({
+                "agent": "deepwriter",
+                "turnId": "0b54bbd5-22a6-4b8f-b54e-1ad8bcf2ba39",
+                "unknown": true,
+            }),
         );
         let parsed = rig_meta(&Some(meta)).expect("unknown keys are ignored");
         assert_eq!(parsed.agent.as_deref(), Some("deepwriter"));
+        assert_eq!(
+            parsed.turn_id.map(|id| id.to_string()).as_deref(),
+            Some("0b54bbd5-22a6-4b8f-b54e-1ad8bcf2ba39")
+        );
         assert!(rig_meta(&None).expect("absent meta").agent.is_none());
     }
 

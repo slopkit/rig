@@ -13,7 +13,7 @@ Writes, and changes nothing else in the file:
 Guarded, because T3's settings shape is T3's to change:
 
 - `t3 --version` must be in [TESTED_MIN, TESTED_MAX), the range
-  `rig box setup` accepts (rig-cli/src/rigbox/t3_settings.rs). A
+  `rig box setup` accepts (layers/t3-env/box/settings.rs). A
   `-nightly.<yyyymmdd>.<n>` or `-preview.<yyyymmdd>.<n>` build counts as its
   release line (T3's cliRelease.ts format); any other suffix is refused.
 - settings.json, when present, must be a JSON object whose
@@ -39,7 +39,7 @@ import tempfile
 
 # T3 release lines whose acpRegistry settings schema was checked
 # (packages/provider-acp-registry/src/settings.ts). Same range and parse as
-# `rig box setup` (rig-cli/src/rigbox/t3_settings.rs); change both together.
+# `rig box setup` (layers/t3-env/box/settings.rs); change both together.
 TESTED_MIN = (0, 1, 10)
 TESTED_MAX = (0, 2, 0)
 VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(?:nightly|preview)\.\d{8}\.\d+)?$")

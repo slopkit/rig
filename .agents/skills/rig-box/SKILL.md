@@ -1,13 +1,14 @@
 ---
 name: rig-box
-description: Use when changing `rig box setup|status|token` (`rig-cli/src/rigbox/`), the NixOS `services.rig-box` module (`nix/rig-box/`), the T3 Code pin or provider seeding, T3's scoped runtime token, or the box tests.
+description: Use when changing `rig box setup|status|token` (`rig-cli/src/rigbox/`), a box add-on (`layers/*/box/`), the NixOS `services.rig-box` modules (`nix/rig-box/`), the T3 Code pin or provider seeding, an add-on's scoped runtime token, or the box tests.
 ---
 
 # Rig boxes
 
-A box runs `rig-runtime` and `t3 serve` side by side as one user, and T3's "Rig" provider
-launches the host's `rig acp`. Two installers build the same box: `rig box setup` on any
-Linux, `nixosModules.rig-box` on NixOS. The design and its as-implemented sections, including
+A box runs `rig-runtime` as a service of one user. The `t3-env` add-on runs `t3 serve`
+beside it, and T3's "Rig" provider launches the host's `rig acp`. Two installers build the
+same box: `rig box setup [--with t3-env]` on any Linux, `nixosModules.rig-box` or
+`rig-box-t3-env` on NixOS. The design and its as-implemented sections, including
 every step, file, port and the token convention, are in
 [`docs/superpowers/specs/2026-12-19-rig-box-design.md`](../../../docs/superpowers/specs/2026-12-19-rig-box-design.md);
 the decision is [`docs/adr/2026-12-19-t3-code-box-adr.md`](../../../docs/adr/2026-12-19-t3-code-box-adr.md).
@@ -15,12 +16,18 @@ Update the spec's as-implemented sections in the same change.
 
 ## Invariants
 
+- **The box core knows no add-on.** T3 code goes in `layers/t3-env/box/`; `rig-cli/src/rigbox/`
+  and `nix/rig-box/` stay free of it, apart from the one line that lists the add-on in
+  `addon.rs`. Add-on code is compiled into `rig`: never run code from an image or a registry
+  on the host.
+- **A box keeps its add-ons.** Setup and status include one that `AddOn::present` finds,
+  without `--with`.
 - **The two installers stay one box.** Port, token files, file modes, token scopes and the
-  seeding rules match between `rig-cli/src/rigbox/` and `nix/rig-box/`. Provider seeding
-  exists twice (`rigbox::t3_settings` and `nix/rig-box/seed-t3.py`), with the same tested
+  seeding rules match between the Rust steps and the NixOS modules. Provider seeding
+  exists twice (`settings.rs` and `seed-t3.py` in `layers/t3-env/box/`), with the same tested
   range, suffix rule, field check and upsert: change both.
-- **Bump T3 in both installers together:** `T3_PINNED_VERSION` (`rigbox.rs`), `nix/t3code.nix`
-  (version and both hashes), and `TESTED_MIN`/`TESTED_MAX` in both seeding copies when the new
+- **Bump T3 in both installers together:** `T3_PINNED_VERSION` (`layers/t3-env/box/mod.rs`),
+  `t3code.nix` next to it (version and both hashes), and `TESTED_MIN`/`TESTED_MAX` in both seeding copies when the new
   release line leaves the range.
 - **Ask, never escalate.** Every setup step checks first and is skipped when done; every change
   is a question that `--yes` answers; without a terminal and without `--yes` nothing changes.

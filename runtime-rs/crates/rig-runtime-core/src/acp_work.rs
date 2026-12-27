@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use rig_core::core::error::RigError;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::oneshot;
 
+use crate::lines::next_line;
 use crate::log::runtime_log;
 use crate::version::runtime_version;
 
@@ -569,14 +570,21 @@ pub async fn connect_acp_work(
     Ok(client)
 }
 
+/// Longest message a harness may send. It runs what the session's user wants,
+/// so the runtime does not hold more of it than this.
+const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 fn spawn_reader(inner: Arc<Inner>, stdout: ChildStdout) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.trim().is_empty() {
+        let mut stdout = BufReader::new(stdout);
+        while let Ok(Some(line)) = next_line(&mut stdout, MAX_MESSAGE_BYTES).await {
+            if line.cut {
+                runtime_log(format!(
+                    "a harness sent a message over {MAX_MESSAGE_BYTES} bytes; dropped it"
+                ));
                 continue;
             }
-            if let Ok(message) = serde_json::from_str::<Value>(&line) {
+            if let Ok(message) = serde_json::from_slice::<Value>(&line.bytes) {
                 dispatch(&inner, message).await;
             }
         }

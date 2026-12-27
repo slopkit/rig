@@ -391,6 +391,77 @@ impl SessionRegistry {
                 "session '{id}' has no agent to start over with"
             )));
         }
+        self.start_over(old, "was recycled")
+    }
+
+    /// Start the personal home `id` over on its agent's current image: its
+    /// processes and Nix overlay go, its home, workdir, id, name and tokens
+    /// stay. A home lives for months, so this is how it gets a new version of
+    /// its layers. The caller has checked that the image resolves
+    /// ([`Self::home_image_changed`]). Returns what [`Self::renew_recycled`]
+    /// does.
+    pub async fn update_home(&self, id: &str) -> Result<(SessionRecord, SessionSpec), RigError> {
+        let lock = self.runtime_lock(id);
+        let _guard = lock.lock().await;
+        let mut old = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        if !keeps_home(&old) || matches!(old.status, SessionStatus::Creating) {
+            return Err(RigError::new(format!(
+                "session '{id}' is {}, not a home to start over",
+                old.status.as_str()
+            )));
+        }
+        let backend = self
+            .backends
+            .get(old.backend.as_str())
+            .ok_or_else(|| RigError::new(format!("unknown backend '{}'", old.backend)))?;
+        backend.park(&mut old).await?;
+        // Parking takes a while. What another request wrote meanwhile counts,
+        // such as a resealed token bag.
+        let old = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        self.start_over(old, "is a home with a new image")
+    }
+
+    /// Whether the image of `record`'s agent is another one than `record` runs.
+    /// `false` when it cannot be resolved (the registry is down): what runs
+    /// keeps running.
+    pub async fn home_image_changed(&self, record: &SessionRecord) -> bool {
+        let Some(current) = record
+            .fs
+            .as_ref()
+            .and_then(|fs| fs.materialize_path.as_deref())
+        else {
+            return false;
+        };
+        let fetch = crate::backends::Fetch::for_tenants(
+            &crate::session_secrets::tenants_of_session(record),
+        );
+        match self.resolve_agent_materialize(&record.agent, fetch).await {
+            Ok(latest) => latest != current,
+            Err(err) => {
+                runtime_log(format!(
+                    "session {}: cannot look for a new image: {}",
+                    record.address(),
+                    err.message
+                ));
+                false
+            }
+        }
+    }
+
+    /// Replace `old` by a `creating` record with the same identity. The caller
+    /// holds the session's runtime lock.
+    fn start_over(
+        &self,
+        old: SessionRecord,
+        why: &str,
+    ) -> Result<(SessionRecord, SessionSpec), RigError> {
+        let id = old.id.as_str();
         let mut spec = spec_from_record(&old)
             .ok_or_else(|| RigError::new(format!("session '{id}' cannot be recreated")))?;
         spec.work = None;
@@ -421,8 +492,6 @@ impl SessionRegistry {
         record.avatar_url = old.avatar_url.clone();
         record.extra = old.extra.clone();
         record.handed_to = old.handed_to.clone();
-        record.home_token = old.home_token.clone();
-        record.home_token_jti = old.home_token_jti.clone();
         record.acp = old.acp.clone().map(|mut acp| {
             if acp.guest_workdir.is_none() {
                 acp.guest_workdir = spec.guest_workdir.clone();
@@ -432,9 +501,13 @@ impl SessionRegistry {
         // The sealed bag is the creating token's, not the old home's: the
         // fresh start gets it back, and the token keeps owning the session.
         record.own_as(&spec);
-        self.db.upsert(&record)?;
+        if !self.db.upsert(&record)? {
+            return Err(RigError::new(format!("session '{id}' not found")));
+        }
+        // The store kept a home's token and time of use.
+        let record = self.db.get(id)?.unwrap_or(record);
         runtime_log(format!(
-            "session {} was recycled; starting it over in {}",
+            "session {} {why}; starting it over in {}",
             record.address(),
             if keep_home {
                 "its kept home"
@@ -571,7 +644,7 @@ impl SessionRegistry {
         // restart must be marked idle first, or recovery errors and the whole
         // workflow stalls until a human recreates them.
         if let Some(backend) = self.backends.get("nix") {
-            record.status = SessionStatus::Idle;
+            let listed = std::mem::replace(&mut record.status, SessionStatus::Idle);
             let mut running = record.clone();
             // Hold the runtime lock for the whole start so a webhook delivered
             // during recovery waits for the service instead of POSTing to a
@@ -579,8 +652,12 @@ impl SessionRegistry {
             let lock = self.runtime_lock(&running.id);
             let _guard = lock.lock().await;
             // Exact under the lock (see `resume`): a session deleted since
-            // `recover` listed it is not started at all.
-            if self.db.is_tombstone(&running.id).unwrap_or(false) {
+            // `recover` listed it is not started at all, and one that started
+            // over since (a login to a home with a new image) is not put back.
+            if !matches!(
+                self.db.get(&running.id),
+                Ok(Some(now)) if now.created_at == record.created_at && now.status == listed
+            ) {
                 return;
             }
             if let Err(err) = backend.resume(&mut running).await {
@@ -1308,7 +1385,7 @@ mod tests {
     }
 
     /// `lifecycle.persistentHome`: recycle and the start-over keep the home
-    /// (a `t3-env` user's worktrees); the rest of recycle still runs.
+    /// (a personal home's worktrees); the rest of recycle still runs.
     #[tokio::test]
     async fn a_persistent_home_survives_recycle_and_the_start_over() {
         let (dir, store) = store();
@@ -1342,6 +1419,51 @@ mod tests {
             "mine"
         );
         assert!(!dir.path().join("sessions/s1/nix").exists());
+    }
+
+    /// A home in use for months takes a new image by starting over in place.
+    #[tokio::test]
+    async fn an_updated_home_keeps_its_files_name_and_tokens() {
+        let (dir, store) = store();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        std::fs::write(home.join("projects/f.txt"), "mine").unwrap();
+        std::fs::create_dir_all(dir.path().join("sessions/s1/nix/upper")).unwrap();
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        let mut record = store.get("s1").unwrap().unwrap();
+        record.name = Some("desk-0123456789ab".into());
+        record.status = SessionStatus::Idle;
+        record.token_jti = Some("j-owner".into());
+        store.upsert(&record).unwrap();
+        assert!(store.set_home_token("s1", "secret", "j-home").unwrap());
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        let err = registry.update_home("s1").await.unwrap_err();
+        assert!(err.message.contains("not a home"), "{}", err.message);
+        record.lifecycle.as_mut().unwrap().persistent_home = true;
+        store.upsert(&record).unwrap();
+
+        let (updated, spec) = registry.update_home("s1").await.unwrap();
+        assert_eq!(updated.status, SessionStatus::Creating);
+        assert_eq!(spec.id, "s1");
+        assert_eq!(updated.name.as_deref(), Some("desk-0123456789ab"));
+        assert_eq!(updated.token_jti.as_deref(), Some("j-owner"));
+        assert_eq!(updated.home_token.as_deref(), Some("secret"));
+        assert_eq!(updated.home_token_jti.as_deref(), Some("j-home"));
+        assert_eq!(
+            std::fs::read_to_string(home.join("projects/f.txt")).unwrap(),
+            "mine"
+        );
+        assert!(!dir.path().join("sessions/s1/nix").exists());
+        // The second of two connections waits for the first one's update.
+        assert!(registry.update_home("s1").await.is_err());
     }
 
     #[tokio::test]

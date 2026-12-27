@@ -1,24 +1,21 @@
-//! The home mapping that lets a thread session work on its T3 home's
-//! worktree.
+//! The home mapping that lets a session work in a directory of its owner's
+//! personal home.
 //!
-//! T3 keeps its worktrees in the home session's home (`~/.t3/worktrees/…`),
-//! so a thread's ACP `cwd` is a path inside `/home/agent`. When the caller
-//! owns a `t3-env` home, that cwd becomes a `host` workdir on the home's
-//! directory, which the runtime computes and checks itself: who may ask for
+//! An editor whose server runs in the home keeps its worktrees there, so the
+//! ACP `cwd` it sends is a path inside `/home/agent`. When the caller owns a
+//! home that declares `workspace`, that cwd becomes a `host` workdir on the
+//! home's directory, which the runtime computes and checks itself: who may ask for
 //! any other `host` workdir stays `session_ns::host_workdir_refusal`'s call.
 
 use std::path::Path;
 
-use rig_runtime_core::acp_catalog::same_agent;
 use rig_runtime_core::bwrap::GUEST_HOME;
+use rig_runtime_core::homes::{is_own_home_token, HomeLogins};
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::sessions::SessionRegistry;
 use rig_runtime_core::tokens::Token;
 
-/// The agent whose sessions are T3 homes.
-pub(crate) const HOME_AGENT: &str = rig_runtime_core::t3::AGENT;
-
-/// A thread session's workdir inside its home session's home.
+/// A session's workdir inside its owner's home session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MappedWorkdir {
     /// The home session `H`.
@@ -54,11 +51,11 @@ pub(crate) fn home_mapping(
     map_into(&home, rel, cwd).map(Some)
 }
 
-/// The T3 home session `token` works from: the one `t3-env` session it
-/// reaches. Several are ambiguous, so none is picked.
+/// The home session `token` works from: the one home with a `workspace` it
+/// owns. Several are ambiguous, so none is picked.
 ///
 /// A home token resolves to the home that holds it. Any other token
-/// resolves to the home its owner id owns ([`rig_runtime_core::t3::owns_home`]),
+/// resolves to the home its owner id owns ([`HomeLogins::owns`]),
 /// so the administrative token, which reaches every session, owns only the
 /// homes it created. A home token delegating to the same owner counts as that
 /// owner.
@@ -66,36 +63,38 @@ pub(crate) fn home_of(
     token: &Token,
     registry: &SessionRegistry,
 ) -> Result<Option<SessionRecord>, String> {
+    let homes = registry.homes();
     let sessions = registry.list().map_err(|err| err.message)?;
     if token.delegate_of().is_some() {
-        if let Some(own) = sessions.iter().find(|session| {
-            is_home(session) && rig_runtime_core::t3::is_own_home_token(token, session)
-        }) {
+        if let Some(own) = sessions
+            .iter()
+            .find(|session| is_own_home_token(token, session) && is_workspace(homes, session))
+        {
             return Ok(Some(own.clone()));
         }
     }
-    let mut homes = sessions
+    let mut owned = sessions
         .into_iter()
-        .filter(|session| is_home(session) && rig_runtime_core::t3::owns_home(token, session));
-    let Some(home) = homes.next() else {
+        .filter(|session| homes.owns(token, session) && is_workspace(homes, session));
+    let Some(home) = owned.next() else {
         return Ok(None);
     };
-    if homes.next().is_some() {
+    if owned.next().is_some() {
         return Err(format!(
-            "this token reaches more than one {HOME_AGENT} session, so a cwd in {GUEST_HOME} \
-             names no single home; pass _meta.rig.workdir"
+            "this token owns more than one home session, so a cwd in {GUEST_HOME} names no \
+             single home; pass _meta.rig.workdir"
         ));
     }
     Ok(Some(home))
 }
 
-fn is_home(session: &SessionRecord) -> bool {
-    same_agent(&session.agent, HOME_AGENT)
-        && session.fs.is_some()
-        && !matches!(
-            session.status,
-            SessionStatus::Recycled | SessionStatus::Unbound | SessionStatus::Failed
-        )
+fn is_workspace(homes: &HomeLogins, session: &SessionRecord) -> bool {
+    !matches!(
+        session.status,
+        SessionStatus::Recycled | SessionStatus::Unbound | SessionStatus::Failed
+    ) && homes
+        .declaration(session)
+        .is_some_and(|home| home.workspace)
 }
 
 fn map_into(home: &SessionRecord, rel: &str, cwd: &str) -> Result<MappedWorkdir, String> {
@@ -145,7 +144,7 @@ mod tests {
     use rig_runtime_core::store::SessionStore;
 
     fn registry(dir: &Path) -> std::sync::Arc<SessionRegistry> {
-        SessionRegistry::new(
+        let registry = SessionRegistry::new(
             dir,
             dir,
             rig_runtime_core::sessions::LifecycleDefaults {
@@ -153,7 +152,9 @@ mod tests {
                 recycle_after_ms: 0,
             },
         )
-        .expect("registry")
+        .expect("registry");
+        registry.set_homes(HomeLogins::parse("desk=desk-env").expect("logins"));
+        registry
     }
 
     fn seed(dir: &Path, record: &SessionRecord) {
@@ -190,8 +191,16 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
-            materialize_path: None,
+            // What the image declares, beside the home the session writes.
+            materialize_path: Some(home.with_extension("agent").to_string_lossy().into_owned()),
         });
+        let agent_dir = home.with_extension("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::write(
+            agent_dir.join("runtime.json"),
+            r#"{"home":{"workspace":true}}"#,
+        )
+        .expect("runtime.json");
         record
     }
 
@@ -200,7 +209,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("sessions/h1/home");
         std::fs::create_dir_all(home.join(".t3/worktrees/p/t1")).unwrap();
-        let home_record = record("h1", HOME_AGENT, &home);
+        let home_record = record("h1", "desk-env", &home);
         let mapped = map_into(
             &home_record,
             ".t3/worktrees/p/t1",
@@ -226,7 +235,7 @@ mod tests {
         let workdir = dir.path().join("workdirs/h1");
         std::fs::create_dir_all(workdir.join("test")).unwrap();
         std::os::unix::fs::symlink(&home, workdir.join("link")).unwrap();
-        let mut home_record = record("h1", HOME_AGENT, &home);
+        let mut home_record = record("h1", "desk-env", &home);
         home_record.fs.as_mut().unwrap().workdir_host_path = workdir.to_string_lossy().into_owned();
         let map = |rel: &str| map_into(&home_record, rel, &format!("/home/agent/{rel}"));
         let host = |rel: &str| map(rel).expect(rel).host_path;
@@ -247,7 +256,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("elsewhere"), home.join(".t3/out")).unwrap();
         std::os::unix::fs::symlink(home.join(".t3"), home.join("inside")).unwrap();
-        let home_record = record("h1", HOME_AGENT, &home);
+        let home_record = record("h1", "desk-env", &home);
         for (rel, why) in [
             (".t3/../..", "dot-dot"),
             (".t3/out", "symlink out"),
@@ -268,7 +277,7 @@ mod tests {
         let registry = registry(dir.path());
         let home = dir.path().join("sessions/h1/home");
         std::fs::create_dir_all(home.join(".t3/w")).unwrap();
-        let mut home_record = record("h1", HOME_AGENT, &home);
+        let mut home_record = record("h1", "desk-env", &home);
         home_record.creator_token = Some("owner".to_string());
         seed(dir.path(), &home_record);
 
@@ -319,7 +328,7 @@ mod tests {
         for (id, owner, home_jti) in [("h1", "j-one", "j-home-1"), ("h2", "j-two", "j-home-2")] {
             let home = dir.path().join(format!("sessions/{id}/home"));
             std::fs::create_dir_all(home.join(".t3/w")).unwrap();
-            let mut record = record(id, HOME_AGENT, &home);
+            let mut record = record(id, "desk-env", &home);
             record.token_jti = Some(owner.to_string());
             record.home_token_jti = Some(home_jti.to_string());
             seed(dir.path(), &record);

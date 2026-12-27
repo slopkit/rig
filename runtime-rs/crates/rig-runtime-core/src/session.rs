@@ -125,7 +125,7 @@ pub struct SessionLifecycle {
     #[serde(default)]
     pub keep_paths: Vec<String>,
     /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
-    /// home is the user's workspace, such as `t3-env`'s.
+    /// home is the user's workspace (a personal home, [`crate::homes`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent_home: bool,
 }
@@ -216,7 +216,7 @@ pub struct SessionRecord {
     /// ([`crate::session_origin::session_tenants`]). Not a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_key: Option<String>,
-    /// A `t3-env` home session's home token: the JWT its exec and shell
+    /// A personal home's home token: the JWT its exec and shell
     /// entries get as `RIG_RUNTIME_TOKEN`. Like `env`, never serialized; the
     /// store keeps it sealed to the runner key (`homeTokenSealed`).
     #[serde(skip_serializing)]
@@ -227,6 +227,11 @@ pub struct SessionRecord {
     /// session itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_token_jti: Option<String>,
+    /// When a client was last connected to this personal home. Its declared
+    /// service runs for a while after that
+    /// ([`crate::homes::HomeService::stop_unused_after_ms`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -312,6 +317,25 @@ impl SessionRecord {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
         self.trigger_key = spec.trigger_key.clone();
+    }
+
+    /// Take from `stored`, the row a create replaces, what no backend knows and
+    /// what may have changed while the create ran: the ACP model selection, who
+    /// holds the turn, the tokens of a personal home that starts over, and the
+    /// token that owns the session with its bag: one that replaced it takes the
+    /// session over, a home under another name, and a request may have resealed
+    /// the bag.
+    pub fn keep_from(&mut self, stored: SessionRecord) {
+        self.acp = stored.acp;
+        self.handed_to = stored.handed_to;
+        self.home_token = stored.home_token;
+        self.home_token_jti = stored.home_token_jti;
+        self.home_used_at = stored.home_used_at;
+        if stored.token_jti.is_some() {
+            self.name = stored.name;
+            self.token_jti = stored.token_jti;
+            self.bag = stored.bag;
+        }
     }
 
     /// The record as a caller that only manages the session sees it
@@ -437,6 +461,40 @@ pub struct HomeSeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The administrator's grants name a home by its token's id, so a home that
+    /// starts over on a new image must come back with the same token.
+    #[test]
+    fn a_create_keeps_the_tokens_of_the_home_it_replaces() {
+        let stored = SessionRecord {
+            name: Some("desk-new".into()),
+            token_jti: Some("j-owner".into()),
+            bag: BTreeMap::from([("KEY".to_string(), "resealed".to_string())]),
+            home_token: Some("secret".into()),
+            home_token_jti: Some("j-home".into()),
+            home_used_at: Some("2026-12-27T00:00:00.000Z".into()),
+            ..Default::default()
+        };
+        let mut created = SessionRecord {
+            token_jti: Some("j-owner".into()),
+            ..Default::default()
+        };
+        created.keep_from(stored.clone());
+        assert_eq!(created.home_token, stored.home_token);
+        assert_eq!(created.home_token_jti, stored.home_token_jti);
+        assert_eq!(created.home_used_at, stored.home_used_at);
+        assert_eq!(created.bag, stored.bag);
+        // Another token took the home over while it started.
+        let mut old = SessionRecord {
+            name: Some("desk-old".into()),
+            token_jti: Some("j-replaced".into()),
+            ..Default::default()
+        };
+        old.keep_from(stored.clone());
+        assert_eq!(old.name, stored.name);
+        assert_eq!(old.token_jti, stored.token_jti);
+        assert_eq!(old.bag, stored.bag);
+    }
 
     /// What a backend's create does before the session's first start, whose
     /// layer secrets resolve for the record's tenants.
