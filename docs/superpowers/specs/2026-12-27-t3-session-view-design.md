@@ -84,6 +84,8 @@ T3, archiving is the user putting a thread away: it takes no more messages. So
 neither side sets the other:
 
 - A session rig archives stays a normal, active thread that wakes on a message.
+  The runtime's session list leaves archived and recycled sessions out unless asked
+  (`include=all`), so the helper asks.
 - Archiving a thread leaves the session alone, and later turns do not bring the
   thread back. T3 cancels a busy thread's work when it is archived
   (`Orchestrator.ts`), so for these threads that cancel must not reach the
