@@ -323,6 +323,11 @@ try {
   if (pid < 999999999) try { process.kill(pid) } catch {}
   await sleep(1000)
   console.log(`${checks - failures}/${checks}`)
+  if (failures) {
+    // CI keeps no files of a failed run.
+    const logs = { status: [STATE, 'status'], helper: [STATE, 'helper.log'], adapter: [STATE, 'adapter.log'], T3: [LAUNCH, 'server.log'], runtime: [W, 'runtime.log'] }
+    for (const [name, at] of Object.entries(logs)) console.log(`--- ${name}\n${(file(...at) ?? '(none)').split('\n').slice(-30).join('\n')}`)
+  }
   if (failures || options.keep) console.log(`logs in ${W}`)
   else {
     // Stores are read-only and overlay work folders have no rights at all.
