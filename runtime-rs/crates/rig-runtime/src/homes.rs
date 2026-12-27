@@ -162,6 +162,11 @@ fn minting() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Written while a token takes over the sessions of the one it replaces. A login
+/// that finds no home yet creates one under a read, or it would take the name of
+/// the home that is about to move.
+pub(crate) static HANDING_OVER: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 pub(crate) fn home_token(state: &AppState, id: &str) -> Option<String> {
     let _minting = minting();
     let record = state.registry.get(id).ok()??;

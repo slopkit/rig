@@ -315,6 +315,13 @@ impl SessionRegistry {
 
     /// [`Self::run_create`] for a caller that holds the session's create lock.
     async fn run_create_locked(&self, spec: SessionSpec) -> SessionRecord {
+        // Its token may have been revoked before the create got the lock: a
+        // session that was retired stays so.
+        if let Ok(Some(stored)) = self.db.get(&spec.id) {
+            if stored.status != SessionStatus::Creating {
+                return stored;
+            }
+        }
         // The roots the backend holds while it creates (`gc::hold_roots`) are
         // released once the record that names them is written, or the create
         // failed: on every return below.
@@ -338,16 +345,16 @@ impl SessionRegistry {
                 if record.token_jti.is_none() {
                     record.set_bag(spec.bag.as_ref());
                 }
-                if let Ok(Some(stored)) = self.db.get(&record.id) {
-                    record.keep_from(stored);
-                }
                 // Write under the runtime lock, which a tombstoning DELETE
-                // holds from its stop to its tombstone: the write lands either
-                // before (and that stop sees what the create started) or
+                // holds from its stop to its tombstone, and a token that takes
+                // the session over: the write lands either before (and that stop sees what the create started) or
                 // after (and is refused).
                 let written = {
                     let runtime = self.runtime_lock(&record.id);
                     let _runtime = runtime.lock().await;
+                    if let Ok(Some(stored)) = self.db.get(&record.id) {
+                        record.keep_from(stored);
+                    }
                     let written = self.db.upsert(&record);
                     if matches!(written, Ok(false)) {
                         // Deleted while it was being created: stop what the

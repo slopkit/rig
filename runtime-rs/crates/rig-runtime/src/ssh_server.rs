@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::http::{header, HeaderValue};
@@ -34,7 +34,7 @@ use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
 use russh::server::{Auth, Handler, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelWriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::cut_stream::{CutStream, Cutter};
 use crate::session_listeners;
@@ -178,9 +178,9 @@ impl RigSsh {
             cutter: Some(cutter),
             _guard: None,
             user: String::new(),
-            channels: HashMap::new(),
+            channels: Arc::default(),
             minted: Arc::default(),
-            ended: tokio::sync::watch::channel(false).0,
+            ended: watch::channel(false).0,
             _home: None,
         }
     }
@@ -213,11 +213,11 @@ struct Connection {
     _guard: Option<AbortOnDrop>,
     /// The username it logged in with: the session or agent it addresses.
     user: String,
-    channels: HashMap<ChannelId, Pending>,
+    channels: Arc<Mutex<HashMap<ChannelId, Pending>>>,
     /// In-memory tokens handed to this connection's API channels.
-    minted: Arc<std::sync::Mutex<Vec<String>>>,
-    /// `true` once the login no longer holds: the connection's jobs end.
-    ended: tokio::sync::watch::Sender<bool>,
+    minted: Arc<Mutex<Vec<String>>>,
+    /// `true` once the login no longer holds: the connection's channels end.
+    ended: watch::Sender<bool>,
     /// Keeps the home this connection logged in to in use.
     _home: Option<crate::home_service::Connected>,
 }
@@ -228,9 +228,33 @@ impl Drop for Connection {
     }
 }
 
-fn revoke_minted(state: &AppState, minted: &std::sync::Mutex<Vec<String>>) {
-    let mut minted = minted.lock().unwrap_or_else(|e| e.into_inner());
-    for secret in minted.drain(..) {
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Settles once the login no longer holds, and never when the client just left.
+async fn revoked(ended: &watch::Receiver<bool>) {
+    if ended.clone().wait_for(|ended| *ended).await.is_err() {
+        std::future::pending().await
+    }
+}
+
+/// Copy between a channel and `other` until both are done or the login no longer
+/// holds. The connection waits for whoever holds a full channel, so nothing else
+/// may hold this one.
+async fn carry<S>(channel: Channel<Msg>, mut other: S, ended: watch::Receiver<bool>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut channel = channel.into_stream();
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut channel, &mut other) => {}
+        () = revoked(&ended) => {}
+    }
+}
+
+fn revoke_minted(state: &AppState, minted: &Mutex<Vec<String>>) {
+    for secret in locked(minted).drain(..) {
         state.tokens.revoke(&secret);
     }
 }
@@ -278,6 +302,8 @@ impl Drop for AbortOnDrop {
 /// How often a connection checks its login without being told to: a token
 /// expires on its own.
 const RECHECK: Duration = Duration::from_secs(30);
+/// What a `rig-api` channel holds of either direction.
+const API_BUFFER: usize = 64 * 1024;
 /// How long a client that is told to leave may take.
 const LEAVE: Duration = Duration::from_secs(2);
 
@@ -304,7 +330,8 @@ impl Connection {
         mode: Mode,
         session: &mut Session,
     ) -> Result<(), russh::Error> {
-        let (Some(token), Some(pending)) = (self.token(), self.channels.remove(&id)) else {
+        let (Some(token), Some(pending)) = (self.token(), locked(&self.channels).remove(&id))
+        else {
             session.channel_failure(id)?;
             return Ok(());
         };
@@ -451,6 +478,7 @@ impl Handler for Connection {
         };
         let (state, handle) = (self.state.clone(), session.handle());
         let (minted, ended) = (self.minted.clone(), self.ended.clone());
+        let channels = self.channels.clone();
         let cutter = self.cutter.take();
         self._guard = Some(AbortOnDrop(tokio::spawn(async move {
             loop {
@@ -458,7 +486,10 @@ impl Handler for Connection {
                 if login.current(&state).is_none() {
                     let why = "the key's token was revoked, replaced or has expired";
                     revoke_minted(&state, &minted);
-                    let _ = ended.send(true);
+                    // Every channel goes: the connection waits for one that is
+                    // full, and then neither leaves nor notices the cut.
+                    let _ = ended.send_replace(true);
+                    locked(&channels).clear();
                     // The client may ignore this, or never let it be sent.
                     let reason = russh::Disconnect::ByApplication;
                     let leave = handle.disconnect(reason, why.to_string(), "en".to_string());
@@ -483,7 +514,10 @@ impl Handler for Connection {
         channel: Channel<Msg>,
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        self.channels.insert(
+        if self.token().is_none() {
+            return Ok(false);
+        }
+        locked(&self.channels).insert(
             channel.id(),
             Pending {
                 channel,
@@ -499,7 +533,7 @@ impl Handler for Connection {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.channels.remove(&channel);
+        locked(&self.channels).remove(&channel);
         Ok(())
     }
 
@@ -515,7 +549,7 @@ impl Handler for Connection {
         _modes: &[(russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        match self.channels.get_mut(&channel) {
+        match locked(&self.channels).get_mut(&channel) {
             Some(pending) => {
                 pending.terminal = Some(Terminal {
                     term: term.to_string(),
@@ -539,7 +573,7 @@ impl Handler for Connection {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let locale = variable_name == "LANG" || variable_name.starts_with("LC_");
-        match self.channels.get_mut(&channel) {
+        match locked(&self.channels).get_mut(&channel) {
             Some(pending) if locale => {
                 pending
                     .env
@@ -561,21 +595,21 @@ impl Handler for Connection {
             session.channel_failure(id)?;
             return Ok(());
         };
-        let Some(pending) = self.channels.remove(&id) else {
+        let Some(pending) = locked(&self.channels).remove(&id) else {
             session.channel_failure(id)?;
             return Ok(());
         };
         // The whole grant: a JWT's `agents` and the sessions it owns hold over
         // the API exactly as over its own bearer.
         let minted = self.state.tokens.mint_grant(&token);
-        self.minted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(minted.token.clone());
+        locked(&self.minted).push(minted.token.clone());
         session.channel_success(id)?;
         let app = with_bearer(self.app.clone(), &minted.token);
+        // A request's handler may keep its end for as long as it likes.
+        let (near, far) = tokio::io::duplex(API_BUFFER);
+        tokio::spawn(carry(pending.channel, far, self.ended.subscribe()));
         tokio::spawn(async move {
-            let io = hyper_util::rt::TokioIo::new(pending.channel.into_stream());
+            let io = hyper_util::rt::TokioIo::new(near);
             let service = hyper_util::service::TowerToHyperService::new(app);
             if let Err(err) = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -671,17 +705,14 @@ impl Handler for Connection {
             Duration::from_secs(10),
         )
         .await;
-        let mut stream = match stream {
+        let stream = match stream {
             Ok(stream) => stream,
             Err(err) => {
                 tracing::info!("ssh: forward to {host_to_connect}:{port_to_connect} failed: {err}");
                 return Ok(false);
             }
         };
-        tokio::spawn(async move {
-            let mut channel = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut channel, &mut stream).await;
-        });
+        tokio::spawn(carry(channel, stream, self.ended.subscribe()));
         Ok(true)
     }
 }
@@ -766,29 +797,56 @@ struct Job {
     token: Token,
     login: Option<Login>,
     /// Turns `true` when the login no longer holds.
-    ended: tokio::sync::watch::Receiver<bool>,
+    ended: watch::Receiver<bool>,
     user: String,
     mode: Mode,
     terminal: Option<Terminal>,
     env: Vec<(String, String)>,
 }
 
-type Writer = ChannelWriteHalf<Msg>;
+/// The client's end of a channel that runs something.
+struct Writer {
+    channel: ChannelWriteHalf<Msg>,
+    ended: watch::Receiver<bool>,
+}
+
+impl Writer {
+    /// Write to stream `stream` (0 data, 1 stderr), as fast as the client reads.
+    /// `false` when nobody will: the login no longer holds, or the client left.
+    async fn send(&self, stream: u32, data: &[u8]) -> bool {
+        let write = async {
+            match stream {
+                0 => self.channel.data(data).await,
+                ext => self.channel.extended_data(ext, data).await,
+            }
+        };
+        let mut ended = self.ended.clone();
+        tokio::select! {
+            sent = write => sent.is_ok(),
+            // Ends also with the connection, which wakes no writer.
+            _ = ended.wait_for(|ended| *ended) => false,
+        }
+    }
+}
 
 impl Job {
     async fn run(self, channel: Channel<Msg>) {
         let (mut read, write) = channel.split();
+        let write = Writer {
+            channel: write,
+            ended: self.ended.clone(),
+        };
         // Drain the channel from the start: the connection stalls while one
         // channel's queue is full, and a client may send its whole stdin
         // before the session is ready.
         let (input_tx, mut input) = mpsc::unbounded_channel::<Input>();
-        let mut ended = self.ended.clone();
+        let ended = self.ended.clone();
         let forward = tokio::spawn(async move {
             loop {
                 // A login that ended closes the input, which ends the command.
                 let message = tokio::select! {
                     message = read.wait() => message,
-                    _ = ended.wait_for(|ended| *ended) => None,
+                    () = revoked(&ended) => None,
                 };
                 let Some(message) = message else { break };
                 let item = match message {
@@ -819,9 +877,9 @@ impl Job {
                 refusal.code
             }
         };
-        let _ = write.exit_status(code).await;
-        let _ = write.eof().await;
-        let _ = write.close().await;
+        let _ = write.channel.exit_status(code).await;
+        let _ = write.channel.eof().await;
+        let _ = write.channel.close().await;
         forward.abort();
     }
 
@@ -840,7 +898,7 @@ impl Job {
         } else {
             text.to_string()
         };
-        let _ = write.extended_data(1, text.as_bytes()).await;
+        write.send(1, text.as_bytes()).await;
     }
 
     async fn progress(&self, write: &Writer, line: &str) {
@@ -930,6 +988,7 @@ impl Job {
         }
         self.progress(write, &format!("updating {}", home.address()))
             .await;
+        self.still_valid()?;
         crate::homes::update(&self.state, &home)
             .await
             .map_err(|err| Refusal::failed(err.message))
@@ -1012,11 +1071,14 @@ impl Job {
             trigger_key: None,
         };
         let registry = &self.state.registry;
+        let handing_over = crate::homes::HANDING_OVER.read().await;
+        self.still_valid()?;
         let begun = if registry.homes().agent(&self.user).is_some() {
             registry.begin_home(&mut spec)
         } else {
             registry.begin_create(&mut spec)
         };
+        drop(handing_over);
         match begun {
             Ok(record) => {
                 self.progress(write, &format!("starting {agent} as {name}"))
@@ -1194,7 +1256,12 @@ async fn run_piped(
     let code = loop {
         tokio::select! {
             chunk = output.recv(), if output_open => match chunk {
-                Some(chunk) => send(write, chunk).await,
+                Some((stream, data)) => {
+                    if !write.send(stream, &data).await {
+                        let _ = child.kill().await;
+                        return Ok(255);
+                    }
+                }
                 None => output_open = false,
             },
             item = input.recv() => match item {
@@ -1222,7 +1289,7 @@ async fn run_piped(
     // What the command wrote before it exited is still in the pipes.
     while output_open {
         match tokio::time::timeout(OUTPUT_GRACE, output.recv()).await {
-            Ok(Some(chunk)) => send(write, chunk).await,
+            Ok(Some((stream, data))) => output_open = write.send(stream, &data).await,
             Ok(None) | Err(_) => output_open = false,
         }
     }
@@ -1235,13 +1302,6 @@ fn exit_code(status: std::process::ExitStatus) -> u32 {
         Some(code) => code as u32,
         None => 128 + status.signal().unwrap_or(0) as u32,
     }
-}
-
-async fn send(write: &Writer, (stream, data): (u32, Vec<u8>)) {
-    let _ = match stream {
-        0 => write.data(&data[..]).await,
-        ext => write.extended_data(ext, &data[..]).await,
-    };
 }
 
 /// Write what arrives on `rx` to a child's stdin; closing `rx` closes it.
@@ -1283,7 +1343,10 @@ async fn run_pty(
         tokio::select! {
             bytes = pty.output.recv() => match bytes {
                 Some(bytes) => {
-                    let _ = write.data(&bytes[..]).await;
+                    if !write.send(0, &bytes).await {
+                        pty.kill();
+                        return Ok(255);
+                    }
                 }
                 None => break,
             },
@@ -2981,43 +3044,105 @@ mod tests {
         }
     }
 
-    /// A command that runs when the token is revoked ends.
+    /// A session at `root` that a new token owns, the token and its key.
+    fn owned(runner: &Runner, root: &str) -> (String, russh::keys::PrivateKey) {
+        let (jti, key) = jwt_key(runner, "one", &[scope::ACP], None);
+        let (state, dir) = (&runner.state, runner.dir.path());
+        let id = seed(state, dir, "mine", root, SessionStatus::Idle);
+        let store = rig_runtime_core::store::SessionStore::open(dir).unwrap();
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.token_jti = Some(jti.clone());
+        store.upsert(&record).unwrap();
+        (jti, key)
+    }
+
+    async fn within_20s(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not in time: {what}");
+    }
+
+    /// Commands that run when the token is revoked end, also one whose output
+    /// the client does not take.
     #[tokio::test]
     async fn revoking_a_token_ends_what_its_connection_runs() {
         let Some(tools) = tools() else { return };
+        for flood in ["", "head -c 100000000 /dev/zero & "] {
+            let runner = runner().await;
+            let root = fake_root(runner.dir.path(), &tools);
+            let (gone, key) = owned(&runner, &root);
+            let handle = runner.connect("mine", &key).await;
+            let mut channel = handle.channel_open_session().await.unwrap();
+            // Ends with its input, and leaves a mark.
+            let command =
+                format!("echo on; {flood}cat <&0 > /dev/null; echo off > /home/agent/ended");
+            channel.exec(true, command).await.unwrap();
+            while !matches!(channel.wait().await, Some(ChannelMsg::Data { .. })) {}
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let ended = runner.dir.path().join("mine-home/ended");
+            assert!(!ended.exists());
+            let bags = runner.state.tokens.jwt().unwrap();
+            bags.revoke(&Token::administrative(), &gone).unwrap();
+            recheck_logins();
+            within_20s("the command ends", || ended.exists()).await;
+        }
+    }
+
+    /// The connection waits for a channel that nobody reads, and must end all
+    /// the same.
+    #[tokio::test]
+    async fn a_full_channel_does_not_keep_a_revoked_connection() {
+        let deaf = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = u32::from(deaf.local_addr().unwrap().port());
+        for forward in [true, false] {
+            let runner = runner().await;
+            let (gone, key) = owned(&runner, "/nix/store/none");
+            serve(runner.dir.path(), "mine", port);
+            let handle = runner.connect("mine", &key).await;
+            let channel = if forward {
+                handle
+                    .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+                    .await
+                    .unwrap()
+            } else {
+                // One that never says what it is for.
+                handle.channel_open_session().await.unwrap()
+            };
+            let flood = vec![0u8; 32 * 1024 * 1024];
+            let sent = tokio::time::timeout(Duration::from_secs(2), channel.data(&flood[..]));
+            assert!(sent.await.is_err(), "it is full");
+            let bags = runner.state.tokens.jwt().unwrap();
+            bags.revoke(&Token::administrative(), &gone).unwrap();
+            recheck_logins();
+            within_20s("the connection ends", || handle.is_closed()).await;
+        }
+    }
+
+    /// The new token has the key before it has the home.
+    #[tokio::test]
+    async fn a_login_waits_for_a_home_that_changes_hands() {
         let runner = runner().await;
-        let root = fake_root(runner.dir.path(), &tools);
-        let (gone, key) = jwt_key(&runner, "one", &[scope::ACP], None);
-        let id = seed(
-            &runner.state,
-            runner.dir.path(),
-            "mine",
-            &root,
-            SessionStatus::Idle,
-        );
-        let store = rig_runtime_core::store::SessionStore::open(runner.dir.path()).unwrap();
-        let mut record = store.get(&id).unwrap().unwrap();
-        record.token_jti = Some(gone.clone());
-        store.upsert(&record).unwrap();
-        let handle = runner.connect("mine", &key).await;
-        let mut channel = handle.channel_open_session().await.unwrap();
-        // Ends with its input, and leaves a mark.
-        channel
-            .exec(true, "echo on; cat; echo off > /home/agent/ended")
-            .await
-            .unwrap();
-        while !matches!(channel.wait().await, Some(ChannelMsg::Data { .. })) {}
-        let bags = runner.state.tokens.jwt().unwrap();
-        bags.revoke(&Token::administrative(), &gone).unwrap();
-        recheck_logins();
-        let ended = runner.dir.path().join("mine-home/ended");
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !ended.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the command ends");
+        let (jti, key) = jwt_key(&runner, "one", &[scope::ACP, scope::SESSION_CREATE], None);
+        let handing_over = crate::homes::HANDING_OVER.write().await;
+        let handle = runner.connect("desk", &key).await;
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "true").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let registry = &runner.state.registry;
+        assert!(registry.list().unwrap().is_empty());
+        let mut spec = SessionSpec {
+            name: Some(homes::home_name("desk", &jti)),
+            ..spec_named("desk-env")
+        };
+        let home = registry.begin_home(&mut spec).unwrap().id;
+        drop(handing_over);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ids: Vec<String> = registry.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, [home]);
     }
 
     #[test]
