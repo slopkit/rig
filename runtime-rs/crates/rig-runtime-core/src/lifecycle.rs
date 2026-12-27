@@ -37,7 +37,7 @@ pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -
 /// Pure selection of sessions due for a lifecycle transition at `now`.
 ///
 /// `stopped_archive_after_ms` is runtime-wide (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`):
-/// an editor's `session/close` stops a session, and nothing else would ever
+/// an editor's `session/close` stops the session it created, and nothing else would ever
 /// move it on. Once archived it takes the session's own recycle timer.
 ///
 /// A timer of `0` never fires: `t3-env` declares `idleTimeoutMs = 0` and

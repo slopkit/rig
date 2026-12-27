@@ -213,6 +213,21 @@ impl Token {
         self.jti.clone().or_else(|| self.opaque_id.clone())
     }
 
+    /// This token itself, as the creator of an ACP session: the JWT's `jti`,
+    /// the opaque token's id, or [`ADMIN_OWNER`]. Unlike [`Self::owner_id`], a
+    /// home token is not its owner here, so a client in a home that opens a
+    /// session its owner started elsewhere is not that session's creator.
+    /// `None` for a session-bound token, which creates nothing.
+    pub fn creator_id(&self) -> Option<String> {
+        if self.session_id.is_some() {
+            return None;
+        }
+        if self.is_administrative() {
+            return Some(ADMIN_OWNER.to_string());
+        }
+        self.jti.clone().or_else(|| self.opaque_id.clone())
+    }
+
     /// The owner id a home token delegates to (`delegateOf`), `None` for any
     /// other token.
     pub fn delegate_of(&self) -> Option<&str> {

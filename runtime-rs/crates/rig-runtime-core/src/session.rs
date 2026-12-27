@@ -152,6 +152,12 @@ pub struct AcpBinding {
     /// The client's `cwd`. An unbound session has no filesystem to keep it in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_workdir: Option<String>,
+    /// The token whose `session/new` created this session
+    /// ([`crate::tokens::Token::creator_id`]). Its `session/close` stops the
+    /// session; any other client's only detaches that client. `None` for a
+    /// session no ACP client created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// A session as returned by the API and persisted. Unknown fields round-trip
@@ -575,6 +581,7 @@ mod tests {
                 selectable: true,
                 inner_model: Some("deepseek-v4".into()),
                 guest_workdir: Some("/home/dev/project".into()),
+                created_by: Some("admin".into()),
             }),
             ..Default::default()
         };

@@ -370,6 +370,22 @@ impl crate::sessions::SessionRegistry {
         Ok(Some(record))
     }
 
+    /// Record `creator` ([`crate::tokens::Token::creator_id`]) as the ACP
+    /// client that created session `id`: only its `session/close` stops the
+    /// session. Returns the updated record.
+    pub fn adopt_acp_creator(
+        &self,
+        id: &str,
+        creator: &str,
+    ) -> Result<Option<SessionRecord>, RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(None);
+        };
+        record.acp.get_or_insert_with(Default::default).created_by = Some(creator.to_string());
+        self.store().upsert(&record)?;
+        Ok(Some(record))
+    }
+
     /// Hand session `id` to the opaque token `token_id`, so it reaches the
     /// session ([`crate::tokens::Token::reaches_session`]). Returns whether
     /// the session exists.

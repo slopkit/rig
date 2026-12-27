@@ -82,6 +82,7 @@ impl SessionRegistry {
             selectable: true,
             inner_model: None,
             guest_workdir,
+            created_by: None,
         });
         self.db.upsert(&record)?;
         Ok(record)

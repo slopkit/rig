@@ -61,7 +61,7 @@ use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
 use rig_runtime_core::store::SessionUsage;
-use rig_runtime_core::tokens::{scope, Token, TokenStore};
+use rig_runtime_core::tokens::{scope, Token, TokenStore, ADMIN_OWNER};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -515,10 +515,34 @@ fn caller_of(shared: &SharedScope) -> Option<Token> {
     }
 }
 
+/// Who a session this connection creates is created by
+/// ([`Token::creator_id`]); `None` when it can create none.
+fn creator_of(shared: &SharedScope) -> Option<String> {
+    match &*shared.lock().expect("acp scope") {
+        AcpScope::Global => Some(ADMIN_OWNER.to_string()),
+        AcpScope::Caller(token) => token.creator_id(),
+        AcpScope::FirstMessage | AcpScope::Session(_) => None,
+    }
+}
+
 /// Whether a caller may reach `record`: the sessions it created
 /// ([`Token::reaches_session`], the rule every surface shares).
 fn reaches(token: &Token, record: &SessionRecord) -> bool {
     token.reaches_session(record)
+}
+
+/// Record this connection's token as the creator of the session it just made.
+fn adopt_acp_creator(
+    registry: &SessionRegistry,
+    shared: &SharedScope,
+    id: &str,
+) -> Result<Option<SessionRecord>, agent_client_protocol::Error> {
+    match creator_of(shared) {
+        Some(creator) => registry
+            .adopt_acp_creator(id, &creator)
+            .map_err(|err| internal_error(err.message)),
+        None => Ok(None),
+    }
 }
 
 /// The runner's agent catalog as `caller` may see it.
@@ -614,6 +638,7 @@ fn build_agent(
     let live_sessions = LiveSessions::default();
     let load_live = live_sessions.clone();
     let prompt_live = live_sessions.clone();
+    let close_live = live_sessions.clone();
     let cancel_scope = scope.clone();
     let cancel_registry = registry.clone();
     let close_registry = registry.clone();
@@ -652,8 +677,9 @@ fn build_agent(
                 let mut capabilities = AgentCapabilities::new().load_session(true);
                 capabilities.session_capabilities = SessionCapabilities::new()
                     .list(SessionListCapabilities::new())
-                    // Closing stops the session's processes and keeps it
-                    // loadable, which is what an editor's thread teardown wants.
+                    // Closing stops a session this client created and keeps it
+                    // loadable, which is what an editor's thread teardown
+                    // wants. Any other session is only let go of.
                     .close(SessionCloseCapabilities::new());
                 responder.respond(
                     InitializeResponse::new(req.protocol_version).agent_capabilities(capabilities),
@@ -744,6 +770,9 @@ fn build_agent(
                             record = adopted;
                         }
                     }
+                    if let Some(adopted) = adopt_acp_creator(&registry, &new_scope, &id)? {
+                        record = adopted;
+                    }
                     return responder.respond(session_answer(
                         json!({"sessionId": id}),
                         &registry,
@@ -764,10 +793,13 @@ fn build_agent(
                 // a build. The record exists as `creating` right away; the first
                 // prompt waits for it to settle, and the paths arrive as a
                 // `_rig/session_fs` notification once they exist.
-                let record = registry
+                let mut record = registry
                     .begin_create(&mut spec)
                     .map_err(|err| internal_error(err.message))?;
                 let id = record.id.clone();
+                if let Some(adopted) = adopt_acp_creator(&registry, &new_scope, &id)? {
+                    record = adopted;
+                }
                 let registry_for_create = registry.clone();
                 tokio::spawn(async move {
                     registry_for_create.run_create(spec).await;
@@ -866,12 +898,25 @@ fn build_agent(
                 let registry = close_registry.clone();
                 let requested = req.session_id.clone();
                 let session = authorized_session(&close_scope, &registry, &requested)?;
-                // Closing stops the processes and keeps the session loadable:
-                // the editor's thread is gone, its work is not.
-                registry
-                    .stop(&session.id)
-                    .await
-                    .map_err(|err| internal_error(err.message))?;
+                // This connection stops following the session either way.
+                let relay = close_live
+                    .lock()
+                    .expect("acp live sessions")
+                    .remove(&session.id);
+                if let Some(relay) = relay {
+                    relay.end();
+                }
+                // A client that opened a session someone else started (a
+                // trigger, the API, another editor) lets go of it, and its
+                // work goes on. The one that created it is done with it:
+                // closing stops the processes and keeps the session loadable.
+                let created_by = session.acp.as_ref().and_then(|acp| acp.created_by.clone());
+                if created_by.is_some() && created_by == creator_of(&close_scope) {
+                    registry
+                        .stop(&session.id)
+                        .await
+                        .map_err(|err| internal_error(err.message))?;
+                }
                 responder.respond(CloseSessionResponse::new())?;
                 Ok(())
             },
@@ -1653,15 +1698,28 @@ type LiveSessions = Arc<Mutex<HashMap<String, RelayBarrier>>>;
 /// A relay forwards on its own task, so a turn's last updates could go out
 /// behind the prompt's answer, where a client no longer expects them.
 #[derive(Clone)]
-struct RelayBarrier(mpsc::UnboundedSender<oneshot::Sender<()>>);
+struct RelayBarrier(mpsc::UnboundedSender<RelayRequest>);
+
+/// What a connection asks of the relay it runs for one session.
+enum RelayRequest {
+    /// Answer once every update pushed so far is out.
+    CatchUp(oneshot::Sender<()>),
+    /// The client closed the session: forward nothing more.
+    End,
+}
 
 impl RelayBarrier {
     /// Wait until the relay sent every update pushed before this call, or ended.
     async fn caught_up(&self) {
         let (done, wait) = oneshot::channel();
-        if self.0.send(done).is_ok() {
+        if self.0.send(RelayRequest::CatchUp(done)).is_ok() {
             let _ = wait.await;
         }
+    }
+
+    /// End the relay. A turn that still holds this barrier waits for nothing.
+    fn end(&self) {
+        let _ = self.0.send(RelayRequest::End);
     }
 }
 
@@ -1669,12 +1727,13 @@ impl RelayBarrier {
 ///
 /// The prompt that is still running after a page reload sends its chunks to the
 /// connection that started it. This relay is what lets the reloaded connection
-/// see those chunks, and any later turn on the session, until it closes.
+/// see those chunks, and any later turn on the session, until it closes or the
+/// client closes the session.
 async fn relay_session_updates(
     cx: ConnectionTo<Client>,
     session_id: SessionId,
     mut updates: broadcast::Receiver<Value>,
-    mut barriers: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    mut barriers: mpsc::UnboundedReceiver<RelayRequest>,
 ) -> Result<(), agent_client_protocol::Error> {
     let send = |update: &Value| match notification_for(&session_id, update) {
         Some(notification) => cx.send_notification(notification),
@@ -1692,7 +1751,10 @@ async fn relay_session_updates(
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            Some(done) = barriers.recv() => {
+            Some(request) = barriers.recv() => {
+                let RelayRequest::CatchUp(done) = request else {
+                    break;
+                };
                 loop {
                     match updates.try_recv() {
                         Ok(update) => {
@@ -2654,7 +2716,7 @@ mod tests {
         record.acp = Some(rig_runtime_core::session::AcpBinding {
             selectable,
             inner_model: inner.map(str::to_string),
-            guest_workdir: None,
+            ..Default::default()
         });
         record
     }
@@ -2902,6 +2964,120 @@ mod tests {
             json!({"rig": {"usage": usage, "lastRequestAt": asked_at}})
         );
         assert_eq!(meta(&fresh), Value::Null, "nothing reported yet");
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_stops_it_only_for_the_client_that_created_it() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = SessionStore::open(dir.path()).expect("store");
+        let started_by = |creator: Option<&str>| {
+            let id = seed_session_as(&state, "echo", None);
+            if let Some(creator) = creator {
+                state
+                    .registry
+                    .adopt_acp_creator(&id, creator)
+                    .expect("adopted");
+            }
+            let mut record = store.get(&id).expect("get").expect("record");
+            record.status = SessionStatus::Idle;
+            record.token_jti = Some("owner".into());
+            store.upsert(&record).expect("upsert");
+            id
+        };
+        let caller = |jti: &str, delegate_of: Option<&str>| {
+            AcpScope::Caller(Box::new(Token {
+                jti: Some(jti.into()),
+                delegate_of: delegate_of.map(str::to_string),
+                scopes: vec![scope::ACP.into()],
+                ..Default::default()
+            }))
+        };
+        let owner = || caller("owner", None);
+        let home = || caller("home", Some("owner"));
+        let session = |id: &str| AcpScope::Session(id.to_string());
+
+        for (creator, scope, stops) in [
+            (Some("owner"), Some(owner()), true),
+            (Some("home"), Some(home()), true),
+            (Some(ADMIN_OWNER), None, true),
+            // A trigger or the API started it.
+            (None, Some(owner()), false),
+            (None, None, false),
+            // The home's client opened what its owner's editor started.
+            (Some("owner"), Some(home()), false),
+            (Some("owner"), None, false),
+        ] {
+            let id = started_by(creator);
+            let case = format!("created by {creator:?}, closed by {scope:?}");
+            let mut wire = Wire::connect_as(
+                state.registry.clone(),
+                state.tokens.clone(),
+                scope.unwrap_or(AcpScope::Global),
+            );
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            let closed = wire.call("session/close", json!({"sessionId": id})).await;
+            assert!(closed.get("error").is_none(), "{case}: {closed}");
+            let status = store.get(&id).expect("get").expect("record").status;
+            let expected = if stops {
+                SessionStatus::Stopped
+            } else {
+                SessionStatus::Idle
+            };
+            assert_eq!(status, expected, "{case}");
+        }
+
+        // A session-bound token creates nothing, so it ends nothing.
+        let id = started_by(Some("owner"));
+        let mut wire = Wire::connect_as(state.registry.clone(), state.tokens.clone(), session(&id));
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/close", json!({"sessionId": id})).await;
+        assert_eq!(
+            store.get(&id).expect("get").expect("record").status,
+            SessionStatus::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_sends_its_client_nothing_more() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let store = SessionStore::open(dir.path()).expect("store");
+        let id = seed_session_as(&state, "echo", None);
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Idle;
+        store.upsert(&record).expect("upsert");
+        let chunk = |text: &str| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            })
+        };
+
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let load = json!({"sessionId": id, "cwd": "/w", "mcpServers": []});
+        let loaded = wire.call("session/load", load.clone()).await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        wire.call("session/close", json!({"sessionId": id})).await;
+        // Give the relay the turn it needs to end.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        state.registry.bridge().push_update(&id, chunk("after"));
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(200), wire.peer.rx.next()).await;
+        assert!(quiet.is_err(), "{quiet:?}");
+
+        // Opening it again follows it again, once.
+        wire.call("session/load", load).await;
+        state.registry.bridge().push_update(&id, chunk("again"));
+        let mut texts = Vec::new();
+        while let Ok(Some(TransportFrame::Single(message))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), wire.peer.rx.next()).await
+        {
+            let message = serde_json::to_value(&message).expect("json");
+            texts.extend(frame_text(&message).map(str::to_string));
+        }
+        assert_eq!(texts, ["again"]);
     }
 
     #[tokio::test]
