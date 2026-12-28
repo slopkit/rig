@@ -30,6 +30,40 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           catalog = workspace.rig.catalog;
+          marketingLayer = workspace.rig.layers."marketing-skills";
+          marketingSkillFields = s: {
+            inherit (s)
+              name
+              repo
+              skill
+              rev
+              hash
+              ;
+          };
+          expectedMarketingSkills =
+            map
+              (name: {
+                inherit name;
+                repo = "coreyhaines31/marketingskills";
+                skill = name;
+                rev = "52e78c716af775e50b80f72025413872aa0b09b5";
+                hash = "sha256-BRvCSVklxa6rcq8IwlAZpbAPdPUCBP292KlNfepitaU=";
+              })
+              [
+                "product-marketing"
+                "copywriting"
+                "copy-editing"
+                "seo-audit"
+                "ai-seo"
+                "schema"
+                "site-architecture"
+                "launch"
+              ];
+          marketingAgents = lib.filter (a: lib.elem "marketing-skills" a.compose) (
+            lib.attrValues catalog.agents
+          );
+          openrouterGlm =
+            workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free";
         in
         {
           bundled-layer-compose = pkgs.runCommand "rig-bundled-layer-compose" { } ''
@@ -262,6 +296,44 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          bundled-cinetic-layer = pkgs.runCommand "rig-bundled-cinetic-layer" { } ''
+            test "${workspace.rig.layers.cinetic.name}" = cinetic
+            test "${builtins.concatStringsSep "," workspace.rig.layers.cinetic.compose}" = node
+            test "${toString (builtins.length workspace.rig.layers.cinetic.packages)}" -gt 0
+            test "${toString (builtins.length workspace.rig.layers.cinetic.skills)}" = 2
+            test "${
+              builtins.concatStringsSep "," (map (s: s.name) workspace.rig.layers.cinetic.skills)
+            }" = "cinetic,cinetic-studio"
+            test "${
+              builtins.concatStringsSep "," (map (s: s.repo) workspace.rig.layers.cinetic.skills)
+            }" = "Leonxlnx/cinetic,Leonxlnx/cinetic"
+            test "${
+              builtins.concatStringsSep "," (map (s: s.rev) workspace.rig.layers.cinetic.skills)
+            }" = "3f7836b6b7b49f09c4b9768d8930b1ca8004164b,3f7836b6b7b49f09c4b9768d8930b1ca8004164b"
+            test "${
+              builtins.concatStringsSep "," (map (s: s.skill) workspace.rig.layers.cinetic.skills)
+            }" = "cinetic,cinetic-studio"
+            test -n "${workspace.rig.layers.cinetic.secrets.CINETIC_BROWSER.default}"
+            test -n "${workspace.rig.layers.cinetic.secrets.CINETIC_NODE_MODULES.default}"
+            hosts="${
+              builtins.concatStringsSep "," (map (n: n.domain) workspace.rig.layers.cinetic.sandbox.networkAllow)
+            }"
+            test "$hosts" = "assets.mixkit.co,mixkit.co,cdn.coverr.co,coverr.co,isorepublic.com,burst.shopifycdn.com,opengameart.org,kenney.nl,incompetech.com,api.svgl.app,svgl.app,cdn.jsdelivr.net"
+            case "$hosts" in *"*"*) echo "wildcard egress host in cinetic: $hosts" >&2; exit 1;; esac
+            test "${builtins.concatStringsSep "," catalog.agents.cinetic-demo.compose}" = "base,node,cinetic,opencode,openrouter"
+            test "${catalog.agents.cinetic-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+            test "${
+              catalog.agents.cinetic-demo.models.providers.openrouter.models."z-ai/glm-5.3:free".name
+            }" = "GLM 5.3 (OpenRouter, free)"
+            test "${
+              builtins.concatStringsSep "," (
+                lib.filter (n: builtins.elem "cinetic" catalog.agents.${n}.compose) (
+                  builtins.attrNames catalog.agents
+                )
+              )
+            }" = "cinetic-demo"
+            touch "$out"
+          '';
           # Ponytail is skills, one AGENTS.md line and command files: it grants
           # nothing, and only its demo composes it. The demo's model is set on
           # the agent, so openrouter's other agents keep theirs. Then OpenCode
@@ -324,7 +396,7 @@
                   workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name
                 }" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = diagram-design-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,ponytail-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
@@ -474,7 +546,7 @@
                 src = ./layers/memory-services;
                 agent = workspace.packages.${system}.agents-memory-ask;
                 nativeBuildInputs = [
-                  pkgs.nodejs
+                  pkgs.nodejs_26
                   pkgs.bash
                   pkgs.jq
                 ];
@@ -601,10 +673,36 @@
           bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
             test "${workspace.rig.layers.hunt.name}" = hunt
             test "${builtins.concatStringsSep "," workspace.rig.layers.hunt.compose}" = "node,agent-browser"
-            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 1
+            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 2
+            # agent-browser writes .mp4 through libx264 and .webm through libvpx.
+            ffmpeg="${builtins.elemAt workspace.rig.layers.hunt.packages 1}/bin/ffmpeg"
+            "$ffmpeg" -hide_banner -encoders > encoders
+            grep -q ' libx264 ' encoders
+            grep -q ' libvpx ' encoders
             test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
             test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
             test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
+            touch "$out"
+          '';
+          bundled-marketing-skills-layer = pkgs.runCommand "rig-bundled-marketing-skills-layer" { } ''
+            test "${marketingLayer.name}" = marketing-skills
+            test "${builtins.concatStringsSep "," marketingLayer.compose}" = node
+            test "${toString (builtins.length marketingLayer.packages)}" = 0
+            test "${toString (builtins.length marketingLayer.hooks)}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.mcp))}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.secrets))}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.tools))}" = 0
+            test "${toString (builtins.length marketingLayer.sandbox.networkAllow)}" = 0
+            test "${toString (builtins.length marketingLayer.sandbox.networkDeny)}" = 0
+            test "${toString (builtins.length marketingLayer.skills)}" = 8
+            test ${lib.escapeShellArg (builtins.toJSON (map marketingSkillFields marketingLayer.skills))} = ${lib.escapeShellArg (builtins.toJSON expectedMarketingSkills)}
+
+            test "${builtins.concatStringsSep "," catalog.agents.marketing-skills-demo.composeDeclared}" = "marketing-skills,opencode,openrouter"
+            test "${builtins.concatStringsSep "," catalog.agents.marketing-skills-demo.compose}" = "base,node,marketing-skills,opencode,openrouter"
+            test "${catalog.agents.marketing-skills-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+            test "${openrouterGlm.name}" = "GLM 5.3 (OpenRouter, free)"
+            test "${toString (builtins.length marketingAgents)}" = 1
+            test "${(builtins.head marketingAgents).name}" = marketing-skills-demo
             touch "$out"
           '';
           # Evaluation of the pinned decoy and jetlag sources; the packages
@@ -620,6 +718,25 @@
             test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
             touch "$out"
           '';
+          # T3's launch script against the t3-env layer's `t3` stand-in, and the
+          # parts of the session view that need no T3.
+          t3-env-launcher =
+            pkgs.runCommand "rig-t3-env-launcher"
+              {
+                nativeBuildInputs = [
+                  pkgs.curl
+                  pkgs.jq
+                  pkgs.nodejs-slim_26
+                  pkgs.procps
+                  pkgs.python3
+                ];
+              }
+              ''
+                cp -r ${./layers/t3-env} t3-env
+                bash t3-env/test-t3.sh
+                node --test t3-env/test-view.mjs
+                touch "$out"
+              '';
         };
       lib = nixpkgs.lib;
       linuxSystems = [
@@ -641,6 +758,7 @@
                 ./VERSION
                 ./rig-cli
                 ./runtime-rs
+                ./layers/t3-env/box
               ];
             };
           };
@@ -648,13 +766,20 @@
         {
           rig = rigPackages.rig;
           rig-runtime = rigPackages.runtime;
-          t3code = pkgs.callPackage ./nix/t3code.nix { };
+          t3code = pkgs.callPackage ./layers/t3-env/box/t3code.nix { };
         };
       packages = builtins.mapAttrs (
         system: packages:
         packages // lib.optionalAttrs (builtins.elem system linuxSystems) (boxPackages system)
       ) workspace.packages;
       rigBoxModule = import ./nix/rig-box/module.nix { rigPackages = packages; };
+      # The box with an add-on beside the runtime: T3 Code.
+      rigBoxT3Module = {
+        imports = [
+          rigBoxModule
+          (import ./layers/t3-env/box/module.nix { rigPackages = packages; })
+        ];
+      };
       # The VM test's agent workspace: this repo cut down to the echo agent.
       # Its echo outputs are the same store paths as this flake's.
       boxTestWorkspace = lib.fileset.toSource {
@@ -670,14 +795,50 @@
           ./agents/echo
         ];
       };
+      # The homes test runs the real T3 home beside echo. `rig` in it is built
+      # from the Rust trees, so they come along.
+      homesTestWorkspace = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./flake.nix
+          ./flake.lock
+          ./VERSION
+          ./modules
+          ./nix
+          ./layers/base
+          ./layers/echo
+          ./layers/fhs-loader
+          ./layers/git
+          ./layers/node
+          ./layers/shell
+          ./layers/t3-env
+          ./layers/unix-tools
+          ./agents/echo
+          ./agents/t3-env
+          ./rig-cli
+          ./runtime-rs
+        ];
+      };
       boxChecks = {
         x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          rigModule = rigBoxModule;
+          rigModule = rigBoxT3Module;
           nixpkgsSrc = nixpkgs.outPath;
           workspaceSrc = boxTestWorkspace;
           echoAgent = packages.x86_64-linux.agents-echo;
           echoRoot = packages.x86_64-linux.agents-echo-root;
+        };
+        x86_64-linux.homes = import ./nix/homes/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          runtime = packages.x86_64-linux.rig-runtime;
+          nixpkgsSrc = nixpkgs.outPath;
+          workspaceSrc = homesTestWorkspace;
+          agents = with packages.x86_64-linux; [
+            agents-echo
+            agents-echo-root
+            agents-t3-env
+            agents-t3-env-root
+          ];
         };
       };
     in
@@ -688,6 +849,7 @@
       rig = workspace.rig;
       inherit packages;
       nixosModules.rig-box = rigBoxModule;
+      nixosModules.rig-box-t3-env = rigBoxT3Module;
       cross = builtins.listToAttrs (
         map (target: {
           name = target;

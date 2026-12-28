@@ -300,7 +300,7 @@ fn plain_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn valid_tenant(tenant: &str) -> bool {
+pub(crate) fn valid_tenant(tenant: &str) -> bool {
     if tenant == OPERATOR_TENANT {
         return true;
     }

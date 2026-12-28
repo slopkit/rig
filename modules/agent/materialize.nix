@@ -178,6 +178,9 @@ let
     // lib.optionalAttrs ((agent.tty or null) != null) {
       inherit (agent) tty;
     }
+    // lib.optionalAttrs ((agent.home or null) != null) {
+      inherit (agent) home;
+    }
   );
 
   # Collect file contributions in compose order.

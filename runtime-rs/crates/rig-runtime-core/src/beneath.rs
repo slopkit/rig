@@ -128,7 +128,7 @@ impl Root {
 
     /// The directory `rel` beneath the root as an `O_PATH` descriptor, with
     /// no symlink followed anywhere on the way: what a bind by descriptor
-    /// mounts (a T3 home mapping).
+    /// mounts (a home mapping).
     pub fn open_dir(&self, rel: &Path) -> io::Result<OwnedFd> {
         self.open_at(rel, libc::O_PATH | libc::O_DIRECTORY, false)
     }

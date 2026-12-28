@@ -188,9 +188,11 @@ commit-version:
   tags:
     - nix
   stage: package
+  # Not `test`: the builds start beside it. The jobs that hand a build to users
+  # (`publish-cli`, `publish-images`, `deploy`) need `test`, so a red test still
+  # ships nothing; it only wastes the build.
   needs:
     - set-version
-    - test
   before_script:
     - !reference [.mbx, before_script]
     - . scripts/ci/publish-cli-env.sh
@@ -253,6 +255,7 @@ publish-cli:
   interruptible: false
   needs:
     - set-version
+    - test
     - build-linux-x64
     - build-linux-arm64
     - build-cli-darwin-arm64
@@ -326,8 +329,46 @@ deploy-gate:
     - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
+# T3's own launch script against the t3-env layer (layers/t3-env/test-t3.sh).
+t3-env:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - nix build --no-link -L .#checks.x86_64-linux.t3-env-launcher
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: &t3_env_changes
+        - layers/t3-env/**/*
+        - flake.nix
+        - flake.lock
+        - .gitlab-ci.yml
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *t3_env_changes
+
+# The session view against the newest T3 nightly: on a change to the layer, and
+# daily on the schedule that sets RIG_T3_NIGHTLY, which files what breaks.
+t3-nightly:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/ci/t3-nightly.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - layers/t3-env/**/*
+        - scripts/ci/t3-nightly*.sh
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $RIG_T3_NIGHTLY
+      variables:
+        T3_NIGHTLY_REPORT: "1"
+
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
+# x64 Linux only, like the runtime below: arm64 Linux and macOS are built when a
+# release is.
 rig-cli-mr-artifact:
   stage: package
   tags:
@@ -342,33 +383,12 @@ rig-cli-mr-artifact:
     expose_as: "rig-linux-x64"
     paths:
       - dist/rig-linux-x64
-      - dist/rig-linux-arm64
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
-# macOS CLI, cross-compiled from Linux with zig against osxcross-open-sdk
-# (nix/macos-open-sdk.nix; keyring is disabled on macOS). Same runtime URL
-# baking as the Linux job.
-rig-cli-mr-artifact-darwin:
-  stage: package
-  tags:
-    - nix
-  needs: []
-  script:
-    - bash scripts/ci/mr-cli-artifact-darwin.sh
-  artifacts:
-    name: "rig-darwin-$CI_COMMIT_SHORT_SHA"
-    paths:
-      - dist/rig-darwin-arm64
-      - dist/rig-darwin-x64
-    expire_in: 2 weeks
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *rig_code_changes
-
-# Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
+# The x64 runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
   stage: package
@@ -380,10 +400,9 @@ rig-runtime-mr-artifact:
   script:
     - mkdir -p dist
     - bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/rig-runtime-linux-x64
-    - bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
     # Published gzipped (raw is over the upload limit); the checksum is of the
     # *uncompressed* binary, which is what the CLI verifies.
-    - bash scripts/ci/compress-runtime.sh dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64
+    - bash scripts/ci/compress-runtime.sh dist/rig-runtime-linux-x64
     - ls -lh dist
     - bash scripts/ci/upload-generic-package.sh rig-runtime "$CI_COMMIT_SHA" dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256
   # The gzipped x64 runtime is also kept as a job artifact so `deploy_review`'s
@@ -428,6 +447,7 @@ publish-images:
   # Reuse the portable release CLI from build-linux-x64; publishing never
   # compiles the CLI from source in this job.
   needs:
+    - test
     - build-linux-x64
   # A layer or agent with `publish = false` is left out of `--all`, together
   # with everything that composes it, so this job never builds Chromium (an
@@ -478,6 +498,7 @@ deploy:
   # publish-images (catalog push is slow).
   needs:
     - set-version
+    - test
     - build-linux-x64
   # Skip the rollout when the runtime image is byte-identical to the one that is
   # already running: a docs, CLI, layer or release-only commit must not restart
@@ -560,3 +581,16 @@ stop_review:
 protector:check:
   tags:
     - nix
+
+# TypeScript 7 and oxlint. Nothing is compiled: the sources run as they are.
+check:types:
+  stage: check
+  tags: [nix]
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+  variables:
+    NIX_CONFIG: "experimental-features = nix-command flakes"
+  script:
+    - nix shell nixpkgs#bun nixpkgs#nodejs_26 -c sh -euc 'bun install --frozen-lockfile && bun run check'

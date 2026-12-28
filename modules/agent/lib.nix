@@ -182,6 +182,25 @@ let
 
   exportTty = t: if t == null then null else { inherit (t) command service env; };
 
+  exportHome =
+    h:
+    if h == null then
+      null
+    else
+      {
+        inherit (h) runtimeAccess workspace sessionView;
+        service = if h.service == null then null else { inherit (h.service) command stopUnusedAfterMs; };
+        artifacts = lib.mapAttrs (_: a: {
+          inherit (a)
+            archive
+            checksums
+            platforms
+            executable
+            files
+            ;
+        }) h.artifacts;
+      };
+
   exportLayer = layerDirs: n: l: {
     name = n;
     inherit (l)
@@ -191,6 +210,7 @@ let
       publish
       ;
     tty = exportTty l.tty;
+    home = exportHome l.home;
     compose = map layerName l.compose;
     packages = map toString l.packages;
     inherit (l) lifecycle;
@@ -279,6 +299,19 @@ let
     in
     if agentTty != null then
       exportTty agentTty
+    else if declared == [ ] then
+      null
+    else
+      lib.last declared;
+
+  # The personal-home declaration, chosen like the terminal surface.
+  collectHome =
+    layersExport: compose: agentHome:
+    let
+      declared = lib.filter (h: h != null) (map (n: layersExport.${n}.home) compose);
+    in
+    if agentHome != null then
+      exportHome agentHome
     else if declared == [ ] then
       null
     else
@@ -580,6 +613,7 @@ rec {
         inherit tools services;
         contextEnv = collectContextEnv layersExport compose cfg.contextEnv;
         tty = collectTty layersExport compose cfg.tty;
+        home = collectHome layersExport compose cfg.home;
         inherit disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;

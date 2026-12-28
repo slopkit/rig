@@ -1,0 +1,1 @@
+For product copy and page audits, read or create `.agents/product-marketing.md` with `product-marketing` first, and treat vendor and partner tables in the skill references as optional, never as a reason to sign up for a service.

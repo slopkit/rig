@@ -38,6 +38,16 @@
       '';
     };
 
+    home = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./home.nix { inherit lib; }));
+      default = null;
+      description = ''
+        What the runtime does for a session of this agent as its owner's
+        personal home. It takes effect only on a runner whose operator opened
+        the agent to logins. Later compose entries win.
+      '';
+    };
+
     contextEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };

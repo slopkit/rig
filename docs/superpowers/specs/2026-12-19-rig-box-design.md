@@ -5,6 +5,8 @@
 **Track:** M4, as two parallel tracks (NixOS module, `rig box setup`), plus the SSH server channels as a third, optional track
 **Related:** [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md), [agents as models](./2026-12-19-acp-agents-as-models-design.md), [run, export, overlays](./2026-11-29-run-export-overlays-design.md)
 
+**Amended 2026-12-27:** T3 Code is an add-on (see [Add-ons](#add-ons)). A plain setup, and `nixosModules.rig-box`, run the runtime only. Where this document describes the T3 steps, it describes the `t3-env` add-on.
+
 ## Goal
 
 One command or one NixOS option turns a Linux host into a box: `rig-runtime`
@@ -55,10 +57,12 @@ Interactive by default, `--yes` for scripts. Steps, each skipped when done:
 
 ### As implemented (M4b)
 
-`rig box setup [--yes] [--agents a,b] [--hostname h] [--connect-for email] [--t3-version v|latest]`
-and `rig box status [--json]` (`rig-cli/src/cli/commands/rigbox.rs`,
-`rig-cli/src/rigbox/`). Seven steps, in this order: sandbox, runtime unit,
-T3, browser (printed), `[acp] agents` (from `--agents`), provider seed, routes.
+`rig box setup [--yes] [--agents a,b] [--with t3-env] [--set key=value]` and
+`rig box status [--with t3-env] [--json]` (`rig-cli/src/cli/commands/rigbox.rs`,
+`rig-cli/src/rigbox/`). Three steps: sandbox, runtime unit, `[acp] agents` (from
+`--agents`). The `t3-env` add-on (`layers/t3-env/box/`) adds four: T3, browser
+(printed), provider seed, routes. Its settings are `hostname`, `connect-for` and
+`version` (a T3 version or `latest`).
 Every change is asked for; `--yes` answers, and without a terminal nothing
 changes. Root-only fixes are printed, never run.
 
@@ -81,13 +85,33 @@ changes. Root-only fixes are printed, never run.
 - **T3** (decided 2026-12-19): pinned to the nightly
   `0.1.17-nightly.20261219.6451` (tag `v0.1.17-nightly.20261219.6451`):
   `curl -fsSL https://t3.codes/install.sh | sh` with that `T3CODE_VERSION`
-  (`--t3-version` overrides; `latest` drops the pin), then
+  (`--set version=` overrides; `latest` drops the pin), then
   `t3 up --yes --no-connect --no-lan` when `t3 status --json` says no service is
   installed, or `t3 service restart` when an installed one has to read a
   changed `service.env`. `--no-connect` keeps the browser sign-in away;
   `--no-lan` because every route reaches T3 on loopback.
 - **Routes.** The Caddy site proxies to the port in
   `<T3 home>/userdata/server-runtime.json` (default 3773).
+
+## Add-ons
+
+A box is a runtime that runs as a service. A program beside it is an add-on, and
+the rest of the box does not know what it is (decided 2026-12-27, [session view
+design](./2026-12-27-t3-session-view-design.md) section 7).
+
+- An add-on belongs to a layer and lives in that layer's directory,
+  `layers/<name>/box/`. It is compiled into `rig` through one line in
+  `rig-cli/src/rigbox/addon.rs`. Its steps change the user's own machine outside
+  any sandbox, so they never come from an image or a registry.
+- It implements `AddOn`: its name, the keys `--set` takes, its steps, a status row
+  per step, and whether this host has it already. Steps keep the box's shape:
+  check, ask, apply.
+- `--with <name>` adds it. A host that has it keeps it: a rerun of setup and
+  `rig box status` include it without `--with`. For `t3-env` the sign is T3's
+  `service.env` pointing at the box runtime.
+- An unknown add-on or setting stops setup before anything changes (exit 2).
+- On NixOS it is a module that extends `services.rig-box` and reads what it needs
+  of the box from the internal option `services.rig-box.addOn`.
 
 ## Seeding the T3 provider
 
@@ -271,7 +295,7 @@ and `apps/server/src/cli/browser.ts` in `t3code` at `dfc0f8eb06`).
   desktop and a server of different versions talk without trouble is T3's
   compatibility promise, not checked here. Decision: the box keeps its pinned
   T3 and does not follow desktop versions; bumping the pin is a module change
-  (`nix/t3code.nix`, plus the seeding script's tested versions). Connect and
+  (`layers/t3-env/box/t3code.nix`, plus the seeding script's tested versions). Connect and
   the Caddy URL have no version coupling at all.
 - **`t3 browser setup` on NixOS.** Nothing to set up as root: NixOS restricts
   no unprivileged user namespaces through AppArmor (the setup's main job), and
@@ -283,7 +307,7 @@ and `apps/server/src/cli/browser.ts` in `t3code` at `dfc0f8eb06`).
 - **T3 Nix package.** nixpkgs ships `pkgs.t3code` with the `t3` command, but
   at 0.1.8 in the pinned nixpkgs (23bf3288), below the seeding guard's 0.1.10
   floor and far from the pinned nightly. Rig packages the upstream release
-  archive instead (`nix/t3code.nix`: `t3-<v>-linux-{x64,arm64}.tar.gz`, hashes
+  archive instead (`layers/t3-env/box/t3code.nix`: `t3-<v>-linux-{x64,arm64}.tar.gz`, hashes
   from the release's `SHA256SUMS`, autoPatchelf, musl addons dropped, not
   stripped because the Node SEA blob lives in the executable). A box can still
   set `t3.package = pkgs.t3code` once nixpkgs catches up.
@@ -298,7 +322,8 @@ and `apps/server/src/cli/browser.ts` in `t3code` at `dfc0f8eb06`).
 
 ## NixOS module as built (M4a)
 
-`nixosModules.rig-box` in rig's flake (`nix/rig-box/module.nix`), with
+`nixosModules.rig-box` in rig's flake (`nix/rig-box/module.nix`) and, with T3 Code,
+`nixosModules.rig-box-t3-env` (`layers/t3-env/box/module.nix`), with
 `packages.<linux>.{rig,rig-runtime,t3code}`. Decisions the sections above did
 not settle:
 
@@ -320,9 +345,9 @@ not settle:
   runtime's built-in SSH server. Not exercised by the VM test.
 - **Provider command.** `commandPath` is `/run/current-system/sw/bin/rig`, so
   a rig upgrade changes neither T3's settings nor T3's unit.
-- **Seeding** (`nix/rig-box/seed-t3.py`) runs as `ExecStartPre` of T3's unit,
+- **Seeding** (`layers/t3-env/box/seed-t3.py`) runs as `ExecStartPre` of T3's unit,
   before T3 can write the file. A refused guard prints the wizard rows to the
-  journal and T3 starts anyway. Its guard is `rigbox::t3_settings`'s:
+  journal and T3 starts anyway. Its guard is that of `layers/t3-env/box/settings.rs`:
   0.1.10 ≤ version < 0.2.0, a `-(nightly|preview).<8 digits>.<n>` suffix
   counts as its release line, any other suffix is refused. `t3.package`
   defaults to the archive of `T3_PINNED_VERSION`, the nightly
@@ -389,12 +414,12 @@ in all of them.
   restart whenever that list changes, for no gain on a one-user box. No
   expiry: the token is re-minted when it stops validating.
 - **Label** `t3 on <hostname>`.
-- **Idempotent check, one implementation.** `rig box token` (`rigbox::t3_token`)
+- **Idempotent check, one implementation.** `rig box token` (`rigbox::scoped_token`)
   waits for `/healthz`, presents T3's token to `GET /v1/tokens` and keeps it
   when the runtime answers with exactly these scopes and no agent list. A
   401 (revoked, expired, minted with another runner key, record wiped),
   other scopes, a missing file or the administrative token of the old layout
-  mint a new one with the administrative token. Setup does this in step 3
+  mint a new one with the administrative token. Setup does this in the T3 step
   (asking first) and writes the new token into `service.env`, which restarts
   an installed T3 service; `rig box status` reports a token that needs
   minting. The NixOS module runs it as the oneshot `rig-box-t3-token`

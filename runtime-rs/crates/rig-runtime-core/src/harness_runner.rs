@@ -161,13 +161,6 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match pairs.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_string(),
-        None => pairs.push((key.to_string(), value.to_string())),
-    }
-}
-
 /// Secrets the agent's own layers declare, resolved from the manifest at the
 /// root they were materialized into (`<root>/secretspec.toml`). The layer names
 /// every secret; the runtime names none, so this is agent/harness-agnostic.
@@ -578,10 +571,7 @@ fn within_layer(path: &Path) -> Option<PathBuf> {
 /// The agent's declared context→env map from its materialized `runtime.json`
 /// (`contextEnv`: env name → dotted `context.json` path).
 fn context_env_map(home_dir: &Path) -> std::collections::BTreeMap<String, String> {
-    let Ok(text) = crate::beneath::read_home_text(home_dir, "runtime.json") else {
-        return std::collections::BTreeMap::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    let Some(value) = crate::session_services::read_runtime_json(home_dir) else {
         return std::collections::BTreeMap::new();
     };
     value
@@ -1347,15 +1337,15 @@ pub async fn run_session_harness(
     // Layer secrets < token bag < create-time env; file secrets stay files.
     let mut env = crate::session_secrets::session_secret_env(session, Path::new(&fs.home_dir));
     for (key, value) in context_env {
-        set_pair(&mut env, &key, &value);
+        crate::session_secrets::set_env(&mut env, &key, &value);
     }
     let gitlab_host = env
         .iter()
         .find(|(key, _)| key == "GITLAB_HOST")
         .map(|(_, value)| value.clone());
-    set_pair(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
+    crate::session_secrets::set_env(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
     if let Some(gitlab_host) = gitlab_host {
-        set_pair(
+        crate::session_secrets::set_env(
             &mut env,
             "CI_API_V4_URL",
             &format!("https://{gitlab_host}/api/v4"),

@@ -11,7 +11,7 @@ use crate::core::async_rt::block_on;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::BUILD_INFO;
-use crate::runtime::endpoint::{self, RuntimeEndpoint};
+use crate::runtime::endpoint;
 use crate::runtime::supervisor;
 use rig_core::session_wire::WorkdirSpec;
 
@@ -23,7 +23,7 @@ pub fn run(
     workdir: Option<WorkdirSpec>,
 ) -> i32 {
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -70,14 +70,6 @@ pub fn run(
     }
 }
 
-/// `--runtime` is a URL or a saved name, resolved like every other command's.
-fn resolve_endpoint(
-    paths: &Paths,
-    runtime: Option<&str>,
-) -> Result<RuntimeEndpoint, crate::core::error::RigError> {
-    endpoint::resolve_flag(paths, runtime)
-}
-
 /// `rig acp --ticket`: the step a `rig://acp?…` link performs. Redeem the ticket,
 /// save the runtime so later commands find it, and leave the editor configured.
 pub fn connect(
@@ -88,7 +80,7 @@ pub fn connect(
     editor: Option<&str>,
 ) -> i32 {
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -237,7 +229,7 @@ pub fn rsh(out: &Output, session: &str, runtime: Option<&str>, argv: &[String]) 
         return 1;
     };
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);

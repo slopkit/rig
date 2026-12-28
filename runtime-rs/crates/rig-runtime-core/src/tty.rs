@@ -20,7 +20,7 @@ use crate::harness_runner::{
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
 use crate::session_context::read_session_context;
-use crate::session_services::read_services_json;
+use crate::session_services::{read_runtime_json, read_services_json};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TtySurface {
@@ -33,17 +33,9 @@ pub struct TtySurface {
 
 /// The agent's terminal, when its `runtime.json` declares one.
 pub fn read_tty(home_dir: &Path) -> Option<TtySurface> {
-    let text = crate::beneath::read_home_text(home_dir, "runtime.json").ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let value = read_runtime_json(home_dir)?;
     let surface: TtySurface = serde_json::from_value(value.get("tty")?.clone()).ok()?;
     (!surface.command.is_empty()).then_some(surface)
-}
-
-fn set(env: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match env.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_string(),
-        None => env.push((key.to_string(), value.to_string())),
-    }
 }
 
 /// The env the terminal starts with, before the secret guard.
@@ -55,7 +47,7 @@ pub fn tty_env(
     let mut env = crate::session_secrets::session_secret_env(session, home_dir);
     let context = read_session_context(home_dir);
     for (key, value) in context_env_from_context(home_dir, &context) {
-        set(&mut env, &key, &value);
+        crate::session_secrets::set_env(&mut env, &key, &value);
     }
     if let Some(name) = &surface.service {
         let service = read_services_json(&home_dir.to_string_lossy())
@@ -63,15 +55,15 @@ pub fn tty_env(
             .flatten()
             .and_then(|file| file.services.get(name).cloned());
         for (key, value) in service.and_then(|s| s.env).unwrap_or_default() {
-            set(&mut env, &key, &value);
+            crate::session_secrets::set_env(&mut env, &key, &value);
         }
     }
     for (key, value) in &surface.env {
-        set(&mut env, key, value);
+        crate::session_secrets::set_env(&mut env, key, value);
     }
-    set(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
+    crate::session_secrets::set_env(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
     for (key, value) in session_identity_env(session) {
-        set(&mut env, &key, &value);
+        crate::session_secrets::set_env(&mut env, &key, &value);
     }
     env
 }

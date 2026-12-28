@@ -327,8 +327,8 @@ fn sessions_do_not_share_an_ipc_namespace() {
         assert_eq!(a1, a2);
         assert_ne!(a1, b, "not another session's");
     } else {
-        // Each process has its own; the background one still holds a's.
-        assert_ne!(a2, b);
+        // Each process has its own; the background one still holds a's. The
+        // one `a2` ran in is gone, so b's may have its inode number.
         let held = ipc("ipc-a", "for p in /proc/[0-9]*; do [[ $(tr '\\0' ' ' < $p/cmdline) == sleep* ]] && readlink $p/ns/ipc; done; true");
         assert_ne!(held, b, "not another session's");
         assert_eq!(held, a1);

@@ -31,10 +31,10 @@ pub struct GcReport {
     /// `POST /v1/gc` answers as before on a runtime that keeps none.
     #[serde(skip_serializing_if = "is_zero")]
     pub transcripts: usize,
-    /// T3 server versions dropped from `cache/t3` ([`crate::t3::cache`]).
-    /// Left out of the JSON when zero.
+    /// Release versions dropped from the personal homes' artifact cache
+    /// ([`crate::homes::artifacts`]). Left out of the JSON when zero.
     #[serde(skip_serializing_if = "is_zero")]
-    pub t3_versions: usize,
+    pub artifacts: usize,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -347,18 +347,9 @@ impl SessionRegistry {
             }
         }
 
-        // T3 server versions (`t3::cache`): the newest two and any a live
-        // `t3-env` process maps stay.
-        let cache = crate::t3::cache::T3Cache::of(&self.data_dir);
-        let in_use = crate::t3::cache::versions_in_use();
-        let removed = cache.gc(&in_use, grace);
-        if !removed.is_empty() {
-            runtime_log(format!(
-                "gc: removed T3 {} from the cache",
-                removed.join(", ")
-            ));
-        }
-        report.t3_versions += removed.len();
+        // Up to 0.5.81 the runtime kept T3 servers in a directory of their own.
+        let _ = std::fs::remove_dir_all(self.data_dir.join("cache/t3"));
+        report.artifacts += crate::homes::artifacts::ArtifactCache::of(&self.data_dir).gc(grace);
 
         report.expired = self.delete_expired(&records, now.into());
 

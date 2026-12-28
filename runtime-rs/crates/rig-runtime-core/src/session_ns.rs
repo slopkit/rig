@@ -465,8 +465,8 @@ fn owner_key(data: &Path, home_dir: &Path, workdir: &Path) -> Option<String> {
     relative_key(data, owner)
 }
 
-/// The persistent workdir (`workdirs/<name>`) `workdir` is or lies in. A T3
-/// thread on a project below its home's `~/workdir` works inside the home's
+/// The persistent workdir (`workdirs/<name>`) `workdir` is or lies in. A session
+/// on a project below its owner's `~/workdir` works inside that home's
 /// persistent workdir, so it shares the uid that workdir has.
 fn shared_workdir(data: &Path, workdir: &Path) -> Option<PathBuf> {
     let root = data.join("workdirs");
@@ -477,7 +477,7 @@ fn shared_workdir(data: &Path, workdir: &Path) -> Option<PathBuf> {
 }
 
 /// The dir of the session `H` whose tree `workdir` is inside, when that is
-/// another session than the one at `home_dir` (a T3 thread's home mapping,
+/// another session than the one at `home_dir` (a home mapping,
 /// `sessions/<H>/home/<rel>`).
 fn mapped_owner(data: &Path, home_dir: &Path, workdir: &Path) -> Option<PathBuf> {
     let session_dir = home_dir.parent()?;
@@ -778,7 +778,7 @@ fn is_dir(stat: &libc::stat) -> bool {
 /// time with `O_NOFOLLOW`: a symlink anywhere below `base` fails the walk
 /// (`ENOTDIR`) except as the last component, which is then the link itself.
 /// `base` (the data dir) is the runtime's and resolved normally.
-fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
     let rest = target.strip_prefix(base).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the data dir")
     })?;
@@ -904,7 +904,7 @@ fn chown_tree_within(
 }
 
 /// [`grant_traverse`] for a runtime-owned directory sessions bind read-only
-/// (the T3 server cache): a no-op unless the runtime is root.
+/// (a personal home's artifacts): a no-op unless the runtime is root.
 pub fn grant_search(data_dir: &Path, target: &Path) -> Result<(), RigError> {
     if !runtime_is_root() {
         return Ok(());
@@ -1448,6 +1448,7 @@ pub fn helper_main() {
                 .and_then(|ms| ms.parse().ok())
                 .map_or(END_GRACE, std::time::Duration::from_millis),
         ),
+        Some(crate::homes::views::HOLD_MODE) => crate::homes::views::hold_userns(),
         Some("net-exec") => match net_exec(&args[3..]) {
             Ok(never) => match never {},
             Err(message) => {
@@ -2101,7 +2102,7 @@ mod tests {
         )
     }
 
-    /// A T3 thread on its home's worktree runs as the home's user, so
+    /// A session on its owner's home runs as the home's user, so
     /// nothing in the home changes owner.
     #[test]
     fn a_workdir_in_another_sessions_home_takes_that_sessions_uid() {

@@ -38,7 +38,6 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/gitlab-triggers/default.nix"; digest = "9dd61d7858c5893120d0c2e20daf37f79035671d0ca247529f72e593d2ecf011"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/gitlab/default.nix"; digest = "be8add3eab89e0716d18ed299ea8322dce24f4716060a192003a1b98d3794144"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/go/default.nix"; digest = "6c35d7378e66b24922efe133e7a3af65d24225e2663a72326e7a74b9bd8c9d10"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/hunt/default.nix"; digest = "28403c67ef197fd746ba98af9ce57fb6062fe94f20013c311b9f4715d2e3b29a"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/jetlag/default.nix"; digest = "8a2c042edf32e8fe5a2558e62394706377ab7ee6f81ff99885076f1b82ada9c5"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/kubernetes/default.nix"; digest = "db6d539c6e69f079ceec8ba5cbec7a5dcb415e2a72692ae60b8512faaf4bbd2e"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/node/default.nix"; digest = "871e71ab1de9a2fbea1578698a3effe0d47ee051df5973d2e4b17050e6623722"; }

@@ -127,8 +127,9 @@ pub async fn webhook(
     };
 
     let query = parse_query(raw_query.as_deref());
+    let lowered = lower_headers(&headers);
     let auth_ctx = AuthContext {
-        headers: lower_headers(&headers),
+        headers: lowered.clone(),
         query: query.clone(),
         body: body.clone(),
     };
@@ -156,7 +157,7 @@ pub async fn webhook(
     };
 
     let match_ctx = MatchContext {
-        headers: lower_headers(&headers),
+        headers: lowered.clone(),
         payload: payload.clone(),
     };
     let matched = match_kinds(provider, &match_ctx);
@@ -168,7 +169,7 @@ pub async fn webhook(
     // Dedup on the first matching kind.
     if let Some((_, kind)) = matched.first() {
         let dedup_ctx = DedupContext {
-            headers: lower_headers(&headers),
+            headers: lowered.clone(),
             payload: payload.clone(),
         };
         if let Some(key) = dedup_key(kind, &dedup_ctx) {
@@ -187,7 +188,7 @@ pub async fn webhook(
 
     let render_ctx = RenderContext {
         payload: payload.clone(),
-        headers: lower_headers(&headers),
+        headers: lowered.clone(),
         query: query.clone(),
         body: body.clone(),
     };
@@ -333,7 +334,7 @@ pub async fn webhook(
     };
 
     let stdin = json!({
-        "headers": lower_headers(&headers),
+        "headers": lowered,
         "query": query_object(&query),
         "payload": payload,
         "body": body,
