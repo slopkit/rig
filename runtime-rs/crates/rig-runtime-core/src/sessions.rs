@@ -68,6 +68,9 @@ pub struct SessionRegistry {
     /// `RIG_HOME_LOGINS`, set once at startup. None is set: no session is a
     /// personal home.
     pub(crate) homes: std::sync::OnceLock<crate::homes::HomeLogins>,
+    /// When a GC pass last did its store part, for `gc_tick`. None until the
+    /// first one after start.
+    pub(crate) store_gc_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
@@ -115,6 +118,7 @@ impl SessionRegistry {
             models: crate::acp_catalog::ModelCache::new(data_dir),
             stopped_archive_after_ms: AtomicU64::new(DEFAULT_STOPPED_ARCHIVE_AFTER_MS),
             homes: std::sync::OnceLock::new(),
+            store_gc_at: std::sync::Mutex::new(None),
         }))
     }
 
