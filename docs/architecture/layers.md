@@ -88,7 +88,16 @@ pushes those instead of `{ output }` when the array is non-empty. Only the promp
 submission is mapped: Flue's `read()` replays the whole conversation, so
 `server/src/submission-chunks.mjs` drops earlier turns' chunks and sends each chunk once (its
 `position` is the identity, sent as the update frame's `cursor`; a re-delivery's `after` skips
-every chunk up to it, see durable turn replay in [sessions](./sessions.md)). Prefer layers that declare
+every chunk up to it, see durable turn replay in [sessions](./sessions.md)). `FLUE_RUN_COST_LIMIT_USD`
+(on `services.flue.env`; a positive number, unset means no limit, anything else stops the
+service at start) caps what one run (one submission, one runtime turn) may spend:
+`server/src/cost.mjs` sums `response.usage.cost.total` of every `turn` event of the submission,
+compaction, delegated task and failed calls included, and streams each new total as a
+`{"costUsd": …}` frame. At the limit it aborts the run, calls the agent module's optional
+`onRunCostLimit({ submissionId, conversationId, spentUsd, limitUsd })` export (at most 15 s;
+errors are logged), and answers `ok: false` with `run cost limit reached: $1.02 spent of $1.00`,
+which the runtime settles without a replay. A replay's `spentUsd` seeds the total, so a run that
+outlives the service process does not start again from $0. Prefer layers that declare
 language and runtime dependencies through the generic language modules, so agent and
 workspace installs do not conflict.
 

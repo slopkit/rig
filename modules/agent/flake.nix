@@ -1008,6 +1008,9 @@
               # Context-window usage reaches the chat as ACP `usage_update`.
               grep -q 'createUsageRouter' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/usage.mjs"
+              # A run stops at its cost limit.
+              grep -q 'createCostMeter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/cost.mjs"
               touch "$out"
             '';
           flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
@@ -1045,6 +1048,15 @@
               cp ${../../layers/flue/server/src/usage.mjs} layers/flue/server/src/usage.mjs
               cp ${../../layers/flue/server/test/usage.test.mjs} layers/flue/server/test/usage.test.mjs
               node --test layers/flue/server/test/usage.test.mjs
+              touch "$out"
+            '';
+          flue-cost-unit = pkgs.runCommand "rig-flue-cost-unit"
+            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+            ''
+              mkdir -p layers/flue/server/src layers/flue/server/test
+              cp ${../../layers/flue/server/src/cost.mjs} layers/flue/server/src/cost.mjs
+              cp ${../../layers/flue/server/test/cost.test.mjs} layers/flue/server/test/cost.test.mjs
+              node --test layers/flue/server/test/cost.test.mjs
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"

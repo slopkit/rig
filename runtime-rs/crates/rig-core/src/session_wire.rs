@@ -80,6 +80,11 @@ pub struct PendingTurn {
     /// a crash the transcript can repeat at most that last second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Value>,
+    /// What the turn's model calls cost so far, in USD, from the work
+    /// service's `costUsd` records; saved like `cursor`. A re-delivery sends
+    /// it as `spentUsd`, so a run cost limit keeps counting across a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_usd: Option<f64>,
 }
 
 /// Applied sandbox policy summary attached to a session.
@@ -543,5 +548,28 @@ mod tests {
             serde_json::to_value(&view).unwrap()["futureField"],
             json!({"a": 1})
         );
+    }
+
+    #[test]
+    fn pending_turn_carries_spent_usd_only_when_known() {
+        let mut turn = PendingTurn {
+            key: "turn-1".into(),
+            work: SessionWork {
+                prompt: Some("go".into()),
+                context: None,
+            },
+            receipt: None,
+            started: true,
+            cursor: None,
+            spent_usd: None,
+        };
+        let value = serde_json::to_value(&turn).unwrap();
+        assert!(value.get("spentUsd").is_none(), "{value}");
+        assert_eq!(serde_json::from_value::<PendingTurn>(value).unwrap(), turn);
+
+        turn.spent_usd = Some(1.25);
+        let value = serde_json::to_value(&turn).unwrap();
+        assert_eq!(value["spentUsd"], json!(1.25));
+        assert_eq!(serde_json::from_value::<PendingTurn>(value).unwrap(), turn);
     }
 }

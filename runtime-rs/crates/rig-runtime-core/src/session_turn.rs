@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::acp::{begin_session_turn, complete_session_turn, AcpBridge};
 use crate::acp_work::UpdateCallback;
 use crate::harness_runner::{
-    enqueue_session_work, run_session_harness, CursorCallback, HarnessRunResult, TurnDelivery,
+    enqueue_session_work, run_session_harness, HarnessRunResult, TurnDelivery, WorkProgress,
 };
 use crate::log::runtime_log;
 use crate::session::{SessionRecord, SessionStatus};
@@ -224,6 +224,7 @@ impl SessionRegistry {
                 receipt: None,
                 started: false,
                 cursor: None,
+                spent_usd: None,
             });
             let _ = self.db.upsert(&session);
         }
@@ -331,6 +332,7 @@ async fn enqueue_with_drain(
             receipt: None,
             started: false,
             cursor: None,
+            spent_usd: None,
         });
         let _ = db.upsert(&fresh);
     }
@@ -351,13 +353,15 @@ pub(crate) async fn run_and_settle(
 ) -> crate::harness_runner::HarnessRunResult {
     let started = std::time::Instant::now();
     // A re-delivery of an interrupted turn: its prompt is already in the
-    // transcript when it started, and `cursor` is how far its updates got.
+    // transcript when it started, `cursor` is how far its updates got, and
+    // `spent_usd` what its model calls cost until the break.
     let resumed = session
         .pending_turn
         .as_ref()
         .filter(|pending| !key.is_empty() && pending.key == key);
     let record_prompt = !resumed.is_some_and(|pending| pending.started);
     let after = resumed.and_then(|pending| pending.cursor.clone());
+    let spent_usd = resumed.and_then(|pending| pending.spent_usd);
     let turn_id = turn_id.or_else(|| Some(key.clone()).filter(|key| !key.is_empty()));
     let session_for_run = session.clone();
     let work_for_run = work.clone();
@@ -381,13 +385,14 @@ pub(crate) async fn run_and_settle(
                     pending.started = true;
                 });
                 TurnDelivery {
-                    on_cursor: Some(pending_cursor_saver(
+                    progress: pending_progress_saver(
                         status_db.clone(),
                         session_for_run.id.clone(),
                         key_for_run.clone(),
-                    )),
+                    ),
                     key: key_for_run.clone(),
                     after,
+                    spent_usd,
                 }
             });
             let result =
@@ -401,10 +406,15 @@ pub(crate) async fn run_and_settle(
     if let Some(receipt) = result.receipt.clone() {
         update_pending_receipt(&db, &session.id, receipt);
     }
-    // The throttled saves may lag; the turn's last cursor is exact.
-    if let Some(cursor) = result.cursor.clone().filter(|_| !key.is_empty()) {
+    // The throttled saves may lag; the turn's last cursor and cost are exact.
+    if !key.is_empty() && (result.cursor.is_some() || result.cost_usd.is_some()) {
         update_pending_turn(&db, &session.id, &key, |pending| {
-            pending.cursor = Some(cursor);
+            if let Some(cursor) = result.cursor.clone() {
+                pending.cursor = Some(cursor);
+            }
+            if let Some(cost) = result.cost_usd {
+                pending.spent_usd = Some(cost);
+            }
         });
     }
     if !key.is_empty() && !result.transient {
@@ -499,27 +509,60 @@ fn update_pending_turn(
     }
 }
 
-/// How often a streaming turn saves its cursor. Each update already costs a
+/// How often a streaming turn saves its progress. Each update already costs a
 /// transcript row; saving the session record for every token would double the
 /// writes, so a crash may repeat at most this much of the turn.
-const PENDING_CURSOR_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+const PENDING_PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Save the cursors a work service streams onto the pending turn, at most once
-/// per [`PENDING_CURSOR_SAVE_INTERVAL`].
-fn pending_cursor_saver(db: SessionStore, id: String, key: String) -> CursorCallback {
-    let last_saved = std::sync::Mutex::new(None::<Instant>);
-    Arc::new(move |cursor: &Value| {
-        {
-            let mut last = last_saved.lock().expect("cursor save time");
-            if last.is_some_and(|at| at.elapsed() < PENDING_CURSOR_SAVE_INTERVAL) {
+/// What a streaming turn reported and has not saved yet.
+#[derive(Default)]
+struct UnsavedProgress {
+    last_saved: Option<Instant>,
+    cursor: Option<Value>,
+    cost_usd: Option<f64>,
+}
+
+/// Save the cursors and running costs a work service streams onto the pending
+/// turn. Cursors are saved at most once per [`PENDING_PROGRESS_SAVE_INTERVAL`];
+/// a cursor the clock holds back rides on the next save. A cost is saved at
+/// once, with any held cursor: it comes once per model call, and a tool call
+/// may keep the stream silent for up to an hour after it, so holding it back
+/// would leave a restart seeding the run with less than it spent. The turn's
+/// last values are saved exactly when it ends or breaks (see [`run_and_settle`]).
+fn pending_progress_saver(db: SessionStore, id: String, key: String) -> WorkProgress {
+    let unsaved = Arc::new(std::sync::Mutex::new(UnsavedProgress::default()));
+    let save = Arc::new(move |report: &dyn Fn(&mut UnsavedProgress), now: bool| {
+        let (cursor, cost_usd) = {
+            let mut unsaved = unsaved.lock().expect("unsaved turn progress");
+            report(&mut unsaved);
+            if !now
+                && unsaved
+                    .last_saved
+                    .is_some_and(|at| at.elapsed() < PENDING_PROGRESS_SAVE_INTERVAL)
+            {
                 return;
             }
-            *last = Some(Instant::now());
-        }
+            unsaved.last_saved = Some(Instant::now());
+            (unsaved.cursor.take(), unsaved.cost_usd.take())
+        };
         update_pending_turn(&db, &id, &key, |pending| {
-            pending.cursor = Some(cursor.clone());
+            if let Some(cursor) = cursor {
+                pending.cursor = Some(cursor);
+            }
+            if let Some(cost_usd) = cost_usd {
+                pending.spent_usd = Some(cost_usd);
+            }
         });
-    })
+    });
+    let save_cost = save.clone();
+    WorkProgress {
+        on_cursor: Some(Arc::new(move |cursor: &Value| {
+            save(&|unsaved| unsaved.cursor = Some(cursor.clone()), false)
+        })),
+        on_cost: Some(Arc::new(move |cost_usd: f64| {
+            save_cost(&|unsaved| unsaved.cost_usd = Some(cost_usd), true)
+        })),
+    }
 }
 
 fn update_pending_receipt(db: &SessionStore, id: &str, receipt: Value) {
@@ -602,27 +645,13 @@ mod registry_turn_tests {
         (port, received)
     }
 
-    #[tokio::test]
-    async fn a_redelivered_turn_resumes_after_what_the_transcript_already_holds() {
-        let chunk = |n: u64| {
-            serde_json::json!({
-                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("part {n}")}},
-                "cursor": {"batch": n, "index": 0}
-            })
-        };
-        let receipt = serde_json::json!({"receipt": {"submissionId": "sub_ik_1"}});
-        let (port, bodies) = scripted_work_service(vec![
-            // The first delivery breaks after two updates.
-            vec![receipt.clone(), chunk(1), chunk(2)],
-            // The re-delivery streams only what came after them, then settles.
-            vec![
-                receipt,
-                chunk(3),
-                serde_json::json!({"ok": true, "stopReason": "end_turn", "output": "done", "code": 0}),
-            ],
-        ]);
-
-        let (dir, registry) = registry();
+    /// A session whose work service is the HTTP service on `port`, with turn
+    /// `turn-1` pending and not yet started.
+    fn pending_http_session(
+        dir: &tempfile::TempDir,
+        registry: &SessionRegistry,
+        port: u16,
+    ) -> (String, SessionRecord, SessionWork) {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("harness.json"), r#"{"mode": "service"}"#).unwrap();
@@ -640,7 +669,7 @@ mod registry_turn_tests {
         // the start (`transcript` marks it loaded).
         let id = format!("s-resume-{}", uuid::Uuid::new_v4());
         assert!(registry.bridge().transcript(&id).is_empty());
-        let mut session = running_session(&registry, &id);
+        let mut session = running_session(registry, &id);
         session.fs = Some(
             serde_json::from_value(serde_json::json!({
                 "homeDir": home.to_string_lossy(),
@@ -659,8 +688,60 @@ mod registry_turn_tests {
             receipt: None,
             started: false,
             cursor: None,
+            spent_usd: None,
         });
         registry.db.upsert(&session).unwrap();
+        (id, session, work)
+    }
+
+    #[tokio::test]
+    async fn a_cost_is_saved_at_once_even_inside_the_cursor_interval() {
+        let (dir, registry) = registry();
+        let (id, _session, _work) = pending_http_session(&dir, &registry, 1);
+        let progress = pending_progress_saver(registry.db.clone(), id.clone(), "turn-1".into());
+        let on_cursor = progress.on_cursor.unwrap();
+        let on_cost = progress.on_cost.unwrap();
+        on_cursor(&serde_json::json!({"batch": 1, "index": 0}));
+        // Inside the interval: the cursor is held back, the cost is not.
+        on_cursor(&serde_json::json!({"batch": 2, "index": 0}));
+        on_cost(0.75);
+        let pending = registry.db.get(&id).unwrap().unwrap().pending_turn.unwrap();
+        assert_eq!(pending.spent_usd, Some(0.75));
+        assert_eq!(
+            pending.cursor,
+            Some(serde_json::json!({"batch": 2, "index": 0})),
+            "the held cursor rides on the cost's save"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redelivered_turn_resumes_after_what_the_transcript_already_holds() {
+        let chunk = |n: u64| {
+            serde_json::json!({
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("part {n}")}},
+                "cursor": {"batch": n, "index": 0}
+            })
+        };
+        let receipt = serde_json::json!({"receipt": {"submissionId": "sub_ik_1"}});
+        let (port, bodies) = scripted_work_service(vec![
+            // The first delivery breaks after two updates and two priced calls.
+            vec![
+                receipt.clone(),
+                chunk(1),
+                serde_json::json!({"costUsd": 0.25}),
+                chunk(2),
+                serde_json::json!({"costUsd": 0.5}),
+            ],
+            // The re-delivery streams only what came after them, then settles.
+            vec![
+                receipt,
+                chunk(3),
+                serde_json::json!({"ok": true, "stopReason": "end_turn", "output": "done", "code": 0}),
+            ],
+        ]);
+
+        let (dir, registry) = registry();
+        let (id, session, work) = pending_http_session(&dir, &registry, port);
 
         let first = run_and_settle(
             registry.db.clone(),
@@ -675,12 +756,14 @@ mod registry_turn_tests {
         let first_body = bodies.recv().unwrap();
         assert_eq!(first_body["idempotencyKey"], "turn-1");
         assert!(first_body.get("after").is_none(), "{first_body}");
+        assert!(first_body.get("spentUsd").is_none(), "{first_body}");
         let pending = registry.db.get(&id).unwrap().unwrap().pending_turn.unwrap();
         assert!(pending.started);
         assert_eq!(
             pending.cursor,
             Some(serde_json::json!({"batch": 2, "index": 0}))
         );
+        assert_eq!(pending.spent_usd, Some(0.5), "the last cost, saved exactly");
 
         let fresh = registry.db.get(&id).unwrap().unwrap();
         let second = registry.resume_pending_turn(&fresh).await.unwrap();
@@ -691,6 +774,7 @@ mod registry_turn_tests {
             second_body["after"],
             serde_json::json!({"batch": 2, "index": 0})
         );
+        assert_eq!(second_body["spentUsd"], serde_json::json!(0.5));
         assert!(registry
             .db
             .get(&id)
@@ -718,6 +802,56 @@ mod registry_turn_tests {
             texts,
             ["do the thing", "part 1", "part 2", "part 3"],
             "the prompt and every update are recorded once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_stopped_at_its_cost_limit_settles_and_is_not_replayed() {
+        let (port, bodies) = scripted_work_service(vec![vec![
+            serde_json::json!({"receipt": {"submissionId": "sub_ik_1"}}),
+            serde_json::json!({"costUsd": 1.02}),
+            serde_json::json!({
+                "ok": false,
+                "stopReason": "error",
+                "output": "run cost limit reached: $1.02 spent of $1.00",
+                "code": 1,
+                "receipt": {"submissionId": "sub_ik_1"},
+                "costUsd": 1.02
+            }),
+        ]]);
+        let (dir, registry) = registry();
+        let (id, session, work) = pending_http_session(&dir, &registry, port);
+        let result = run_and_settle(
+            registry.db.clone(),
+            registry.bridge().clone(),
+            session,
+            work,
+            "turn-1".into(),
+            None,
+        )
+        .await;
+        bodies.recv().unwrap();
+        assert_eq!(result.stop_reason, "error");
+        assert!(!result.transient);
+        assert_eq!(result.cost_usd, Some(1.02));
+        assert!(result.output.contains("run cost limit reached"));
+        assert!(
+            registry
+                .db
+                .get(&id)
+                .unwrap()
+                .unwrap()
+                .pending_turn
+                .is_none(),
+            "a terminal answer clears the pending turn"
+        );
+        assert!(
+            registry
+                .bridge()
+                .transcript(&id)
+                .iter()
+                .all(|update| update.update.get("costUsd").is_none()),
+            "a cost record is never a transcript update"
         );
     }
 
@@ -883,7 +1017,7 @@ mod tests {
                                 &url,
                                 json!({"prompt": "hi"}),
                                 Some(on_update),
-                                None,
+                                Default::default(),
                                 Some(WorkTimeouts {
                                     start_ms: 5_000,
                                     idle_ms: 5_000,

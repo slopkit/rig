@@ -61,6 +61,9 @@ pub struct HarnessRunResult {
     /// `on_update`. A re-delivery sends it back as `after`, so the service
     /// skips what the transcript already holds.
     pub cursor: Option<Value>,
+    /// The last `costUsd` the service reported: what the turn's model calls
+    /// cost so far, in USD.
+    pub cost_usd: Option<f64>,
 }
 
 impl HarnessRunResult {
@@ -82,14 +85,29 @@ impl HarnessRunResult {
 /// to `on_update`, so a persisted cursor never runs ahead of the transcript.
 pub type CursorCallback = Arc<dyn Fn(&Value) + Send + Sync>;
 
+/// Called with each running cost total (USD) a work service streams as a
+/// `costUsd` record.
+pub type CostCallback = Arc<dyn Fn(f64) + Send + Sync>;
+
+/// Where a work turn reports progress that is not transcript: resume cursors
+/// and running cost.
+#[derive(Clone, Default)]
+pub struct WorkProgress {
+    pub on_cursor: Option<CursorCallback>,
+    pub on_cost: Option<CostCallback>,
+}
+
 /// How a resumable work turn is delivered: the idempotency key that makes a
 /// re-delivery attach to the original submission, the cursor to resume after,
-/// and where to report new cursors.
+/// what the run already spent, and where to report progress.
 #[derive(Clone, Default)]
 pub struct TurnDelivery {
     pub key: String,
     pub after: Option<Value>,
-    pub on_cursor: Option<CursorCallback>,
+    /// Sent as `spentUsd` on a re-delivery, so the service's run cost limit
+    /// counts what the turn spent before the break.
+    pub spent_usd: Option<f64>,
+    pub progress: WorkProgress,
 }
 
 pub fn read_harness_json(home_dir: &str) -> Result<HarnessJson, RigError> {
@@ -807,10 +825,17 @@ pub fn service_work_timeout_ms() -> u64 {
 }
 
 /// `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` — how long a streamed work turn may stay
-/// silent between frames before it fails. Default 30 minutes.
+/// silent between frames before it fails. Default 60 minutes.
 pub fn service_work_idle_timeout_ms() -> u64 {
-    env_ms("RIG_SERVICE_WORK_IDLE_TIMEOUT_MS", 30 * 60_000)
+    env_ms(
+        "RIG_SERVICE_WORK_IDLE_TIMEOUT_MS",
+        DEFAULT_SERVICE_WORK_IDLE_TIMEOUT_MS,
+    )
 }
+
+/// One model call may think for a long time without a frame; an hour of
+/// silence is a stuck turn.
+const DEFAULT_SERVICE_WORK_IDLE_TIMEOUT_MS: u64 = 60 * 60_000;
 
 /// The two clocks on one work POST.
 ///
@@ -882,10 +907,10 @@ pub async fn deliver_http_work(
     url: &str,
     body: Value,
     on_update: Option<UpdateCallback>,
-    on_cursor: Option<CursorCallback>,
+    progress: WorkProgress,
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
-    deliver_http_work_in(None, url, body, on_update, on_cursor, timeouts).await
+    deliver_http_work_in(None, url, body, on_update, progress, timeouts).await
 }
 
 /// [`deliver_http_work`] to a service inside `session_id`'s network: through
@@ -895,7 +920,7 @@ pub async fn deliver_http_work_in(
     url: &str,
     body: Value,
     on_update: Option<UpdateCallback>,
-    on_cursor: Option<CursorCallback>,
+    progress: WorkProgress,
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
@@ -953,7 +978,7 @@ pub async fn deliver_http_work_in(
             status.as_u16(),
             ok,
             on_update,
-            on_cursor,
+            progress,
             timeouts.idle_ms,
         )
         .await;
@@ -993,6 +1018,9 @@ enum NdjsonRecord {
     Update(Value, Option<Value>),
     /// The early receipt the service emits before the turn settles.
     Receipt(Value),
+    /// The run's cost so far in USD (`{"costUsd": 0.42}`): progress, never a
+    /// transcript update.
+    Cost(f64),
     /// The final settlement record.
     Result(Value),
     /// A frame with nothing to record.
@@ -1021,6 +1049,9 @@ fn classify_ndjson_record(record: &Value) -> NdjsonRecord {
         .iter()
         .any(|key| record.get(*key).is_some());
     if !is_result {
+        if let Some(cost) = record.get("costUsd").and_then(Value::as_f64) {
+            return NdjsonRecord::Cost(cost);
+        }
         if let Some(value) = record.get("receipt") {
             return if value.is_null() {
                 NdjsonRecord::Ignore
@@ -1038,13 +1069,14 @@ async fn read_ndjson_work(
     status: u16,
     ok: bool,
     on_update: Option<UpdateCallback>,
-    on_cursor: Option<CursorCallback>,
+    progress: WorkProgress,
     idle_ms: u64,
 ) -> HarnessRunResult {
     use futures_util::StreamExt;
     let mut collected: Vec<Value> = Vec::new();
     let mut receipt: Option<Value> = None;
     let mut cursor: Option<Value> = None;
+    let mut cost_usd: Option<f64> = None;
     let mut final_record = Value::Null;
     let mut buffer = String::new();
     let mut chunks: u64 = 0;
@@ -1064,6 +1096,7 @@ async fn read_ndjson_work(
                     transient: true,
                     receipt,
                     cursor,
+                    cost_usd,
                     ..Default::default()
                 }
             }
@@ -1078,6 +1111,7 @@ async fn read_ndjson_work(
                     transient: true,
                     receipt,
                     cursor,
+                    cost_usd,
                     ..Default::default()
                 }
             }
@@ -1102,13 +1136,19 @@ async fn read_ndjson_work(
                     }
                     collected.push(update);
                     if let Some(update_cursor) = update_cursor {
-                        if let Some(callback) = &on_cursor {
+                        if let Some(callback) = &progress.on_cursor {
                             callback(&update_cursor);
                         }
                         cursor = Some(update_cursor);
                     }
                 }
                 NdjsonRecord::Receipt(value) => receipt = Some(value),
+                NdjsonRecord::Cost(cost) => {
+                    if let Some(callback) = &progress.on_cost {
+                        callback(cost);
+                    }
+                    cost_usd = Some(cost);
+                }
                 NdjsonRecord::Result(record) => {
                     final_record = record.clone();
                     if let Some(extras) = work_updates(record.get("updates")) {
@@ -1147,6 +1187,9 @@ async fn read_ndjson_work(
         result.receipt = receipt;
     }
     result.cursor = cursor;
+    if result.cost_usd.is_none() {
+        result.cost_usd = cost_usd;
+    }
     result
 }
 
@@ -1168,6 +1211,7 @@ fn work_result_from_record(status: u16, ok: bool, record: &Value) -> HarnessRunR
             updates,
             streamed_updates: false,
             receipt: record.get("receipt").cloned().filter(|v| !v.is_null()),
+            cost_usd: record.get("costUsd").and_then(Value::as_f64),
             ..Default::default()
         };
     }
@@ -1190,6 +1234,7 @@ fn work_result_from_record(status: u16, ok: bool, record: &Value) -> HarnessRunR
         updates,
         streamed_updates: false,
         receipt: record.get("receipt").cloned().filter(|v| !v.is_null()),
+        cost_usd: record.get("costUsd").and_then(Value::as_f64),
         ..Default::default()
     }
 }
@@ -1222,6 +1267,36 @@ pub fn session_work_is_resumable(session: &SessionRecord) -> bool {
         primary_work_service(&file).and_then(|service| service.work.as_ref()),
         Some(ServiceWork::Http { replay: true, .. })
     )
+}
+
+/// The work POST body for an HTTP work service.
+///
+/// A stable key makes a re-delivery after a restart an exact idempotent replay
+/// rather than a duplicate submission, `after` skips what the transcript
+/// recorded before the break, and `spentUsd` is what the run had cost by then.
+fn http_work_body(
+    conversation_id: Option<String>,
+    prompt: &str,
+    context: &Value,
+    turn: Option<&TurnDelivery>,
+) -> Value {
+    let mut body = json!({
+        "conversationId": conversation_id,
+        "prompt": prompt,
+    });
+    if context.as_object().is_some_and(|map| !map.is_empty()) {
+        body["context"] = context.clone();
+    }
+    if let Some(turn) = turn {
+        body["idempotencyKey"] = Value::String(turn.key.clone());
+        if let Some(after) = &turn.after {
+            body["after"] = after.clone();
+        }
+        if let Some(spent) = turn.spent_usd {
+            body["spentUsd"] = json!(spent);
+        }
+    }
+    body
 }
 
 pub async fn run_session_harness(
@@ -1277,35 +1352,24 @@ pub async fn run_session_harness(
                 });
             }
             Some(ServiceWork::Http { url, .. }) => {
-                let mut body = json!({
-                    "conversationId": conversation_id_from_context(Some(&context), &session.id),
-                    "prompt": prompt,
-                });
-                if context.is_object() && !context.as_object().map(|m| m.is_empty()).unwrap_or(true)
-                {
-                    body["context"] = context.clone();
-                }
-                // A stable key makes a re-delivery after a restart an exact
-                // idempotent replay rather than a duplicate submission, and
-                // `after` skips what the transcript recorded before the break.
                 let turn = turn.filter(|turn| !turn.key.is_empty());
-                if let Some(turn) = &turn {
-                    body["idempotencyKey"] = Value::String(turn.key.clone());
-                    if let Some(after) = &turn.after {
-                        body["after"] = after.clone();
-                    }
-                }
+                let body = http_work_body(
+                    conversation_id_from_context(Some(&context), &session.id),
+                    &prompt,
+                    &context,
+                    turn.as_ref(),
+                );
                 runtime_log(format!(
                     "session {label} service work start url={url} promptBytes={}",
                     prompt.len()
                 ));
-                let on_cursor = turn.and_then(|turn| turn.on_cursor);
+                let progress = turn.map(|turn| turn.progress).unwrap_or_default();
                 return Ok(deliver_http_work_in(
                     Some(&session.id),
                     url,
                     body,
                     on_update,
-                    on_cursor,
+                    progress,
                     None,
                 )
                 .await);
@@ -1612,6 +1676,65 @@ mod tests {
     }
 
     #[test]
+    fn ndjson_classifies_a_cost_record_as_progress() {
+        match classify_ndjson_record(&serde_json::json!({"costUsd": 0.42})) {
+            NdjsonRecord::Cost(cost) => assert_eq!(cost, 0.42),
+            _ => panic!("a bare costUsd frame must classify as cost"),
+        }
+        // On the settlement line it is part of the result.
+        match classify_ndjson_record(&serde_json::json!({"ok": true, "costUsd": 0.42})) {
+            NdjsonRecord::Result(_) => {}
+            _ => panic!("a settlement with costUsd must be the result"),
+        }
+        let failed = work_result_from_record(
+            200,
+            true,
+            &serde_json::json!({
+                "ok": false,
+                "stopReason": "error",
+                "output": "run cost limit reached: $1.02 spent of $1.00",
+                "costUsd": 1.02
+            }),
+        );
+        assert_eq!(failed.stop_reason, "error");
+        assert!(!failed.transient, "the limit's answer is terminal");
+        assert_eq!(failed.cost_usd, Some(1.02));
+    }
+
+    #[test]
+    fn the_work_body_carries_spent_usd_only_on_a_replay() {
+        let context = serde_json::json!({});
+        let fresh = TurnDelivery {
+            key: "turn-1".into(),
+            ..Default::default()
+        };
+        let body = http_work_body(Some("c1".into()), "go", &context, Some(&fresh));
+        assert_eq!(body["idempotencyKey"], "turn-1");
+        assert!(body.get("spentUsd").is_none(), "{body}");
+        assert!(body.get("context").is_none(), "{body}");
+
+        let replay = TurnDelivery {
+            key: "turn-1".into(),
+            after: Some(serde_json::json!({"batch": 2})),
+            spent_usd: Some(0.75),
+            ..Default::default()
+        };
+        let body = http_work_body(Some("c1".into()), "go", &context, Some(&replay));
+        assert_eq!(body["spentUsd"], serde_json::json!(0.75));
+        assert_eq!(body["after"], serde_json::json!({"batch": 2}));
+        assert_eq!(body["conversationId"], "c1");
+
+        let body = http_work_body(None, "go", &serde_json::json!({"k": 1}), None);
+        assert!(body.get("idempotencyKey").is_none(), "{body}");
+        assert_eq!(body["context"], serde_json::json!({"k": 1}));
+    }
+
+    #[test]
+    fn a_streamed_turn_may_stay_silent_for_an_hour() {
+        assert_eq!(DEFAULT_SERVICE_WORK_IDLE_TIMEOUT_MS, 3_600_000);
+    }
+
+    #[test]
     fn session_secrets_are_empty_without_a_manifest() {
         let dir = std::env::temp_dir().join(format!("rig-secrets-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1766,7 +1889,10 @@ mod tests {
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
             Some(on_update),
-            Some(on_cursor),
+            WorkProgress {
+                on_cursor: Some(on_cursor),
+                on_cost: None,
+            },
             Some(WorkTimeouts {
                 start_ms: 5_000,
                 idle_ms: 5_000,
@@ -1786,6 +1912,49 @@ mod tests {
             ],
             "a cursor is reported only after its update was recorded"
         );
+    }
+
+    #[tokio::test]
+    async fn cost_records_reach_their_callback_and_never_the_transcript() {
+        let port = ndjson_stub(|socket| {
+            write_frame(socket, json!({"receipt": {"submissionId": "sub_ik_1"}}));
+            write_frame(socket, json!({"costUsd": 0.25}));
+            write_frame(
+                socket,
+                json!({"update": {"sessionUpdate": "agent_message_chunk", "n": 1}}),
+            );
+            write_frame(socket, json!({"costUsd": 0.5}));
+        });
+        let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let costs = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let on_update: UpdateCallback = {
+            let updates = updates.clone();
+            Arc::new(move |update: &Value| updates.lock().unwrap().push(update.clone()))
+        };
+        let on_cost: CostCallback = {
+            let costs = costs.clone();
+            Arc::new(move |cost: f64| costs.lock().unwrap().push(cost))
+        };
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            Some(on_update),
+            WorkProgress {
+                on_cursor: None,
+                on_cost: Some(on_cost),
+            },
+            Some(WorkTimeouts {
+                start_ms: 5_000,
+                idle_ms: 5_000,
+            }),
+        )
+        .await;
+        // The stream broke before a settlement: the last cost rides on the
+        // transient result, so the pending turn keeps it.
+        assert!(result.transient, "{}", result.output);
+        assert_eq!(result.cost_usd, Some(0.5));
+        assert_eq!(*costs.lock().unwrap(), [0.25, 0.5]);
+        assert_eq!(updates.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1809,7 +1978,7 @@ mod tests {
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
             None,
-            None,
+            WorkProgress::default(),
             Some(WorkTimeouts {
                 start_ms: 300,
                 idle_ms: 1_500,
@@ -1836,7 +2005,7 @@ mod tests {
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
             None,
-            None,
+            WorkProgress::default(),
             Some(WorkTimeouts {
                 start_ms: 5_000,
                 idle_ms: 400,
@@ -1871,7 +2040,7 @@ mod tests {
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
             None,
-            None,
+            WorkProgress::default(),
             Some(WorkTimeouts {
                 start_ms: 5_000,
                 idle_ms: 5_000,
