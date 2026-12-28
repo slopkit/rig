@@ -14,10 +14,11 @@ use serde_json::Value;
 use crate::backends::Backend;
 use crate::gc::{keeps_home, protected_workdir, remove_contained};
 use crate::log::runtime_log;
-use crate::session::{SessionLifecycle, SessionRecord, SessionSpec, SessionStatus};
+use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_create::spec_from_record;
 use crate::session_turn::run_and_settle;
 use crate::sessions::{LifecycleDefaults, SessionRegistry, ShutdownBudget};
+use rig_core::session_wire::SessionLifecycle;
 
 impl SessionRegistry {
     /// Remove a session's row: outright when no transcript is kept, else as a

@@ -15,9 +15,10 @@ use crate::harness_runner::{
     enqueue_session_work, run_session_harness, CursorCallback, HarnessRunResult, TurnDelivery,
 };
 use crate::log::runtime_log;
-use crate::session::{PendingTurn, SessionRecord, SessionStatus};
+use crate::session::{SessionRecord, SessionStatus};
 use crate::sessions::SessionRegistry;
 use crate::store::SessionStore;
+use rig_core::session_wire::PendingTurn;
 
 /// Build a callback that records a harness update into the ACP bridge.
 ///
