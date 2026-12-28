@@ -212,6 +212,10 @@ fn cache_metadata_file(rel: &str) -> bool {
 pub(crate) struct SyncedCache {
     keys: Mutex<HashMap<String, u64>>,
     pages: Mutex<HashSet<String>>,
+    /// Held while copying into the local cache. Images published at once share
+    /// most of their closure; copying one after the other compresses each path
+    /// once, and `nix copy` works on several paths by itself.
+    copying: Mutex<()>,
 }
 
 impl SyncedCache {
@@ -310,7 +314,13 @@ pub(crate) fn push_paths_to_cache(
     synced: &SyncedCache,
 ) -> Result<u64, RigError> {
     let cache_dir = default_cache_dir();
-    copy_to_cache(&cache_dir, store_paths)?;
+    {
+        let _copying = synced
+            .copying
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        copy_to_cache(&cache_dir, store_paths)?;
+    }
     let (uploaded, _skipped) =
         sync_binary_cache_to_s3(client, repo, &cache_dir, store_paths, synced)?;
     Ok(uploaded)

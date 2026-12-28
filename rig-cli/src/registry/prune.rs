@@ -19,7 +19,8 @@ use crate::core::error::RigError;
 use crate::core::image_ref::{ImageKind, ImageRef};
 use crate::core::time::now_rfc3339_millis;
 use crate::registry::card_build::catalog_entry_from_card;
-use crate::registry::publish::{card_prefixes, log, write_card_at, write_repo_home};
+use crate::registry::catalog_store::CatalogStore;
+use crate::registry::publish::{card_prefixes, log, write_card_at};
 use crate::registry::pull::object_prefix;
 use crate::registry::s3::S3Client;
 
@@ -201,10 +202,12 @@ async fn prune_card_at(
 pub fn prune_repo(
     root: &Path,
     client: &S3Client,
-    catalog: RepoCatalog,
+    repo: &str,
     dry_run: bool,
 ) -> Result<PruneRepoResult, RigError> {
-    let repo = catalog.repo.clone();
+    let store = CatalogStore::new(client, repo);
+    let catalog = store.load()?;
+    let repo = repo.to_string();
     let tags = catalog_tags(&catalog);
     let checked = tags.len();
     log(&format!("checking {checked} tags in {repo}"));
@@ -298,7 +301,15 @@ pub fn prune_repo(
     }
 
     if !dry_run {
-        write_repo_home(client, root, &next)?;
+        for (kind, name) in &plan.removed_entries {
+            store.remove(*kind, name)?;
+        }
+        for entry in next.agents.iter().chain(&next.layers) {
+            if touched.contains(&(entry.kind, entry.name.clone())) {
+                store.put(entry)?;
+            }
+        }
+        store.rebuild(root)?;
         log(&format!("rewrote the catalog and home of {repo}"));
     }
     Ok(PruneRepoResult {
