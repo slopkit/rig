@@ -269,15 +269,16 @@ async fn summary(
     } else {
         page_summary::summary_filter(params.get("filter").map(String::as_str))
     };
-    let sessions: Vec<SessionRecord> = state
+    let views: Vec<SessionSummaryView> = state
         .registry
-        .list()
+        .list_without_secrets()
         .unwrap_or_default()
-        .into_iter()
+        .iter()
+        .map(AsRef::as_ref)
         .filter(|s| listed(s.status, true))
         .filter(|s| cookie_reaches(&state, &headers, s))
+        .map(summary_view)
         .collect();
-    let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
     // Awaited, not `block_on`: this handler already runs on a tokio worker, and
     // driving a second runtime from inside one panics the request.
     let catalog_agents = state

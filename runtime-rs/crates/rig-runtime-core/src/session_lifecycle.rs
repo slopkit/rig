@@ -525,7 +525,7 @@ impl SessionRegistry {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::lifecycle::LifecycleReport, RigError> {
-        let records = self.db.list()?;
+        let records = self.db.list_without_secrets()?;
         let actions = crate::lifecycle::due_actions(
             &records,
             now,

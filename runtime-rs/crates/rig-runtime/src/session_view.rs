@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use rig_runtime_core::homes::views::{is_entry_name, View, Views, GUEST_SESSIONS, HOME_ENTRY};
 use rig_runtime_core::homes::HomeLogins;
-use rig_runtime_core::session::{SessionRecord, SessionStatus};
+use rig_runtime_core::session::{ListedSession, SessionRecord, SessionStatus};
 use rig_runtime_core::session_ns;
 use rig_runtime_core::tokens::Token;
 
@@ -103,16 +103,27 @@ fn update(state: &AppState) {
     if open.is_empty() {
         return;
     }
-    let sessions = match state.registry.list() {
+    let sessions = match state.registry.list_without_secrets() {
         Ok(sessions) => sessions,
         Err(err) => {
             tracing::warn!("cannot update the session views: {}", err.message);
             return;
         }
     };
-    let homes = state.registry.homes();
+    let owner = |session: &SessionRecord| {
+        session_ns::session_identity(session.fs.as_ref()?)
+            .ok()
+            .flatten()
+    };
     for (id, idle) in open {
-        let home = sessions.iter().find(|session| session.id == id);
+        // Read whole: the list leaves its home token sealed.
+        let home = match state.registry.get(&id) {
+            Ok(home) => home,
+            Err(err) => {
+                tracing::warn!("cannot update the session view of {id}: {}", err.message);
+                continue;
+            }
+        };
         let running = idle < LINGER || session_ns::has_session_namespace(&id);
         let Some(home) = home.filter(|_| running) else {
             views.close(&id);
@@ -125,21 +136,31 @@ fn update(state: &AppState) {
         let Some(seen_as) = seen_as else {
             continue;
         };
-        // Without a valid token the view is there and empty.
-        let wanted = home
-            .home_token
-            .as_deref()
-            .and_then(|token| state.tokens.validate(token))
-            .map(|token| {
-                wanted(homes, &state.data_dir, &token, &sessions, |session| {
-                    session_ns::session_identity(session.fs.as_ref()?)
-                        .ok()
-                        .flatten()
-                })
-            })
-            .unwrap_or_default();
-        views.sync(&id, seen_as, &wanted);
+        views.sync(&id, seen_as, &shown_in(state, &home, &sessions, owner));
     }
+}
+
+/// What the view of `home` shows. Without a valid home token it is there and
+/// empty.
+fn shown_in(
+    state: &AppState,
+    home: &SessionRecord,
+    sessions: &[ListedSession],
+    owner: impl Fn(&SessionRecord) -> Option<session_ns::Identity>,
+) -> BTreeMap<String, View> {
+    home.home_token
+        .as_deref()
+        .and_then(|token| state.tokens.validate(token))
+        .map(|token| {
+            wanted(
+                state.registry.homes(),
+                &state.data_dir,
+                &token,
+                sessions,
+                owner,
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// The workdirs `token`'s home shows, by session name (its id when the name is
@@ -149,12 +170,13 @@ fn wanted(
     homes: &HomeLogins,
     data_dir: &Path,
     token: &Token,
-    sessions: &[SessionRecord],
+    sessions: &[impl AsRef<SessionRecord>],
     owner: impl Fn(&SessionRecord) -> Option<session_ns::Identity>,
 ) -> BTreeMap<String, View> {
     let inside_a_home = |workdir: &Path| {
         sessions
             .iter()
+            .map(AsRef::as_ref)
             .filter(|session| homes.is_home(session))
             .filter_map(|home| home.fs.as_ref())
             .any(|fs| {
@@ -163,6 +185,7 @@ fn wanted(
     };
     sessions
         .iter()
+        .map(AsRef::as_ref)
         .filter(|session| {
             !matches!(
                 session.status,
@@ -258,5 +281,43 @@ mod tests {
                 ("s2", "/data/workdirs/two")
             ]
         );
+    }
+
+    /// The list leaves home tokens sealed, so the view reads its home whole.
+    /// With the listed home, every `~/sessions` would be empty.
+    #[test]
+    fn a_home_shows_sessions_from_the_list_without_secrets() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = crate::test_support::test_state(dir.path());
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).unwrap();
+        let workdir = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let mut home = session("home", "", "desk-env", &workdir("home"));
+        home.token_jti = None;
+        store.upsert(&home).unwrap();
+        crate::homes::home_token(&state, "home").expect("a home token");
+        let home = state.registry.get("home").unwrap().unwrap();
+        let mut own = session(
+            "s1",
+            home.home_token_jti.as_deref().unwrap(),
+            "dev",
+            &workdir("one"),
+        );
+        own.bag.insert("KIT_TOKEN".into(), "secret".into());
+        store.upsert(&own).unwrap();
+        store
+            .upsert(&session("s2", "someone-else", "dev", &workdir("two")))
+            .unwrap();
+
+        let sessions = state.registry.list_without_secrets().unwrap();
+        assert_eq!(sessions.len(), 3);
+        let owner = Identity {
+            uid: 2001,
+            gid: 2001,
+        };
+        let shown = |home: &SessionRecord| shown_in(&state, home, &sessions, |_| Some(owner));
+        assert_eq!(shown(&home).into_keys().collect::<Vec<_>>(), ["s1"]);
+
+        let listed = sessions.iter().find(|s| s.as_ref().id == "home").unwrap();
+        assert!(shown(listed.as_ref()).is_empty(), "its token is sealed");
     }
 }

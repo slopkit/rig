@@ -138,7 +138,7 @@ struct Homes {
 
 impl Homes {
     async fn tend(&mut self, state: &AppState) {
-        let sessions = match state.registry.list() {
+        let sessions = match state.registry.list_without_secrets() {
             Ok(sessions) => sessions,
             Err(err) => {
                 tracing::warn!("cannot look after the homes: {}", err.message);
@@ -147,6 +147,7 @@ impl Homes {
         };
         let homes: Vec<&SessionRecord> = sessions
             .iter()
+            .map(AsRef::as_ref)
             .filter(|session| state.registry.homes().is_home(session))
             .collect();
         let deleted: Vec<String> = self

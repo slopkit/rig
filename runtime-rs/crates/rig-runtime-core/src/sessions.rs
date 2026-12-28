@@ -17,7 +17,7 @@ use crate::acp::AcpBridge;
 use crate::backends::firecracker::FirecrackerBackend;
 use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
-use crate::session::SessionRecord;
+use crate::session::{ListedSession, SessionRecord};
 use crate::store::{SessionStore, SessionUsage};
 
 pub use crate::gc::normalize_keep;
@@ -237,6 +237,12 @@ impl SessionRegistry {
 
     pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {
         self.db.list()
+    }
+
+    /// [`Self::list`] with the env, token bag and home token left sealed: what
+    /// a reader that only looks at the sessions uses.
+    pub fn list_without_secrets(&self) -> Result<Vec<ListedSession>, RigError> {
+        self.db.list_without_secrets()
     }
 
     /// The transcript `GET /v1/transcripts/{id}` serves. Reads the store only:

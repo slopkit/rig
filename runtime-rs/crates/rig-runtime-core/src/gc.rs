@@ -155,10 +155,11 @@ impl SessionRegistry {
         // by then (`closure_basenames`).
         let pins: HashMap<String, i64> = self
             .db
-            .list()
+            .list_without_secrets()
             .unwrap_or_default()
-            .into_iter()
-            .map(|r| (r.id.clone(), session_pin_secs(&r)))
+            .iter()
+            .map(AsRef::as_ref)
+            .map(|r| (r.id.clone(), session_pin_secs(r)))
             .collect();
         self.gc_pass_with(grace, retention, move |roots| {
             closure_basenames(&data_dir, roots, &pins)
@@ -213,8 +214,8 @@ impl SessionRegistry {
         // Fail closed: without the record set every reference check below is
         // empty and the pass would delete live session dirs, workdirs, and
         // store paths. Abort without deleting anything if the DB cannot be read.
-        let records = match self.db.list() {
-            Ok(records) => records,
+        let listed = match self.db.list_without_secrets() {
+            Ok(listed) => listed,
             Err(err) => {
                 runtime_log(format!(
                     "gc pass aborted: cannot read session records: {}",
@@ -223,6 +224,7 @@ impl SessionRegistry {
                 return GcReport::default();
             }
         };
+        let records: Vec<&SessionRecord> = listed.iter().map(AsRef::as_ref).collect();
         let known: std::collections::HashSet<String> =
             records.iter().map(|r| r.id.clone()).collect();
         // Session roots contribute their basename; the store closure below adds
@@ -468,7 +470,7 @@ impl SessionRegistry {
     /// and the next one finishes.
     fn delete_expired(
         &self,
-        records: &[SessionRecord],
+        records: &[&SessionRecord],
         now: chrono::DateTime<chrono::Utc>,
     ) -> usize {
         let mut deleted = 0;

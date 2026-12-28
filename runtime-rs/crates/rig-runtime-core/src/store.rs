@@ -13,7 +13,7 @@ use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::session::{SessionRecord, SessionStatus};
+use crate::session::{ListedSession, SessionRecord, SessionStatus};
 use crate::transcripts::{SessionTranscript, TranscriptUpdate};
 
 const SCHEMA: &str = "
@@ -124,6 +124,9 @@ pub struct SessionStore {
     identity: Arc<rig_core::runner::RunnerIdentity>,
     /// Counts the writes to session records.
     changes: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The sealed values that did not open and were logged, by session id and
+    /// what they are.
+    unopened: Arc<Mutex<HashMap<(String, &'static str), String>>>,
 }
 
 impl SessionStore {
@@ -151,6 +154,7 @@ impl SessionStore {
             conn: Arc::new(Mutex::new(conn)),
             identity: Arc::new(identity),
             changes: Arc::default(),
+            unopened: Arc::default(),
         })
     }
 
@@ -175,31 +179,45 @@ impl SessionStore {
         if let Some(sealed) = record.env_sealed.take() {
             match self.open_map(&sealed) {
                 Ok(env) => record.env = env,
-                Err(err) => crate::log::runtime_log(format!(
-                    "session {}: cannot open its stored env ({}); it starts without it",
-                    record.id, err.message
-                )),
+                Err(err) => {
+                    let text = format!("its stored env ({})", err.message);
+                    self.log_unopened(&record.id, "env", sealed, &text, "it starts without it");
+                    record.unopened.push(text);
+                }
             }
         }
         if let Some(sealed) = record.bag_sealed.take() {
             match self.open_map(&sealed) {
                 Ok(bag) => record.bag = bag,
-                Err(err) => crate::log::runtime_log(format!(
-                    "session {}: cannot open its stored token bag ({}); it starts without it",
-                    record.id, err.message
-                )),
+                Err(err) => {
+                    let text = format!("its stored token bag ({})", err.message);
+                    self.log_unopened(&record.id, "bag", sealed, &text, "it starts without it");
+                    record.unopened.push(text);
+                }
             }
         }
         if let Some(sealed) = record.home_token_sealed.take() {
             match self.open_map(&sealed) {
                 Ok(mut held) => record.home_token = held.remove("token"),
-                Err(err) => crate::log::runtime_log(format!(
-                    "session {}: cannot open its stored home token ({}); a new one is minted",
-                    record.id, err.message
-                )),
+                Err(err) => {
+                    let text = format!("its stored home token ({})", err.message);
+                    self.log_unopened(&record.id, "home", sealed, &text, "a new one is minted");
+                }
             }
         }
         record
+    }
+
+    /// Say once that `sealed`, the `what` of session `id`, does not open. A
+    /// value sealed later that does not open either is said again.
+    fn log_unopened(&self, id: &str, what: &'static str, sealed: String, text: &str, effect: &str) {
+        let mut logged = self.unopened.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (id.to_string(), what);
+        if logged.get(&key) == Some(&sealed) {
+            return;
+        }
+        logged.insert(key, sealed);
+        crate::log::runtime_log(format!("session {id}: cannot open {text}; {effect}"));
     }
 
     fn open_map(
@@ -236,7 +254,18 @@ impl SessionStore {
     /// token's id, when it was used): a caller may have read `record` long
     /// before, and a token it overwrites is lost but still valid. Only
     /// [`Self::set_home_token`] and [`Self::set_home_used_at`] change them.
+    ///
+    /// Refuses a record whose env or bag is still sealed
+    /// ([`Self::list_without_secrets`]): writing it would erase them.
     pub fn upsert(&self, record: &SessionRecord) -> Result<bool, RigError> {
+        if (record.env_sealed.is_some() && record.env.is_empty())
+            || (record.bag_sealed.is_some() && record.bag.is_empty())
+        {
+            return Err(RigError::new(format!(
+                "cannot write session {}: it was read without its secrets",
+                record.id
+            )));
+        }
         // `SessionRecord::env` is `skip_serializing` so per-session credentials
         // never appear in API responses. Persist it here, out of band, so
         // resume/replay keeps the create-time env.
@@ -367,7 +396,21 @@ impl SessionStore {
         self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1 AND deleted_at IS NULL", params![name])
     }
 
+    /// Every session with its secrets. Opening them takes about 0.2 ms per
+    /// session: use [`Self::list_without_secrets`] unless the records are
+    /// started, written back or asked for their env, bag or home token.
     pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {
+        let records = self.sealed_records()?;
+        Ok(records.into_iter().map(|r| self.open_env(r)).collect())
+    }
+
+    /// Every session, its env, token bag and home token left sealed.
+    pub fn list_without_secrets(&self) -> Result<Vec<ListedSession>, RigError> {
+        let records = self.sealed_records()?;
+        Ok(records.into_iter().map(ListedSession).collect())
+    }
+
+    fn sealed_records(&self) -> Result<Vec<SessionRecord>, RigError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE deleted_at IS NULL ORDER BY created_at")
@@ -375,8 +418,7 @@ impl SessionStore {
         let rows = stmt
             .query_map([], row_to_record)
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))?;
-        rows.map(|row| row.map(|record| self.open_env(record)))
-            .collect::<Result<Vec<_>, _>>()
+        rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))
     }
 
@@ -954,6 +996,120 @@ mod tests {
         std::fs::remove_file(dir.path().join("runner/identity")).unwrap();
         let rekeyed = SessionStore::open(dir.path()).unwrap();
         assert!(rekeyed.get("id-1").unwrap().unwrap().env.is_empty());
+    }
+
+    fn with_secrets(id: &str) -> SessionRecord {
+        SessionRecord {
+            id: id.into(),
+            agent: "deepwriter".into(),
+            token_jti: Some("j1".into()),
+            env: [("GITLAB_TOKEN".to_string(), "glpat-env".to_string())].into(),
+            bag: [("KIT_TOKEN".to_string(), "kit-bag".to_string())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_session_listed_without_secrets_cannot_be_written_back() {
+        let (_dir, store) = store();
+        let mut only_bag = with_secrets("only-bag");
+        only_bag.env.clear();
+        let mut only_env = with_secrets("only-env");
+        only_env.bag.clear();
+        for record in [with_secrets("both"), only_bag, only_env] {
+            store.upsert(&record).unwrap();
+            store.set_home_token(&record.id, "secret", "j2").unwrap();
+        }
+
+        let listed = store.list_without_secrets().unwrap();
+        assert_eq!(listed.len(), 3);
+        for listed in &listed {
+            // `upsert(listed)` does not compile (see `ListedSession`); nor
+            // does the record inside it get past the store.
+            let mut record = listed.as_ref().clone();
+            assert!(record.env.is_empty() && record.bag.is_empty());
+            assert_eq!(record.home_token, None);
+            assert_eq!(record.home_token_jti.as_deref(), Some("j2"));
+            record.error = Some("written back".into());
+            let error = store.upsert(&record).unwrap_err();
+            assert!(error.message.contains("without its secrets"), "{error:?}");
+        }
+
+        let kept = store.get("both").unwrap().unwrap();
+        assert_eq!(kept.error, None);
+        assert_eq!(kept.env, with_secrets("both").env);
+        assert_eq!(kept.bag, with_secrets("both").bag);
+        let kept = store.get("only-bag").unwrap().unwrap();
+        assert_eq!(kept.bag, with_secrets("only-bag").bag);
+        let kept = store.get("only-env").unwrap().unwrap();
+        assert_eq!(kept.env, with_secrets("only-env").env);
+        // The full list still brings everything a caller starts or writes back.
+        let full = store.list().unwrap();
+        assert_eq!(full[0].env, with_secrets("both").env);
+        assert_eq!(full[0].home_token.as_deref(), Some("secret"));
+        assert!(store.upsert(&full[0]).unwrap());
+    }
+
+    #[test]
+    fn a_value_that_does_not_open_is_logged_once_until_it_is_sealed_again() {
+        let (dir, store) = store();
+        for id in ["s1", "s2"] {
+            let mut record = with_secrets(id);
+            record.env.clear();
+            store.upsert(&record).unwrap();
+        }
+        drop(store);
+        std::fs::remove_file(dir.path().join("runner/identity")).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        crate::log::take_lines();
+
+        for _ in 0..5 {
+            store.list_without_secrets().unwrap();
+        }
+        assert!(crate::log::take_lines().is_empty());
+        for _ in 0..5 {
+            store.list().unwrap();
+            store.get("s1").unwrap();
+        }
+        let lines = crate::log::take_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, id) in lines.iter().zip(["s1", "s2"]) {
+            let start = format!("session {id}: cannot open its stored token bag (");
+            assert!(line.starts_with(&start), "{line}");
+            assert!(line.ends_with("; it starts without it"), "{line}");
+        }
+
+        // A start says it every time.
+        let record = store.get("s1").unwrap().unwrap();
+        for _ in 0..2 {
+            crate::session_create::spec_from_record(&record).unwrap();
+            let lines = crate::log::take_lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("session s1 starts without its stored token bag ("));
+        }
+
+        // Sealed again with this key it opens; with another one it does not,
+        // and that is news.
+        store.upsert(&with_secrets("s1")).unwrap();
+        assert_eq!(
+            store.get("s1").unwrap().unwrap().bag["KIT_TOKEN"],
+            "kit-bag"
+        );
+        assert!(crate::log::take_lines().is_empty());
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET record_json = json_set(record_json, '$.bagSealed', 'YQ==')
+                 WHERE id = 's1'",
+                [],
+            )
+            .unwrap();
+        for _ in 0..5 {
+            store.list().unwrap();
+        }
+        let lines = crate::log::take_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("session s1: cannot open its stored token bag ("));
     }
 
     #[test]
