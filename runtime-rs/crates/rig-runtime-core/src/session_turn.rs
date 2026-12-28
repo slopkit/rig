@@ -523,19 +523,22 @@ struct UnsavedProgress {
 }
 
 /// Save the cursors and running costs a work service streams onto the pending
-/// turn, at most once per [`PENDING_PROGRESS_SAVE_INTERVAL`]. Both share one
-/// clock, and a report the clock holds back rides on the next save, so a cost
-/// that arrives just after a cursor save is not dropped. The turn's last
-/// values are saved exactly when it ends or breaks (see [`run_and_settle`]).
+/// turn. Cursors are saved at most once per [`PENDING_PROGRESS_SAVE_INTERVAL`];
+/// a cursor the clock holds back rides on the next save. A cost is saved at
+/// once, with any held cursor: it comes once per model call, and a tool call
+/// may keep the stream silent for up to an hour after it, so holding it back
+/// would leave a restart seeding the run with less than it spent. The turn's
+/// last values are saved exactly when it ends or breaks (see [`run_and_settle`]).
 fn pending_progress_saver(db: SessionStore, id: String, key: String) -> WorkProgress {
     let unsaved = Arc::new(std::sync::Mutex::new(UnsavedProgress::default()));
-    let save = Arc::new(move |report: &dyn Fn(&mut UnsavedProgress)| {
+    let save = Arc::new(move |report: &dyn Fn(&mut UnsavedProgress), now: bool| {
         let (cursor, cost_usd) = {
             let mut unsaved = unsaved.lock().expect("unsaved turn progress");
             report(&mut unsaved);
-            if unsaved
-                .last_saved
-                .is_some_and(|at| at.elapsed() < PENDING_PROGRESS_SAVE_INTERVAL)
+            if !now
+                && unsaved
+                    .last_saved
+                    .is_some_and(|at| at.elapsed() < PENDING_PROGRESS_SAVE_INTERVAL)
             {
                 return;
             }
@@ -554,10 +557,10 @@ fn pending_progress_saver(db: SessionStore, id: String, key: String) -> WorkProg
     let save_cost = save.clone();
     WorkProgress {
         on_cursor: Some(Arc::new(move |cursor: &Value| {
-            save(&|unsaved| unsaved.cursor = Some(cursor.clone()))
+            save(&|unsaved| unsaved.cursor = Some(cursor.clone()), false)
         })),
         on_cost: Some(Arc::new(move |cost_usd: f64| {
-            save_cost(&|unsaved| unsaved.cost_usd = Some(cost_usd))
+            save_cost(&|unsaved| unsaved.cost_usd = Some(cost_usd), true)
         })),
     }
 }
@@ -689,6 +692,26 @@ mod registry_turn_tests {
         });
         registry.db.upsert(&session).unwrap();
         (id, session, work)
+    }
+
+    #[tokio::test]
+    async fn a_cost_is_saved_at_once_even_inside_the_cursor_interval() {
+        let (dir, registry) = registry();
+        let (id, _session, _work) = pending_http_session(&dir, &registry, 1);
+        let progress = pending_progress_saver(registry.db.clone(), id.clone(), "turn-1".into());
+        let on_cursor = progress.on_cursor.unwrap();
+        let on_cost = progress.on_cost.unwrap();
+        on_cursor(&serde_json::json!({"batch": 1, "index": 0}));
+        // Inside the interval: the cursor is held back, the cost is not.
+        on_cursor(&serde_json::json!({"batch": 2, "index": 0}));
+        on_cost(0.75);
+        let pending = registry.db.get(&id).unwrap().unwrap().pending_turn.unwrap();
+        assert_eq!(pending.spent_usd, Some(0.75));
+        assert_eq!(
+            pending.cursor,
+            Some(serde_json::json!({"batch": 2, "index": 0})),
+            "the held cursor rides on the cost's save"
+        );
     }
 
     #[tokio::test]
