@@ -287,7 +287,11 @@ impl SessionRegistry {
         }
         crate::analytics::complete_session(&record);
         crate::session_logs::session_log_store().clear(&record.id);
-        crate::acp::acp_bridge().clear(&record.id);
+        if !self.transcript_retention().is_zero() {
+            // The transcript stays, with the text of a turn the delete cut off.
+            self.bridge.flush(&record.id);
+        }
+        self.bridge.clear(&record.id);
         self.forget(&record.id)
     }
 
@@ -772,6 +776,7 @@ impl SessionRegistry {
             runtime_log(format!("shutdown: SIGKILL session pid {pid}"));
             crate::session_processes::sigkill(pid);
         }
+        self.bridge.close();
     }
 }
 
@@ -1326,6 +1331,74 @@ mod tests {
         assert_eq!(lc.retention_ms, 33);
         assert_eq!(lc.keep_paths, vec!["a".to_string(), "b".to_string()]);
         assert!(lc.persistent_home);
+    }
+
+    #[tokio::test]
+    async fn a_delete_during_a_turn_keeps_its_text_only_with_the_transcript() {
+        for retention in [Duration::from_secs(3600), Duration::ZERO] {
+            let (_dir, mut registry, _fake) = fake_registry(retention, "fake", Fake::default());
+            own_bridge(&mut registry);
+            let bridge = registry.bridge().clone();
+            let id = live_session(&registry, "fake", SessionStatus::Running).id;
+            bridge.begin_turn(&id, "t1");
+            bridge.push_update(&id, message());
+            assert!(registry.delete(&id).await.unwrap());
+            bridge.end_turn(&id, "cancelled");
+            let kept = registry.db.session_updates(&id).unwrap().len();
+            assert_eq!(kept, usize::from(!retention.is_zero()), "{retention:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_stores_the_text_of_a_running_turn() {
+        let (_dir, mut registry) = registry();
+        own_bridge(&mut registry);
+        registry.bridge().begin_turn("s1", "t1");
+        registry.bridge().push_update("s1", message());
+        registry
+            .shutdown(ShutdownBudget {
+                turn_grace: Duration::ZERO,
+                service_grace: Duration::ZERO,
+            })
+            .await;
+        assert_eq!(registry.db.session_updates("s1").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_reader_of_a_stored_transcript_sees_a_running_turns_text() {
+        let (dir, mut registry) = registry();
+        own_bridge(&mut registry);
+        let bridge = registry.bridge().clone();
+        let mut session = running_session(&registry, "s1");
+        let session_dir = dir.path().join("sessions/s1");
+        std::fs::create_dir_all(session_dir.join("home")).unwrap();
+        std::fs::create_dir_all(session_dir.join("workdir")).unwrap();
+        session.fs = Some(
+            serde_json::from_value(serde_json::json!({
+                "homeDir": session_dir.join("home"),
+                "workdirHostPath": session_dir.join("workdir"),
+                "rootStorePath": "/nix/store/none",
+            }))
+            .unwrap(),
+        );
+        registry.db.upsert(&session).unwrap();
+        bridge.begin_turn("s1", "t1");
+
+        bridge.push_update("s1", message());
+        assert!(registry.has_run_a_turn("s1"));
+        assert!(registry.db.has_session_updates("s1").unwrap());
+
+        bridge.push_update("s1", message());
+        let transcript = registry.transcript("s1").unwrap().unwrap();
+        assert_eq!(transcript.updates.len(), 2);
+
+        bridge.push_update("s1", message());
+        registry
+            .export_overlay("s1", true, |_| false)
+            .await
+            .map(|_| ())
+            .unwrap();
+        assert_eq!(registry.db.session_updates("s1").unwrap().len(), 3);
     }
 
     #[tokio::test]

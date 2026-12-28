@@ -87,6 +87,7 @@ impl SessionRegistry {
         // Re-read: the turn the export waited for changed the record.
         let record = self.store().get(&record.id)?.unwrap_or(record);
         let store = self.store().clone();
+        self.bridge.flush(&record.id);
         let built = {
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || {

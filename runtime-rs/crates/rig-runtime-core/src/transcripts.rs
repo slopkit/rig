@@ -18,14 +18,15 @@ pub struct SessionTranscript {
     /// When `DELETE /v1/sessions/{id}` kept the transcript; `null` while the
     /// session lives.
     pub deleted_at: Option<String>,
-    /// Every stored update, in the order the runtime appended it.
+    /// Every stored update, in the order the runtime appended it. Streamed text
+    /// is merged into chunks of up to 200 characters.
     pub updates: Vec<TranscriptUpdate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TranscriptUpdate {
     /// When the runtime received the update (`YYYY-MM-DDTHH:MM:SS.mmmZ`), as
-    /// stored.
+    /// stored. For merged text, when its first part arrived.
     pub at: String,
     pub update: Value,
 }

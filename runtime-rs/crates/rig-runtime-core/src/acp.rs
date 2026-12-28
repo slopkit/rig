@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rig_core::core::time::now_rfc3339_millis;
 use serde_json::{json, Value};
@@ -119,6 +120,46 @@ struct Inner {
     request_started: HashMap<String, String>,
     logs: SessionLogStore,
     store: Option<crate::store::SessionStore>,
+    /// Text of running turns that `store` does not hold yet, by session.
+    unstored: HashMap<String, UnstoredText>,
+    /// The runtime is shutting down: store every update as it arrives.
+    closing: bool,
+}
+
+/// Most text one merged transcript row holds, in UTF-16 code units. slopkit/mem
+/// cuts each stored chunk there (`turns_from_updates` in `transcript/rig.rs`
+/// calls `utf16_prefix(.., 200)`), so a longer row would lose text in mem.
+const TEXT_ROW_UNITS: usize = 200;
+
+/// The longest text waits for more before it is stored, so a crash costs a
+/// turn without a resume cursor at most this much.
+const TEXT_ROW_WAIT: Duration = Duration::from_secs(1);
+
+/// Consecutive text chunks of one turn, on their way to one transcript row.
+struct UnstoredText {
+    /// When its first chunk arrived.
+    at: String,
+    since: Instant,
+    /// The first chunk, its text extended by the ones after it.
+    update: Value,
+    units: usize,
+}
+
+/// The kind and text of a message or thought chunk that holds nothing but text
+/// and its turn's id. Any other field (an error mark, a message id) says
+/// something about that one chunk, so it keeps its own row.
+fn plain_text(update: &Value) -> Option<(&str, &str)> {
+    let fields = update.as_object()?;
+    let kind = fields.get("sessionUpdate")?.as_str()?;
+    let content = fields.get("content")?.as_object()?;
+    let meta = fields.get("_meta")?.as_object()?;
+    let plain = matches!(kind, "agent_message_chunk" | "agent_thought_chunk")
+        && fields.len() == 3
+        && content.len() == 2
+        && content.get("type")? == "text"
+        && meta.len() == 1
+        && meta.contains_key("turnId");
+    plain.then_some((kind, content.get("text")?.as_str()?))
 }
 
 struct ActiveTurn {
@@ -165,6 +206,52 @@ impl Inner {
             stop_reason: stop_reason.map(str::to_string),
         });
     }
+
+    /// Write `item` to the store. A running turn's plain text waits for more of
+    /// it; anything else is stored behind the text before it. Returns whether
+    /// `item` is the first text of a new row, which then needs a time limit.
+    fn persist(&mut self, item: &AcpUpdate) -> bool {
+        let Some(store) = self.store.clone() else {
+            return false;
+        };
+        let text = plain_text(&item.update)
+            .filter(|_| !self.closing && self.active_turns.contains_key(&item.session_id))
+            .map(|(kind, text)| (kind, text, text.encode_utf16().count()));
+        if let (Some((kind, text, units)), Some(row)) =
+            (text, self.unstored.get_mut(&item.session_id))
+        {
+            let continues = row.update["sessionUpdate"] == kind
+                && row.update["_meta"] == item.update["_meta"]
+                && row.units + units <= TEXT_ROW_UNITS;
+            if let (true, Value::String(stored)) = (continues, &mut row.update["content"]["text"]) {
+                stored.push_str(text);
+                row.units += units;
+                return false;
+            }
+        }
+        self.store_text(&item.session_id);
+        if let Some((_, _, units)) = text.filter(|(_, _, units)| *units < TEXT_ROW_UNITS) {
+            self.unstored.insert(
+                item.session_id.clone(),
+                UnstoredText {
+                    at: item.at.clone(),
+                    since: Instant::now(),
+                    update: item.update.clone(),
+                    units,
+                },
+            );
+            return true;
+        }
+        let _ = store.append_session_update(&item.session_id, &item.at, &item.update);
+        false
+    }
+
+    /// Store the text of `session_id` that still waits for more.
+    fn store_text(&mut self, session_id: &str) {
+        if let (Some(row), Some(store)) = (self.unstored.remove(session_id), &self.store) {
+            let _ = store.append_session_update(session_id, &row.at, &row.update);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -186,6 +273,8 @@ impl AcpBridge {
                 request_started: HashMap::new(),
                 logs,
                 store: None,
+                unstored: HashMap::new(),
+                closing: false,
             })),
         }
     }
@@ -193,6 +282,46 @@ impl AcpBridge {
     /// Attach the durable store so subsequent updates persist across restarts.
     pub fn set_store(&self, store: crate::store::SessionStore) {
         self.inner.lock().expect("acp bridge").store = Some(store);
+    }
+
+    /// Store the text of `session_id` that still waits for more. Call it before
+    /// reading the session's stored transcript or saving a resume cursor.
+    pub fn flush(&self, session_id: &str) {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .store_text(session_id);
+    }
+
+    /// The runtime is about to exit: store all waiting text, and from now on
+    /// every update as it arrives.
+    pub fn close(&self) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        inner.closing = true;
+        let sessions: Vec<String> = inner.unstored.keys().cloned().collect();
+        for session_id in sessions {
+            inner.store_text(&session_id);
+        }
+    }
+
+    /// Store the row `session_id` just started once [`TEXT_ROW_WAIT`] is over,
+    /// unless it is stored by then. A newer row has its own limit.
+    fn limit_wait(&self, session_id: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (bridge, session_id) = (self.clone(), session_id.to_string());
+        runtime.spawn(async move {
+            tokio::time::sleep(TEXT_ROW_WAIT).await;
+            let mut inner = bridge.inner.lock().expect("acp bridge");
+            if inner
+                .unstored
+                .get(&session_id)
+                .is_some_and(|row| row.since.elapsed() >= TEXT_ROW_WAIT)
+            {
+                inner.store_text(&session_id);
+            }
+        });
     }
 
     /// Pull `session_id`'s stored transcript into `history`, once.
@@ -210,6 +339,7 @@ impl AcpBridge {
             inner.loaded.insert(session_id.to_string());
             return;
         };
+        inner.store_text(session_id);
         let Ok(stored) = store.session_updates(session_id) else {
             // Stay unloaded so the next attach retries instead of replaying a
             // transcript that silently stopped where the read failed.
@@ -232,7 +362,7 @@ impl AcpBridge {
         // Stamp the active turn so clients can associate every update with the
         // prompt that produced it. `_meta` is an ACP-reserved field, so an
         // existing `turnId` (e.g. replayed from the harness) is preserved.
-        let (sender, logs, store, item, usage) = {
+        let (logs, store, item, usage, new_row) = {
             let mut inner = self.inner.lock().expect("acp bridge");
             if inner.store.is_none() {
                 // Nothing to read back later, so the in-memory transcript is
@@ -278,20 +408,26 @@ impl AcpBridge {
                     .or_default()
                     .push(item.clone());
             }
+            // Store and send under the lock that `subscribe_with_snapshot`
+            // takes: a client that attaches now finds this update either in
+            // its snapshot or on its receiver, never in both or in neither.
+            let new_row = inner.persist(&item);
+            if let Some(sender) = inner.subscribers.get(session_id) {
+                let _ = sender.send(item.update.clone());
+            }
             (
-                inner.subscribers.get(session_id).cloned(),
                 inner.logs.clone(),
                 inner.store.clone(),
                 item,
                 usage,
+                new_row,
             )
         };
-        // Persist the transcript update outside the bridge lock.
-        if let Some(store) = &store {
-            let _ = store.append_session_update(session_id, &item.at, &item.update);
-            if let Some(usage) = &usage {
-                let _ = store.record_session_usage(session_id, usage);
-            }
+        if new_row {
+            self.limit_wait(session_id);
+        }
+        if let (Some(store), Some(usage)) = (&store, &usage) {
+            let _ = store.record_session_usage(session_id, usage);
         }
         // Log outside the bridge lock.
         let part = session_part_from_acp(&item.update);
@@ -307,9 +443,6 @@ impl AcpBridge {
                 tool: part.tool,
             },
         );
-        if let Some(sender) = sender {
-            let _ = sender.send(item.update);
-        }
     }
 
     /// Mark the turn now running for `session_id`. `push_update` stamps every
@@ -318,6 +451,7 @@ impl AcpBridge {
     pub fn begin_turn(&self, session_id: &str, turn_id: &str) -> Arc<tokio::sync::Notify> {
         let cancel = Arc::new(tokio::sync::Notify::new());
         let mut inner = self.inner.lock().expect("acp bridge");
+        inner.store_text(session_id);
         inner.active_turns.insert(
             session_id.to_string(),
             ActiveTurn {
@@ -344,6 +478,7 @@ impl AcpBridge {
     /// none runs.
     pub fn end_turn(&self, session_id: &str, stop_reason: &str) {
         let mut inner = self.inner.lock().expect("acp bridge");
+        inner.store_text(session_id);
         if let Some(turn) = inner.active_turns.remove(session_id) {
             inner.announce(session_id, &turn.id, Some(stop_reason));
         }
@@ -396,8 +531,11 @@ impl AcpBridge {
     }
 
     /// Drop a deleted session's transcript, so freeing the row frees the memory.
+    /// Text not stored yet goes too: written later, it would be a row without
+    /// a session.
     pub fn clear(&self, session_id: &str) {
         let mut inner = self.inner.lock().expect("acp bridge");
+        inner.unstored.remove(session_id);
         inner.history.remove(session_id);
         inner.loaded.remove(session_id);
         inner.pending.remove(session_id);
@@ -774,6 +912,223 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["one", "two", "three"]);
+    }
+
+    fn stored_bridge() -> (tempfile::TempDir, crate::store::SessionStore, AcpBridge) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SessionStore::open(dir.path()).unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store.clone());
+        (dir, store, bridge)
+    }
+
+    fn says(text: &str) -> Value {
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+    }
+
+    fn thinks(text: &str) -> Value {
+        json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}})
+    }
+
+    fn text_of(update: &Value) -> &str {
+        update["content"]["text"].as_str().unwrap_or_default()
+    }
+
+    /// The kind and text of every row stored for `s1`.
+    fn rows(store: &crate::store::SessionStore) -> Vec<(String, String)> {
+        store
+            .session_updates("s1")
+            .unwrap()
+            .iter()
+            .map(|(_, update)| {
+                let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+                (kind.to_string(), text_of(update).to_string())
+            })
+            .collect()
+    }
+
+    fn texts(store: &crate::store::SessionStore) -> Vec<String> {
+        rows(store).into_iter().map(|(_, text)| text).collect()
+    }
+
+    #[test]
+    fn a_turns_text_is_stored_in_few_rows_around_its_other_updates() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        let mut failed = says("boom");
+        failed["_meta"] = json!({ ERROR_META_KEY: true });
+        let mut with_id = says("own id");
+        with_id["messageId"] = json!("m1");
+        for update in [
+            json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "go"}}),
+            thinks("let "),
+            thinks("me see"),
+            says("I will "),
+            says("look."),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "1", "status": "completed"}),
+            says("It "),
+            says("is "),
+            failed.clone(),
+            failed,
+            with_id.clone(),
+            with_id,
+            says("done"),
+        ] {
+            bridge.push_update("s1", update);
+        }
+        bridge.end_turn("s1", "end_turn");
+        bridge.begin_turn("s1", "t2");
+        bridge.push_update("s1", says("next turn"));
+        bridge.end_turn("s1", "cancelled");
+
+        let message = "agent_message_chunk";
+        let expected = [
+            ("user_message_chunk", "go"),
+            ("agent_thought_chunk", "let me see"),
+            (message, "I will look."),
+            ("tool_call", ""),
+            (message, "It is "),
+            (message, "boom"),
+            (message, "boom"),
+            (message, "own id"),
+            (message, "own id"),
+            (message, "done"),
+            (message, "next turn"),
+        ]
+        .map(|(kind, text)| (kind.to_string(), text.to_string()));
+        assert_eq!(rows(&store), expected);
+        let stored = store.session_updates("s1").unwrap();
+        assert_eq!(stored[5].1["_meta"], json!({"error": true, "turnId": "t1"}));
+        assert_eq!(update_turn_id(&stored[9].1), Some("t1"));
+        assert_eq!(update_turn_id(&stored[10].1), Some("t2"));
+    }
+
+    #[test]
+    fn a_merged_row_ends_at_the_length_mem_reads() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        // One, one and two UTF-16 units; two, three and four UTF-8 bytes.
+        let chunks: Vec<String> = ["\u{e9}", "\u{20ac}", "\u{1f600}"]
+            .iter()
+            .cycle()
+            .take(400)
+            .map(|text| text.to_string())
+            .collect();
+        for chunk in &chunks {
+            bridge.push_update("s1", says(chunk));
+        }
+        let long = "\u{1f600}".repeat(150);
+        bridge.push_update("s1", says(&long));
+        bridge.push_update("s1", says("tail"));
+        bridge.end_turn("s1", "end_turn");
+
+        let mut stored = texts(&store);
+        assert_eq!(stored.pop().unwrap(), "tail");
+        assert_eq!(stored.pop().unwrap(), long, "one long chunk stays whole");
+        assert_eq!(stored.concat(), chunks.concat());
+        let units: Vec<usize> = stored
+            .iter()
+            .map(|text| text.encode_utf16().count())
+            .collect();
+        assert_eq!(units, [200, 200, 133]);
+    }
+
+    #[test]
+    fn a_client_attaching_mid_turn_sees_every_character_once() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        let sent: Vec<String> = (0..800).map(|n| format!("{n} ")).collect();
+        let whole = sent.concat();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let clients: Vec<_> = (0..4)
+                .map(|client| {
+                    let bridge = bridge.clone();
+                    let whole = &whole;
+                    scope.spawn(move || {
+                        // Attach again and again; forget the transcript now
+                        // and then, so the store is read mid-turn.
+                        loop {
+                            let (mut live, before) = bridge.subscribe_with_snapshot("s1");
+                            let mut seen: String = before
+                                .iter()
+                                .map(|update| text_of(&update.update))
+                                .collect();
+                            let at_start = seen.len();
+                            if client == 0 {
+                                bridge.release("s1");
+                            }
+                            while seen.len() < whole.len() {
+                                match live.try_recv() {
+                                    Ok(update) => seen.push_str(text_of(&update)),
+                                    Err(broadcast::error::TryRecvError::Empty) => {
+                                        assert!(started.elapsed() < Duration::from_secs(20));
+                                        std::thread::yield_now()
+                                    }
+                                    Err(err) => panic!("{err}"),
+                                }
+                                assert!(whole.starts_with(&seen), "{seen}");
+                                if client == 0 && seen.len() > at_start {
+                                    break;
+                                }
+                            }
+                            if seen.len() == whole.len() {
+                                return;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for text in &sent {
+                bridge.push_update("s1", says(text));
+            }
+            for client in clients {
+                client.join().unwrap();
+            }
+        });
+        bridge.end_turn("s1", "end_turn");
+        assert_eq!(texts(&store).concat(), whole);
+    }
+
+    #[test]
+    fn a_session_deleted_during_a_turn_gets_no_row_later() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        bridge.push_update("s1", says("half an ans"));
+        bridge.clear("s1");
+        store.delete("s1").unwrap();
+        bridge.flush("s1");
+        bridge.end_turn("s1", "cancelled");
+        bridge.close();
+        assert!(rows(&store).is_empty());
+    }
+
+    #[test]
+    fn a_closing_runtime_stores_waiting_text_and_waits_no_more() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        bridge.push_update("s1", says("before"));
+        assert!(rows(&store).is_empty());
+        bridge.close();
+        assert_eq!(texts(&store), ["before"]);
+        bridge.push_update("s1", says("after"));
+        assert_eq!(texts(&store), ["before", "after"]);
+    }
+
+    #[tokio::test]
+    async fn text_waits_for_more_only_so_long() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        bridge.push_update("s1", says("then silence"));
+        assert!(rows(&store).is_empty());
+        tokio::time::timeout(TEXT_ROW_WAIT * 10, async {
+            while rows(&store).is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the text is stored while the turn is silent");
+        assert_eq!(texts(&store), ["then silence"]);
     }
 
     #[test]
