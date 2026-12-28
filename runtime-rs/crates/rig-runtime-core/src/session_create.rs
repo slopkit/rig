@@ -129,6 +129,7 @@ impl SessionRegistry {
     /// The first update of a turn is the user's prompt, written to the
     /// transcript as the turn starts, so a stored update is the mark.
     pub fn has_run_a_turn(&self, id: &str) -> bool {
+        self.bridge.flush(id);
         self.bridge.active_turn(id).is_some() || self.db.has_session_updates(id).unwrap_or(true)
     }
 

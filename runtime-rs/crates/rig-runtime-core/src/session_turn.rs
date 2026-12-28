@@ -372,6 +372,7 @@ pub(crate) async fn run_and_settle(
     let work_for_run = work.clone();
     let key_for_run = key.clone();
     let status_db = db.clone();
+    let bridge_for_run = bridge.clone();
     let result = enqueue_session_turn_recording(
         &session,
         Some(&work),
@@ -395,6 +396,7 @@ pub(crate) async fn run_and_settle(
                 TurnDelivery {
                     progress: pending_progress_saver(
                         status_db.clone(),
+                        bridge_for_run,
                         session_for_run.id.clone(),
                         key_for_run.clone(),
                     ),
@@ -517,9 +519,9 @@ fn update_pending_turn(
     }
 }
 
-/// How often a streaming turn saves its progress. Each update already costs a
-/// transcript row; saving the session record for every token would double the
-/// writes, so a crash may repeat at most this much of the turn.
+/// How often a streaming turn saves its progress. Saving the session record for
+/// every token would be most of the turn's writes, so a crash may repeat at
+/// most this much of the turn.
 const PENDING_PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What a streaming turn reported and has not saved yet.
@@ -537,7 +539,15 @@ struct UnsavedProgress {
 /// may keep the stream silent for up to an hour after it, so holding it back
 /// would leave a restart seeding the run with less than it spent. The turn's
 /// last values are saved exactly when it ends or breaks (see [`run_and_settle`]).
-fn pending_progress_saver(db: SessionStore, id: String, key: String) -> WorkProgress {
+///
+/// The text a cursor covers is stored before the cursor: a re-delivery resumes
+/// after the cursor and never sends that text again.
+fn pending_progress_saver(
+    db: SessionStore,
+    bridge: AcpBridge,
+    id: String,
+    key: String,
+) -> WorkProgress {
     let unsaved = Arc::new(std::sync::Mutex::new(UnsavedProgress::default()));
     let save = Arc::new(move |report: &dyn Fn(&mut UnsavedProgress), now: bool| {
         let (cursor, cost_usd) = {
@@ -553,6 +563,9 @@ fn pending_progress_saver(db: SessionStore, id: String, key: String) -> WorkProg
             unsaved.last_saved = Some(Instant::now());
             (unsaved.cursor.take(), unsaved.cost_usd.take())
         };
+        if cursor.is_some() {
+            bridge.flush(&id);
+        }
         update_pending_turn(&db, &id, &key, |pending| {
             if let Some(cursor) = cursor {
                 pending.cursor = Some(cursor);
@@ -706,7 +719,12 @@ mod registry_turn_tests {
     async fn a_cost_is_saved_at_once_even_inside_the_cursor_interval() {
         let (dir, registry) = registry();
         let (id, _session, _work) = pending_http_session(&dir, &registry, 1);
-        let progress = pending_progress_saver(registry.db.clone(), id.clone(), "turn-1".into());
+        let progress = pending_progress_saver(
+            registry.db.clone(),
+            registry.bridge().clone(),
+            id.clone(),
+            "turn-1".into(),
+        );
         let on_cursor = progress.on_cursor.unwrap();
         let on_cost = progress.on_cost.unwrap();
         on_cursor(&serde_json::json!({"batch": 1, "index": 0}));
@@ -861,6 +879,67 @@ mod registry_turn_tests {
                 .all(|update| update.update.get("costUsd").is_none()),
             "a cost record is never a transcript update"
         );
+    }
+
+    #[test]
+    fn a_crash_never_leaves_a_cursor_ahead_of_the_text_it_covers() {
+        let (dir, store) = store();
+        let mut record = store.get("s1").unwrap().unwrap();
+        record.pending_turn = Some(PendingTurn {
+            key: "turn-1".into(),
+            work: SessionWork::default(),
+            receipt: None,
+            started: true,
+            cursor: None,
+            spent_usd: None,
+        });
+        store.upsert(&record).unwrap();
+        let bridge = AcpBridge::new(crate::session_logs::SessionLogStore::new(1024));
+        bridge.set_store(store.clone());
+        bridge.begin_turn("s1", "turn-1");
+        let on_update = bridge_update_callback(&bridge, "s1");
+        let progress =
+            pending_progress_saver(store.clone(), bridge.clone(), "s1".into(), "turn-1".into());
+        let on_cursor = progress.on_cursor.unwrap();
+        let on_cost = progress.on_cost.unwrap();
+        let parts = ["one ", "two ", "three ", "four "];
+        let stream = |from: usize| {
+            for (n, part) in parts.iter().enumerate().skip(from) {
+                on_update(&serde_json::json!({
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": part}
+                }));
+                on_cursor(&serde_json::json!(n));
+            }
+        };
+        stream(0);
+
+        // The process dies here: what the next one finds is what is on disk.
+        let on_disk = SessionStore::open(dir.path()).unwrap();
+        let text = |store: &SessionStore| -> String {
+            store
+                .session_updates("s1")
+                .unwrap()
+                .iter()
+                .map(|(_, update)| update["content"]["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let pending = on_disk.get("s1").unwrap().unwrap().pending_turn.unwrap();
+        let cursor = pending.cursor.expect("the first cursor is saved").as_u64();
+        assert_eq!(cursor, Some(0), "later ones fall into the same second");
+        assert_eq!(text(&on_disk), "one ");
+
+        // The re-delivery streams what comes after the cursor. A cost saves the
+        // cursor the clock held back, so the text up to it is stored too.
+        bridge.clear("s1");
+        bridge.begin_turn("s1", "turn-1");
+        stream(1);
+        on_cost(0.5);
+        let pending = on_disk.get("s1").unwrap().unwrap().pending_turn.unwrap();
+        assert_eq!(pending.cursor, Some(serde_json::json!(3)));
+        assert_eq!(pending.spent_usd, Some(0.5));
+        assert_eq!(text(&on_disk), parts.concat());
+        bridge.end_turn("s1", "end_turn");
+        assert_eq!(text(&on_disk), parts.concat());
     }
 
     #[tokio::test]

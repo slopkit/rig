@@ -245,13 +245,14 @@ impl SessionRegistry {
         self.db.list_without_secrets()
     }
 
-    /// The transcript `GET /v1/transcripts/{id}` serves. Reads the store only:
-    /// it never loads the session into the ACP bridge, resumes it, or touches
-    /// its idle clock.
+    /// The transcript `GET /v1/transcripts/{id}` serves, up to the last update
+    /// of a running turn. Reads the store only: it never loads the session into
+    /// the ACP bridge, resumes it, or touches its idle clock.
     pub fn transcript(
         &self,
         id: &str,
     ) -> Result<Option<crate::transcripts::SessionTranscript>, RigError> {
+        self.bridge.flush(id);
         self.db.transcript(id)
     }
 
