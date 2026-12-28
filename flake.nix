@@ -323,7 +323,7 @@
                 test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
                 test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,pile-demo,ponytail-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
@@ -340,6 +340,50 @@
                 python3 -I ${./tests/opencode/acp-commands.py} .opencode/command ${builtins.concatStringsSep " " skillNames}
                 touch "$out"
               '';
+          # The pile layer's three commands as an image has them, offline: git's
+          # password for Pile alone and from the file as it is now, the MCP
+          # server that a harness can start before there is a token, and the
+          # service that settles a turn at once where there is no Pile. A whole
+          # session needs a sandbox: scripts/test-pile-layer.sh.
+          bundled-pile-layer = pkgs.runCommand "rig-bundled-pile-layer"
+            {
+              agent = workspace.packages.${system}.agents-pile-demo;
+              nativeBuildInputs = [ pkgs.jq ];
+              # As the runtime sets it in a session.
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.pile-demo.compose}" = "base,shell,git,pile,opencode,openrouter"
+              jq -e '.services.pile == { command: ["pile-session", "turns"], env: {}, privileged: false, turns: { settleMs: 5000 } }' "$agent/services.json" >/dev/null
+              jq -e '.services.opencode | has("turns") | not' "$agent/services.json" >/dev/null
+              jq -e '.mcpServers.pile | .command == "pile-session" and .args == ["mcp"]
+                and (.env | keys == ["PILE_MCP", "PILE_ORG", "PILE_THREAD", "PILE_TOKEN_FILE", "PILE_URL"])' "$agent/mcp.json" >/dev/null
+
+              export HOME="$TMPDIR/home" PATH="$agent/packages/bin:$PATH"
+              mkdir -p "$HOME/.config/git"
+              cp "$agent/.config/git/config" "$HOME/.config/git/config"
+              cd "$HOME"
+              # No Pile: nothing is held up, and git gets no answer.
+              test "$(printf '%s\n' '{"event":"turnStarted","turnId":"t1"}' '{"event":"turnEnded","turnId":"t1","stopReason":"end_turn"}' \
+                | timeout 10 pile-session turns 2>/dev/null)" = '{"settled":"t1"}'
+
+              export PILE_URL=http://127.0.0.1:9 PILE_ORG=acme PILE_THREAD=t PILE_MCP=http://127.0.0.1:9/mcp/acme PILE_TOKEN_FILE="$HOME/token"
+              password() { printf 'url=%s\n' "$1" | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n 's/^password=//p'; }
+              for token in one two; do
+                echo "$token" > token
+                test "$(password http://127.0.0.1:9/acme/shop.git)" = "$token"
+              done
+              test -z "$(password https://example.com/acme/shop.git)"
+              rm token
+
+              # A harness starts it with the session, before the first token.
+              { printf '%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rig","version":"0"}}}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'; sleep 2; } | timeout 20 pile-session mcp > reply
+              jq -se 'any(.id == 1 and .result.capabilities.tools.listChanged) and any(.id == 2 and .result.tools == [])' reply >/dev/null \
+                || { cat reply >&2; exit 1; }
+              touch "$out"
+            '';
           # Diagram-design declares its own Python, one pinned skill, the MCP
           # server from the same tree and the two Google Fonts hosts, and only
           # its demo composes it. Then the MCP entry, run as mcp.json says,

@@ -166,6 +166,7 @@ mod tests {
         record.work = Some(SessionWork {
             prompt: Some("hello".into()),
             context: Some(json!({"conversationId": "c1"})),
+            author: None,
         });
         record.token_jti = Some("jti-1".into());
         record.creator_token = Some("tok-1".into());
@@ -196,6 +197,7 @@ mod tests {
             work: SessionWork {
                 prompt: Some("next".into()),
                 context: Some(json!({"k": "v"})),
+                author: None,
             },
             receipt: Some(json!({"submissionId": "sub_1"})),
             started: true,
@@ -248,6 +250,7 @@ mod tests {
             work: SessionWork {
                 prompt: None,
                 context: None,
+                author: None,
             },
             receipt: None,
             started: false,

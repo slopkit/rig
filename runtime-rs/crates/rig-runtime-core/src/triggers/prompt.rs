@@ -568,6 +568,7 @@ pub async fn deliver_trigger_prompts(
                 SessionWork {
                     prompt: Some(prompt),
                     context,
+                    author: None,
                 },
             )
             .await

@@ -476,6 +476,7 @@ async fn create_from_form(
         work: (!prompt.is_empty()).then_some(rig_core::session_wire::SessionWork {
             prompt: Some(prompt),
             context: None,
+            author: None,
         }),
         workdir: None,
         guest_workdir: None,
@@ -555,6 +556,7 @@ async fn prompt(
             rig_core::session_wire::SessionWork {
                 prompt: Some(prompt),
                 context: None,
+                author: None,
             },
         )
         .await

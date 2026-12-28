@@ -122,6 +122,15 @@ impl SessionRegistry {
         }))
     }
 
+    /// For tests: a bridge of its own, because the store of the shared one is
+    /// swapped by every other registry the test process opens.
+    #[doc(hidden)]
+    pub fn own_bridge(self: &mut Arc<Self>) {
+        let registry = Arc::get_mut(self).expect("sole owner");
+        registry.bridge = AcpBridge::new(crate::session_logs::SessionLogStore::new(1024));
+        registry.bridge.set_store(registry.db.clone());
+    }
+
     /// Changes when a session record is written or removed.
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.db.changes()

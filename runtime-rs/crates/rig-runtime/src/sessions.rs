@@ -421,6 +421,7 @@ async fn acp_request(
                     let work = SessionWork {
                         prompt: Some(prompt),
                         context,
+                        author: None,
                     };
                     let bridge = registry.bridge().clone();
                     rig_runtime_core::session_turn::enqueue_session_turn(
@@ -548,6 +549,7 @@ mod manager_view_tests {
         record.work = Some(SessionWork {
             prompt: Some("the private prompt".into()),
             context: Some(json!({ "mr": "secret context" })),
+            author: None,
         });
         record.progress = Some("reading the private diff".into());
         record.extra.insert("title".into(), json!("private title"));

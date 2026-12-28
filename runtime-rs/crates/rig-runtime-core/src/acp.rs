@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rig_core::core::error::RigError;
 use rig_core::core::time::now_rfc3339_millis;
+use rig_core::session_wire::PromptAuthor;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
@@ -108,6 +110,9 @@ struct Inner {
     /// Sessions whose stored transcript has been pulled into `history`.
     loaded: HashSet<String>,
     subscribers: HashMap<String, broadcast::Sender<Value>>,
+    /// Those that know their position ([`AcpBridge::follow`]). They get what is
+    /// stored, as it is stored, so they have a channel of their own.
+    followers: HashMap<String, broadcast::Sender<Numbered>>,
     work_replayed: HashSet<String>,
     /// The turn currently running for a session, used to stamp `_meta.turnId`
     /// on every update it produces.
@@ -124,6 +129,16 @@ struct Inner {
     unstored: HashMap<String, UnstoredText>,
     /// The runtime is shutting down: store every update as it arrives.
     closing: bool,
+}
+
+/// What a client that knows its position gets: a row of the transcript, or a
+/// [`TurnEvent`].
+#[derive(Debug, Clone)]
+pub struct Numbered {
+    pub update: Value,
+    /// The row's number in the session's transcript, from 1, and for a turn event
+    /// the number of the last row before it. `None` when the store failed.
+    pub position: Option<u64>,
 }
 
 /// Most text one merged transcript row holds, in UTF-16 code units. slopkit/mem
@@ -200,6 +215,10 @@ impl Inner {
             let _ = sender
                 .send(json!({TURN_EVENT_KEY: {"turnId": turn_id, "stopReason": stop_reason}}));
         }
+        if self.is_followed(session_id) {
+            let event = json!({TURN_EVENT_KEY: {"turnId": turn_id, "stopReason": stop_reason}});
+            self.tell_followers(session_id, &event, self.count(session_id).ok());
+        }
         let _ = self.turn_events.send(TurnEvent {
             session_id: session_id.to_string(),
             turn_id: turn_id.to_string(),
@@ -207,13 +226,54 @@ impl Inner {
         });
     }
 
+    fn is_followed(&self, session_id: &str) -> bool {
+        self.followers
+            .get(session_id)
+            .is_some_and(|sender| sender.receiver_count() > 0)
+    }
+
+    fn tell_followers(&self, session_id: &str, update: &Value, position: Option<u64>) {
+        if !self.is_followed(session_id) {
+            return;
+        }
+        if let Some(sender) = self.followers.get(session_id) {
+            let _ = sender.send(Numbered {
+                update: update.clone(),
+                position,
+            });
+        }
+    }
+
+    /// How many rows the session's transcript has.
+    fn count(&self, session_id: &str) -> Result<u64, RigError> {
+        match &self.store {
+            Some(store) => store.count_session_updates(session_id),
+            None => Ok(self
+                .history
+                .get(session_id)
+                .map_or(0, |all| all.len() as u64)),
+        }
+    }
+
+    /// Store one row and send it to the clients that follow by position.
+    fn append(&self, session_id: &str, at: &str, update: &Value) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let position = store.append_session_update(session_id, at, update).ok();
+        self.tell_followers(session_id, update, position);
+    }
+
     /// Write `item` to the store. A running turn's plain text waits for more of
     /// it; anything else is stored behind the text before it. Returns whether
     /// `item` is the first text of a new row, which then needs a time limit.
     fn persist(&mut self, item: &AcpUpdate) -> bool {
-        let Some(store) = self.store.clone() else {
+        if self.store.is_none() {
+            // Every update is a row of the transcript in memory.
+            let position = self.count(&item.session_id).ok();
+            self.tell_followers(&item.session_id, &item.update, position);
             return false;
-        };
+        }
         let text = plain_text(&item.update)
             .filter(|_| !self.closing && self.active_turns.contains_key(&item.session_id))
             .map(|(kind, text)| (kind, text, text.encode_utf16().count()));
@@ -242,14 +302,14 @@ impl Inner {
             );
             return true;
         }
-        let _ = store.append_session_update(&item.session_id, &item.at, &item.update);
+        self.append(&item.session_id, &item.at, &item.update);
         false
     }
 
     /// Store the text of `session_id` that still waits for more.
     fn store_text(&mut self, session_id: &str) {
-        if let (Some(row), Some(store)) = (self.unstored.remove(session_id), &self.store) {
-            let _ = store.append_session_update(session_id, &row.at, &row.update);
+        if let Some(row) = self.unstored.remove(session_id) {
+            self.append(session_id, &row.at, &row.update);
         }
     }
 }
@@ -267,6 +327,7 @@ impl AcpBridge {
                 history: HashMap::new(),
                 loaded: HashSet::new(),
                 subscribers: HashMap::new(),
+                followers: HashMap::new(),
                 work_replayed: HashSet::new(),
                 active_turns: HashMap::new(),
                 turn_events: broadcast::channel(4096).0,
@@ -540,6 +601,7 @@ impl AcpBridge {
         inner.loaded.remove(session_id);
         inner.pending.remove(session_id);
         inner.subscribers.remove(session_id);
+        inner.followers.remove(session_id);
         inner.active_turns.remove(session_id);
         inner.request_started.remove(session_id);
         inner.work_replayed.remove(session_id);
@@ -585,6 +647,56 @@ impl AcpBridge {
         Self::ensure_transcript_loaded(&mut inner, session_id);
         let history = inner.history.get(session_id).cloned().unwrap_or_default();
         (rx, history)
+    }
+
+    /// Follow the session by position: every row that is stored from now on, and
+    /// its turns' starts and ends, in order. Answers how many rows there are now.
+    /// Those are for [`Self::updates_between`]; none of them comes here, and
+    /// every later one does.
+    ///
+    /// A running turn's text comes when it is stored, up to [`TEXT_ROW_WAIT`]
+    /// after its first chunk. What waits at this moment is stored now.
+    pub fn follow(
+        &self,
+        session_id: &str,
+    ) -> Result<(broadcast::Receiver<Numbered>, u64), RigError> {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        inner.store_text(session_id);
+        let total = inner.count(session_id)?;
+        let rx = inner
+            .followers
+            .entry(session_id.to_string())
+            .or_insert_with(|| broadcast::channel(1024).0)
+            .subscribe();
+        Ok((rx, total))
+    }
+
+    /// The rows of the session's transcript behind position `after` up to
+    /// `until`, each with its own. Reads only those: a long transcript is not
+    /// loaded into memory for a client that has most of it.
+    pub fn updates_between(
+        &self,
+        session_id: &str,
+        after: u64,
+        until: u64,
+    ) -> Result<Vec<(u64, Value)>, RigError> {
+        if until <= after {
+            return Ok(Vec::new());
+        }
+        let store = {
+            let inner = self.inner.lock().expect("acp bridge");
+            let Some(store) = inner.store.clone() else {
+                let all = inner.history.get(session_id).into_iter().flatten();
+                return Ok((1..=until)
+                    .zip(all.map(|item| item.update.clone()))
+                    .filter(|(position, _)| *position > after)
+                    .collect());
+            };
+            store
+        };
+        let updates = store.session_updates_between(session_id, after, until)?;
+        let updates = updates.into_iter().map(normalize_tool_update);
+        Ok((after + 1..=until).zip(updates).collect())
     }
 
     pub fn mark_replayed(&self, session_id: &str) {
@@ -658,12 +770,22 @@ pub fn update_turn_id(update: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Record a user prompt as the first update of a turn.
-pub fn begin_session_turn(bridge: &AcpBridge, session_id: &str, prompt: &str) {
-    bridge.push_update(
-        session_id,
-        json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt}}),
-    );
+/// Record a user prompt as the first update of a turn, with who wrote it when
+/// the client said so.
+pub fn begin_session_turn(
+    bridge: &AcpBridge,
+    session_id: &str,
+    prompt: &str,
+    author: Option<&PromptAuthor>,
+) {
+    let mut update = json!({
+        "sessionUpdate": "user_message_chunk",
+        "content": {"type": "text", "text": prompt},
+    });
+    if let Some(author) = author {
+        update["_meta"] = json!({ "author": author });
+    }
+    bridge.push_update(session_id, update);
 }
 
 /// Record the turn's result.
@@ -844,10 +966,8 @@ fn replay_session_work(bridge: &AcpBridge, session: &SessionRecord) {
     if let Some(prompt) = session.work.as_ref().and_then(|w| w.prompt.clone()) {
         if !already {
             bridge.mark_replayed(&session.id);
-            bridge.push_update(
-                &session.id,
-                json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt}}),
-            );
+            let author = session.work.as_ref().and_then(|w| w.author.as_ref());
+            begin_session_turn(bridge, &session.id, &prompt, author);
             bridge.push_update(
                 &session.id,
                 json!({
@@ -1090,6 +1210,120 @@ mod tests {
         assert_eq!(texts(&store).concat(), whole);
     }
 
+    /// Follow from `seen` on, as a client does that has so many rows.
+    fn follow_from(
+        bridge: &AcpBridge,
+        seen: &mut Vec<Value>,
+    ) -> (broadcast::Receiver<Numbered>, u64) {
+        let (rows, total) = bridge.follow("s1").unwrap();
+        let after = seen.len() as u64;
+        for (position, update) in bridge.updates_between("s1", after, total).unwrap() {
+            seen.push(update);
+            assert_eq!(position, seen.len() as u64);
+        }
+        (rows, total)
+    }
+
+    #[test]
+    fn a_follower_gets_rows_where_others_get_chunks() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        bridge.push_update("s1", says("before "));
+        let mut seen = Vec::new();
+        let (mut rows, total) = follow_from(&bridge, &mut seen);
+        assert_eq!((total, texts(&store)), (1, vec!["before ".to_string()]));
+        let mut live = bridge.subscribe("s1");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "1", "status": "completed"});
+        let mut with_id = says("own id");
+        with_id["messageId"] = json!("m1");
+        for update in [
+            says("one "),
+            says("two"),
+            call,
+            with_id.clone(),
+            with_id,
+            says("last"),
+        ] {
+            bridge.push_update("s1", update);
+        }
+        bridge.end_turn("s1", "end_turn");
+
+        let mut chunks = Vec::new();
+        while let Ok(update) = live.try_recv() {
+            chunks.push(text_of(&update).to_string());
+        }
+        assert_eq!(chunks, ["one ", "two", "", "own id", "own id", "last", ""]);
+        let mut numbered = Vec::new();
+        while let Ok(row) = rows.try_recv() {
+            let end = turn_event("s1", &row.update).is_some();
+            numbered.push((row.position, text_of(&row.update).to_string(), end));
+        }
+        let expected = [
+            (Some(2), "one two", false),
+            (Some(3), "", false),
+            (Some(4), "own id", false),
+            (Some(5), "own id", false),
+            (Some(6), "last", false),
+            // The end, behind the last row.
+            (Some(6), "", true),
+        ]
+        .map(|(position, text, end)| (position, text.to_string(), end));
+        assert_eq!(numbered, expected);
+    }
+
+    #[test]
+    fn a_follower_that_reconnects_mid_turn_sees_every_character_once() {
+        let (_dir, store, bridge) = stored_bridge();
+        bridge.begin_turn("s1", "t1");
+        let whole: String = (0..4000).map(|n| format!("{n} ")).collect();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for client in 0..4 {
+                let (bridge, whole) = (bridge.clone(), &whole);
+                scope.spawn(move || {
+                    let mut seen = Vec::new();
+                    loop {
+                        let (mut rows, _) = follow_from(&bridge, &mut seen);
+                        // The end may have been said while nobody listened. Asked
+                        // only now: one that comes later is in `rows`.
+                        if bridge.active_turn("s1").is_none() {
+                            follow_from(&bridge, &mut seen);
+                            let text: String = seen.iter().map(text_of).collect();
+                            assert_eq!(&text, whole);
+                            return;
+                        }
+                        let mut heard = 0;
+                        // Some come back after every row or two.
+                        while client == 0 || heard < client {
+                            let row = match rows.try_recv() {
+                                Ok(row) => row,
+                                Err(broadcast::error::TryRecvError::Empty) => {
+                                    assert!(started.elapsed() < Duration::from_secs(20));
+                                    std::thread::yield_now();
+                                    continue;
+                                }
+                                Err(err) => panic!("{err}"),
+                            };
+                            if turn_event("s1", &row.update).is_some() {
+                                let text: String = seen.iter().map(text_of).collect();
+                                assert_eq!(&text, whole);
+                                return;
+                            }
+                            seen.push(row.update);
+                            assert_eq!(row.position, Some(seen.len() as u64));
+                            heard += 1;
+                        }
+                    }
+                });
+            }
+            for n in 0..4000 {
+                bridge.push_update("s1", says(&format!("{n} ")));
+            }
+            bridge.end_turn("s1", "end_turn");
+        });
+        assert_eq!(texts(&store).concat(), whole);
+    }
+
     #[test]
     fn a_session_deleted_during_a_turn_gets_no_row_later() {
         let (_dir, store, bridge) = stored_bridge();
@@ -1201,6 +1435,7 @@ mod tests {
         session.work = Some(rig_core::session_wire::SessionWork {
             prompt: Some("first".into()),
             context: None,
+            author: None,
         });
         replay_session_work(&bridge, &session);
         let (mut client, before) = bridge.subscribe_with_snapshot("s1");

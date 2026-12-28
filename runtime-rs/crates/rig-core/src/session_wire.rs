@@ -54,6 +54,43 @@ pub struct SessionWork {
     /// `{ prompt, contextOverrides? }`; these overrides become this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
+    /// Who wrote the prompt, as the client says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<PromptAuthor>,
+}
+
+/// Who wrote a prompt, in the client's own words. The transcript shows it.
+/// Rig checks neither part, so it never decides what somebody may do: that is
+/// the token's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "AnyAuthor")]
+pub struct PromptAuthor {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct AnyAuthor {
+    id: String,
+    name: String,
+}
+
+impl TryFrom<AnyAuthor> for PromptAuthor {
+    type Error = String;
+
+    fn try_from(author: AnyAuthor) -> Result<Self, String> {
+        for (key, value) in [("id", &author.id), ("name", &author.name)] {
+            if value.is_empty() || value.len() > 200 || value.chars().any(char::is_control) {
+                return Err(format!(
+                    "author.{key} must have 1 to 200 bytes and no control characters"
+                ));
+            }
+        }
+        Ok(Self {
+            id: author.id,
+            name: author.name,
+        })
+    }
 }
 
 /// An in-flight work service turn the runtime replays idempotently after a
@@ -557,6 +594,7 @@ mod tests {
             work: SessionWork {
                 prompt: Some("go".into()),
                 context: None,
+                author: None,
             },
             receipt: None,
             started: true,

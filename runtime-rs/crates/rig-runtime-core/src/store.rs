@@ -88,14 +88,20 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
 
 /// One session's stored updates, `(at, update)` in append order, on a
 /// connection the caller already holds. An undecodable row reads as `null`.
+/// Those at the positions behind `after`, up to `until`.
 fn stored_updates(
     conn: &Connection,
     session_id: &str,
+    after: u64,
+    until: u64,
 ) -> rusqlite::Result<Vec<(String, serde_json::Value)>> {
     let mut stmt = conn.prepare(
-        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid
+         LIMIT ?3 OFFSET ?2",
     )?;
-    let rows = stmt.query_map(params![session_id], |row| {
+    let bound = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    let range = params![session_id, bound(after), bound(until.saturating_sub(after))];
+    let rows = stmt.query_map(range, |row| {
         let at: String = row.get(0)?;
         let json: String = row.get(1)?;
         Ok((
@@ -104,6 +110,16 @@ fn stored_updates(
         ))
     })?;
     rows.collect()
+}
+
+/// How many updates a session has. Reads the index only.
+fn count_updates(conn: &Connection, session_id: &str) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM session_updates WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(i64::unsigned_abs)
 }
 
 /// What a session last reported about its tokens, from its `usage_update`s.
@@ -127,6 +143,9 @@ pub struct SessionStore {
     /// The sealed values that did not open and were logged, by session id and
     /// what they are.
     unopened: Arc<Mutex<HashMap<(String, &'static str), String>>>,
+    /// How many updates each session has that wrote one since the start.
+    /// Locked after `conn`, never before it.
+    positions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl SessionStore {
@@ -155,6 +174,7 @@ impl SessionStore {
             identity: Arc::new(identity),
             changes: Arc::default(),
             unopened: Arc::default(),
+            positions: Arc::default(),
         })
     }
 
@@ -447,8 +467,18 @@ impl SessionStore {
             }
         }
         tx.commit().map_err(err)?;
+        self.recount(id);
         self.changed();
         Ok(changed > 0)
+    }
+
+    /// The session's updates are not what they were: count them again when the
+    /// next one comes.
+    fn recount(&self, session_id: &str) {
+        self.positions
+            .lock()
+            .expect("update positions")
+            .remove(session_id);
     }
 
     /// Delete a session but keep its transcript. The row stays, invisible to
@@ -575,7 +605,7 @@ impl SessionStore {
             return Ok(None);
         };
         // Same guard as the session row: a purge cannot land in between.
-        session.updates = stored_updates(&conn, id)
+        session.updates = stored_updates(&conn, id, 0, u64::MAX)
             .map_err(err)?
             .into_iter()
             .map(|(at, update)| TranscriptUpdate {
@@ -631,22 +661,62 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Append one ACP session update to the durable transcript.
+    /// Append one ACP session update to the durable transcript. Answers its
+    /// position: the first update of a session has 1, and no update is ever
+    /// taken out or put in between, so a reader can go on after the last
+    /// position it has ([`Self::session_updates_between`]).
     pub fn append_session_update(
         &self,
         session_id: &str,
         at: &str,
         update: &serde_json::Value,
-    ) -> Result<(), RigError> {
+    ) -> Result<u64, RigError> {
         let json = serde_json::to_string(update)
             .map_err(|e| RigError::new(format!("cannot encode session update: {e}")))?;
-        self.lock()
-            .execute(
-                "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
-                params![session_id, at, json],
-            )
-            .map_err(|e| RigError::new(format!("cannot write session update: {e}")))?;
-        Ok(())
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot write session update: {e}"));
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
+            params![session_id, at, json],
+        )
+        .map_err(err)?;
+        let mut positions = self.positions.lock().expect("update positions");
+        if let Some(position) = positions.get_mut(session_id) {
+            *position += 1;
+            return Ok(*position);
+        }
+        // Counted once per session, not for every update.
+        let position = count_updates(&conn, session_id).map_err(err)?;
+        positions.insert(session_id.to_string(), position);
+        Ok(position)
+    }
+
+    /// How many updates the session has.
+    pub fn count_session_updates(&self, session_id: &str) -> Result<u64, RigError> {
+        let conn = self.lock();
+        if let Some(position) = self
+            .positions
+            .lock()
+            .expect("update positions")
+            .get(session_id)
+        {
+            return Ok(*position);
+        }
+        count_updates(&conn, session_id)
+            .map_err(|e| RigError::new(format!("cannot count session updates: {e}")))
+    }
+
+    /// The updates behind position `after`, up to position `until`. The ones
+    /// before are not decoded.
+    pub fn session_updates_between(
+        &self,
+        session_id: &str,
+        after: u64,
+        until: u64,
+    ) -> Result<Vec<serde_json::Value>, RigError> {
+        let updates = stored_updates(&self.lock(), session_id, after, until)
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        Ok(updates.into_iter().map(|(_, update)| update).collect())
     }
 
     /// Keep what `session_id` last reported about its tokens, replacing the
@@ -714,7 +784,7 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        stored_updates(&self.lock(), session_id)
+        stored_updates(&self.lock(), session_id, 0, u64::MAX)
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
     }
 
@@ -797,7 +867,9 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot import the logs: {e}")))?;
         }
         tx.commit()
-            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))
+            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
+        self.recount(session_id);
+        Ok(())
     }
 
     /// Append one process log frame to the durable store.
@@ -918,6 +990,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn an_update_keeps_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let add = |store: &SessionStore, id: &str, n: u64| {
+            store
+                .append_session_update(id, "t", &serde_json::json!(n))
+                .unwrap()
+        };
+        assert_eq!((add(&store, "a", 1), add(&store, "a", 2)), (1, 2));
+        assert_eq!(add(&store, "b", 1), 1, "each session counts for itself");
+        // The next process goes on, and others' rows in between do not count.
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(add(&store, "a", 3), 3);
+        store
+            .import_session_rows("a", &[("t".into(), "4".into())], &[])
+            .unwrap();
+        assert_eq!(add(&store, "a", 5), 5);
+        assert_eq!(store.count_session_updates("a").unwrap(), 5);
+        assert_eq!(store.count_session_updates("nobody").unwrap(), 0);
+        let between = |after, until| {
+            let updates = store.session_updates_between("a", after, until).unwrap();
+            let numbers = updates.iter().map(|update| update.as_u64().unwrap());
+            numbers.collect::<Vec<_>>()
+        };
+        assert_eq!(between(0, 5), [1, 2, 3, 4, 5]);
+        assert_eq!(between(2, 4), [3, 4]);
+        assert_eq!(between(3, u64::MAX), [4, 5]);
+        assert!(between(5, 5).is_empty());
+        assert!(between(u64::MAX, u64::MAX).is_empty());
     }
 
     /// Whoever writes a record may have read it before the home got its token.
