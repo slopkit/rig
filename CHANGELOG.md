@@ -87,6 +87,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The memory layers run mem 0.7.0 instead of 0.6.0. An agent gets its memory after fewer git round trips, and a read answers before its log is pushed. mem also sends its anonymous usage events now; `DO_NOT_TRACK=1` turns them off.
 - A streamed work turn may stay silent for 60 minutes before it fails (`RIG_SERVICE_WORK_IDLE_TIMEOUT_MS`), up from 30.
 - Opening a session shows its transcript without waiting for git. `session/load` sends the transcript, `_rig/session_context` and its answer first, and `_rig/git_status` and `_rig/file_diff` when git is done. On a repository with 908 files the first line went from about 68 ms to about 1 ms.
 - `rig publish` sends its usage events in the background, all in one request and their metrics in a second, while it writes the catalog. Before, it sent one image's after another's and waited up to a second for each, so a publish of 66 images spent 66 seconds on them. When the publish is done first, the events get up to one second more.
