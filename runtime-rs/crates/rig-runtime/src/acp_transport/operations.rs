@@ -30,8 +30,9 @@ use super::admission::{
     reaches, reseal, token_scope, SharedScope, META_SESSION_TOKEN,
 };
 use super::notifications::{
-    expired_notice, relay_session_updates, run_prompt_turn, send_ext, send_rig_notifications,
-    transcript_notifications, turn_event_json, LiveSessions, RelayBarrier, TurnRegistry,
+    expired_notice, relay_session_updates, run_prompt_turn, send_ext, send_git_state_later,
+    send_session_context, transcript_notifications, turn_event_json, LiveSessions, RelayBarrier,
+    TurnRegistry,
 };
 use super::options::{
     apply_model, catalog_for, config_options_json, rig_fs_meta, session_answer, session_choices,
@@ -459,7 +460,7 @@ pub(super) fn build_agent(
                     .lock()
                     .expect("acp live sessions")
                     .remove(&session.id);
-                if let Some(relay) = relay {
+                if let Some((relay, _)) = relay {
                     relay.end();
                 }
                 // A client that opened a session someone else started (a
@@ -505,9 +506,11 @@ pub(super) fn build_agent(
                 for notification in transcript_notifications(&requested, &history) {
                     let _ = cx.send_notification(notification);
                 }
-                // Push the session data tabs (Context/Files/Git/Diff) their
-                // initial state when the transcript attaches.
-                send_rig_notifications(&cx, &session);
+                // Push the session's context when the transcript attaches. It
+                // stays before the answer: the chat takes an idle one that
+                // comes later for the end of a turn. The Git and Diff tabs get
+                // their state last (`send_git_state_later`).
+                send_session_context(&cx, &session);
                 if renewed {
                     if let Some(notice) = expired_notice(&requested) {
                         let _ = cx.send_notification(notice);
@@ -545,7 +548,7 @@ pub(super) fn build_agent(
                         .expect("acp live sessions");
                     let first = !live.contains_key(&id);
                     if first {
-                        live.insert(id, RelayBarrier(barrier));
+                        live.insert(id, (RelayBarrier(barrier), 0));
                     }
                     first
                 };
@@ -558,7 +561,7 @@ pub(super) fn build_agent(
                         relay_session_updates(relay, session_id, updates, barriers).await
                     })?;
                 }
-                Ok(())
+                send_git_state_later(&cx, load_context.live_sessions.clone(), session)
             },
             on_receive_request!(),
         )
@@ -890,7 +893,10 @@ mod tests {
     use crate::acp_transport::admission::ws_scope;
     use crate::acp_transport::test_support::{bound_record, frame_text, upgrade_headers};
     use crate::acp_transport::AcpScope;
-    use crate::test_support::{seed_session_as, test_state};
+    use crate::test_support::{
+        init_repo, sandboxed_git_available, seed_session_as, seed_session_with_fs, test_state,
+    };
+    use crate::AppState;
     use agent_client_protocol::{Channel, RawJsonRpcMessage, TransportFrame};
     use axum::http::header;
     use axum::http::header::HeaderValue;
@@ -1086,6 +1092,7 @@ mod tests {
     struct Wire {
         peer: Channel,
         next_id: u64,
+        connection: tokio::task::JoinHandle<()>,
     }
 
     impl Wire {
@@ -1104,14 +1111,18 @@ mod tests {
         ) -> Self {
             let (transport, peer) = Channel::duplex();
             let agent = build_agent(registry, tokens, Arc::new(Mutex::new(scope)));
-            tokio::spawn(async move {
+            let connection = tokio::spawn(async move {
                 let _ = agent.connect_to(transport).await;
             });
-            Self { peer, next_id: 1 }
+            Self {
+                peer,
+                next_id: 1,
+                connection,
+            }
         }
 
-        /// Send a request and return its response, skipping notifications.
-        async fn call(&mut self, method: &str, params: Value) -> Value {
+        /// Send a request without waiting for its response; returns its id.
+        fn send(&mut self, method: &str, params: Value) -> u64 {
             let id = self.next_id;
             self.next_id += 1;
             let message: RawJsonRpcMessage = serde_json::from_value(
@@ -1122,6 +1133,24 @@ mod tests {
                 .tx
                 .unbounded_send(TransportFrame::Single(message))
                 .expect("send");
+            id
+        }
+
+        /// Every frame that arrives until the connection is quiet for a second,
+        /// far longer than git takes on a test repository.
+        async fn frames(&mut self) -> Vec<Value> {
+            let mut frames = Vec::new();
+            while let Ok(Some(TransportFrame::Single(message))) =
+                tokio::time::timeout(std::time::Duration::from_secs(1), self.peer.rx.next()).await
+            {
+                frames.push(serde_json::to_value(&message).expect("json"));
+            }
+            frames
+        }
+
+        /// Send a request and return its response, skipping notifications.
+        async fn call(&mut self, method: &str, params: Value) -> Value {
+            let id = self.send(method, params);
             loop {
                 let frame =
                     tokio::time::timeout(std::time::Duration::from_secs(5), self.peer.rx.next())
@@ -1410,6 +1439,187 @@ mod tests {
             texts.extend(frame_text(&message).map(str::to_string));
         }
         assert_eq!(texts, ["again"]);
+    }
+
+    /// An idle session on a real repository with one commit, and the `session/load`
+    /// that opens it.
+    fn repository_session(state: &AppState, dir: &std::path::Path) -> (std::path::PathBuf, Value) {
+        let (home, workdir) = (dir.join("home"), dir.join("workdir"));
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&workdir).expect("workdir");
+        init_repo(&workdir);
+        let id = seed_session_with_fs(state, dir, &home, &workdir);
+        let load = json!({"sessionId": id, "cwd": "/w", "mcpServers": []});
+        (workdir, load)
+    }
+
+    /// A frame's method, or the id of the request it answers.
+    fn frame_names(frames: &[Value]) -> Vec<String> {
+        frames
+            .iter()
+            .map(|frame| match frame["method"].as_str() {
+                Some(method) => method.to_string(),
+                None => format!("answer {}", frame["id"]),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_load_answers_before_it_sends_the_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (_, load) = repository_session(&state, dir.path());
+        state.registry.bridge().push_update(
+            load["sessionId"].as_str().expect("an id"),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "history"},
+            }),
+        );
+
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let answer = format!("answer {}", wire.send("session/load", load));
+        assert_eq!(
+            frame_names(&wire.frames().await),
+            [
+                "session/update",
+                "_rig/session_context",
+                answer.as_str(),
+                "_rig/git_status",
+                "_rig/file_diff",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_closed_right_after_its_load_sends_no_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (_, load) = repository_session(&state, dir.path());
+        let close = json!({"sessionId": load["sessionId"]});
+
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let loaded = format!("answer {}", wire.send("session/load", load));
+        let closed = format!("answer {}", wire.send("session/close", close));
+        assert_eq!(
+            frame_names(&wire.frames().await),
+            ["_rig/session_context", loaded.as_str(), closed.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_load_sends_its_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        for close_between in [false, true] {
+            let dir = crate::test_support::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let (workdir, load) = repository_session(&state, dir.path());
+            let mut wire = Wire::connect(state.registry.clone());
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            wire.call("session/load", load.clone()).await;
+            if close_between {
+                let close = json!({"sessionId": load["sessionId"]});
+                wire.call("session/close", close).await;
+            }
+            std::fs::write(workdir.join("tracked.txt"), "newer\n").expect("write");
+            wire.call("session/load", load).await;
+
+            let frames = wire.frames().await;
+            assert_eq!(
+                frame_names(&frames),
+                ["_rig/git_status", "_rig/file_diff"],
+                "closed in between: {close_between}"
+            );
+            let diff = frames[1]["params"]["diff"]["diff"].as_str();
+            assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turns_git_state_is_not_followed_by_that_of_an_earlier_load() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (workdir, load) = repository_session(&state, dir.path());
+        let prompt = json!({
+            "sessionId": load["sessionId"],
+            "prompt": [{"type": "text", "text": "go"}],
+        });
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/load", load).await;
+        std::fs::write(workdir.join("tracked.txt"), "newer\n").expect("write");
+        // The session has no harness to run, so its turn ends at once, while
+        // the load's git still runs.
+        let answer = format!("answer {}", wire.send("session/prompt", prompt));
+
+        let frames = wire.frames().await;
+        let names = frame_names(&frames);
+        assert!(
+            names.ends_with(&["_rig/git_status".into(), "_rig/file_diff".into(), answer]),
+            "{names:?}"
+        );
+        let diff = frames[frames.len() - 2]["params"]["diff"]["diff"].as_str();
+        assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_drops_while_git_runs_ends_cleanly() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (_, load) = repository_session(&state, dir.path());
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/load", load).await;
+        let Wire {
+            peer, connection, ..
+        } = wire;
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(5), connection)
+            .await
+            .expect("the connection ends")
+            .expect("without a panic");
+    }
+
+    #[tokio::test]
+    async fn a_load_sends_no_git_state_for_a_mapped_home_or_a_plain_folder() {
+        for mapped in [true, false] {
+            let dir = crate::test_support::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let (workdir, load) = repository_session(&state, dir.path());
+            if mapped {
+                let store = SessionStore::open(dir.path()).expect("store");
+                let id = load["sessionId"].as_str().expect("an id");
+                let mut record = store.get(id).expect("get").expect("record");
+                record.fs.as_mut().expect("files").guest_workdir = "/home/agent/project".into();
+                store.upsert(&record).expect("upsert");
+            } else {
+                std::fs::remove_dir_all(workdir.join(".git")).expect("a plain folder");
+            }
+            let mut wire = Wire::connect(state.registry.clone());
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            let answer = format!("answer {}", wire.send("session/load", load));
+            assert_eq!(
+                frame_names(&wire.frames().await),
+                ["_rig/session_context", answer.as_str()],
+                "mapped home: {mapped}"
+            );
+        }
     }
 
     #[tokio::test]
