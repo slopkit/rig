@@ -113,7 +113,7 @@ impl SessionRegistry {
         );
         record.status = SessionStatus::Unbound;
         record.workdir = workdir;
-        record.acp = Some(crate::session::AcpBinding {
+        record.acp = Some(rig_core::session_wire::AcpBinding {
             selectable: true,
             inner_model: None,
             guest_workdir,

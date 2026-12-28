@@ -1973,7 +1973,7 @@ mod tests {
         record.workdir = Some(rig_core::session_wire::WorkdirSpec::Persistent { name: id.into() });
         record.created_at = at.clone();
         record.last_active_at = Some(at.clone());
-        record.lifecycle = Some(crate::session::SessionLifecycle {
+        record.lifecycle = Some(rig_core::session_wire::SessionLifecycle {
             idle_timeout_ms: 60_000,
             recycle_after_ms: 60_000,
             retention_ms: if limited { 2_592_000_000 } else { 0 },

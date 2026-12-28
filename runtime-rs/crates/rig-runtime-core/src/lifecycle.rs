@@ -150,7 +150,7 @@ pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionLifecycle;
+    use rig_core::session_wire::SessionLifecycle;
 
     const HOUR: u64 = 3_600_000;
 
