@@ -22,8 +22,10 @@ Read it before changing publish, pull or OCI code.
   requests.
 - An OCI push never adds a round trip: a declined cross-repository mount is the ordinary upload
   session.
-- Publish leaves other publishers' entries on the `repo.slopkit.dev` home page alone:
-  `load_catalog` reads the public `catalog.json` before S3 for that reason.
+- Never read, change and write `catalog.json`: publishers overlap, and that drops their images.
+  Write the image's own entry through `CatalogStore` and call `rebuild`.
+- Publish many images with one `rig publish` call (`REF... --tag latest --tag <sha>`). Each call
+  evaluates the workspace again.
 
 ## Opting out: `publish = false`
 
