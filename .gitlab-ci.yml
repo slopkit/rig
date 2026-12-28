@@ -20,11 +20,13 @@ include:
     inputs:
       stage: release
       corpus: rig
-      package: ".#rig"
+      # No Nix build of rig: the local part of the job, below, puts the release
+      # binary on PATH.
+      package: ""
       help_of: rig
       website_project: slopkit/rig-website
       version_from: RIG_RELEASE_VERSION
-      needs: [set-version]
+      needs: [set-version, build-linux-x64]
   - project: "slopkit/agency"
     ref: "main"
     file: "/templates/gitlab-ci/agentic.yml"
@@ -99,6 +101,11 @@ variables:
 
 # set-version's rule: a snapshot is made exactly when a version is.
 smartass:snapshot:
+  # The help comes from the binary the release ships, already built by
+  # build-linux-x64.
+  before_script:
+    - install -D -m 755 dist/rig-linux-x64 .snapshot-bin/rig
+    - export PATH="$CI_PROJECT_DIR/.snapshot-bin:$PATH"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
