@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
   description = "Echo ACP harness: scripted session updates, no LLM/secrets.";
   packages = [ pkgs.python3 ];

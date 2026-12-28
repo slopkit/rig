@@ -1,6 +1,6 @@
 {
   description = "rig layer: added — skills only";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

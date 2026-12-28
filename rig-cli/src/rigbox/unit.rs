@@ -7,10 +7,10 @@
 //! `~/.config/rig/box-admin-token` (64 hex characters, mode 0600) and passed
 //! as `RIG_RUNTIME_TOKEN`. `rig runtime start --foreground` then writes the
 //! CLI's `runtime.json` (`url`, `token`, `port`) itself, so the box owner's
-//! shell holds the administrative token. T3's server gets `RIG_RUNTIME_URL`
-//! and a scoped JWT (`~/.config/rig/box-runtime-token`, see
-//! [`super::t3_token`]) as `RIG_RUNTIME_TOKEN`, so the `rig acp` it starts per
-//! thread uses this runtime without the administrative token.
+//! shell holds the administrative token. An add-on's program gets
+//! `RIG_RUNTIME_URL` and a scoped JWT (`~/.config/rig/box-runtime-token`, see
+//! [`super::scoped_token`]) as `RIG_RUNTIME_TOKEN`, so the `rig acp` it starts
+//! uses this runtime without the administrative token.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ pub fn runtime_url(port: u16) -> String {
 }
 
 /// `<config dir>/box-runtime-token` (`~/.config/rig/box-runtime-token`): the
-/// scoped token T3's server hands to `rig acp`. Before the box kept T3 off the
+/// scoped token of the box's add-on. Before add-ons were kept off the
 /// administrative token, this file held that token.
 pub fn token_path(paths: &Paths) -> PathBuf {
     paths.config_dir().join("box-runtime-token")
@@ -60,7 +60,7 @@ pub enum AdminToken {
     Kept,
     /// A box set up before the split: `legacy` held the administrative token,
     /// which moves here unchanged (sessions, `runtime.json` and runner logins
-    /// keep working). `legacy` is rewritten with T3's token next.
+    /// keep working). `legacy` is rewritten with the add-on's token next.
     Moved,
     /// Generated now.
     Generated,
@@ -80,19 +80,7 @@ pub fn ensure_admin_token(path: &Path, legacy: &Path) -> std::io::Result<(String
     Ok((token, AdminToken::Generated))
 }
 
-/// Write `contents` to `path` atomically with mode 0600.
-pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::core::atomic::write(path, contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
+pub use crate::core::atomic::write_private;
 
 /// The token in `path`, when the file holds one.
 pub fn read_token(path: &Path) -> Option<String> {
@@ -288,7 +276,7 @@ mod tests {
             (old.clone(), AdminToken::Moved)
         );
         assert_eq!(read_token(&admin).as_deref(), Some(old.as_str()));
-        // Once T3's JWT replaced the legacy file, the admin file stays.
+        // Once the add-on's JWT replaced the legacy file, the admin file stays.
         write_private(&legacy, "rigjwt1.abcd.x").unwrap();
         assert_eq!(
             ensure_admin_token(&admin, &legacy).unwrap(),

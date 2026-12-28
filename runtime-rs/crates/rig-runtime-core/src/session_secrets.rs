@@ -208,6 +208,14 @@ pub fn secret_files(root: &Path) -> BTreeMap<String, SecretFile> {
     }
 }
 
+/// Set `key` in an ordered env pair list, replacing the earlier source's value.
+pub(crate) fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    match env.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = value.to_string(),
+        None => env.push((key.to_string(), value.to_string())),
+    }
+}
+
 /// Runner-level secrets, then the bag, then create-time env, as pairs in that
 /// order of precedence (later wins). File secrets are left out.
 pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, String)> {
@@ -218,10 +226,7 @@ pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, 
         .map(|root| session_secrets_for_root(root, &session.agent, tenants_of_session(session)))
         .unwrap_or_default();
     for (key, value) in session.secret_env() {
-        match env.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 = value,
-            None => env.push((key, value)),
-        }
+        set_env(&mut env, &key, &value);
     }
     env.retain(|(key, _)| !files.contains_key(key));
     crate::harness_runner::withhold_runtime_secrets(&session.id, env)
@@ -309,21 +314,22 @@ impl crate::sessions::SessionRegistry {
         self.refresh_bag(id, &bag.jti, &bag.values)
     }
 
-    /// Keep `token` (its `jti` is `jti`) as the home token of `t3-env`
-    /// session `id`. Returns the updated record.
-    pub fn set_home_token(
-        &self,
-        id: &str,
-        token: &str,
-        jti: &str,
-    ) -> Result<Option<SessionRecord>, RigError> {
-        let Some(mut record) = self.store().get(id)? else {
-            return Ok(None);
-        };
-        record.home_token = Some(token.to_string());
-        record.home_token_jti = Some(jti.to_string());
-        self.store().upsert(&record)?;
-        Ok(Some(record))
+    /// Keep `token` (its `jti` is `jti`) as the home token of the personal home
+    /// session `id`. `false` when that session is gone.
+    pub fn set_home_token(&self, id: &str, token: &str, jti: &str) -> Result<bool, RigError> {
+        self.store().set_home_token(id, token, jti)
+    }
+
+    /// The ids of the home tokens that homes hold.
+    pub fn held_home_tokens(&self) -> Result<std::collections::HashSet<String>, RigError> {
+        self.store().held_home_tokens()
+    }
+
+    /// Note that somebody uses the personal home `id` now.
+    pub fn mark_home_used(&self, id: &str) -> Result<(), RigError> {
+        self.store()
+            .set_home_used_at(id, &rig_core::core::time::now_rfc3339_millis())?;
+        Ok(())
     }
 
     /// Give a session that no token owns yet the bag of the token that just
@@ -370,6 +376,22 @@ impl crate::sessions::SessionRegistry {
         Ok(Some(record))
     }
 
+    /// Record `creator` ([`crate::tokens::Token::creator_id`]) as the ACP
+    /// client that created session `id`: only its `session/close` stops the
+    /// session. Returns the updated record.
+    pub fn adopt_acp_creator(
+        &self,
+        id: &str,
+        creator: &str,
+    ) -> Result<Option<SessionRecord>, RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(None);
+        };
+        record.acp.get_or_insert_with(Default::default).created_by = Some(creator.to_string());
+        self.store().upsert(&record)?;
+        Ok(Some(record))
+    }
+
     /// Hand session `id` to the opaque token `token_id`, so it reaches the
     /// session ([`crate::tokens::Token::reaches_session`]). Returns whether
     /// the session exists.
@@ -409,16 +431,29 @@ impl crate::sessions::SessionRegistry {
     /// Hand every session token `from` owns to token `to` (a replacement,
     /// `POST /v1/tokens` with `replaces`): ownership over ACP, shells and
     /// reseal follow `token_jti`. The stored bag stays until a request with
-    /// `to` reseals it. Returns the ids moved.
-    pub fn transfer_token_sessions(&self, from: &str, to: &str) -> Result<Vec<String>, RigError> {
+    /// `to` reseals it. A home gets the name `to` finds it by. Returns the ids
+    /// moved.
+    pub async fn transfer_token_sessions(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>, RigError> {
         let mut moved = Vec::new();
-        for mut record in self.store().list()? {
-            if record.token_jti.as_deref() != Some(from) {
+        for id in self.sessions_of_token(from)? {
+            // Whoever starts the session writes the record they read before.
+            let runtime = self.runtime_lock(&id);
+            let _runtime = runtime.lock().await;
+            let Some(mut record) = self.store().get(&id)? else {
                 continue;
-            }
+            };
             record.token_jti = Some(to.to_string());
+            if let Some(name) = self.homes().renamed(&record, from, to) {
+                if self.store().get_by_name(&name)?.is_none() {
+                    record.name = Some(name);
+                }
+            }
             self.store().upsert(&record)?;
-            moved.push(record.id);
+            moved.push(id);
         }
         crate::workdir_claims::transfer(
             self.data_dir(),
@@ -711,6 +746,67 @@ mod tests {
         );
     }
 
+    /// A session keeps its image when the tag moves on, and with it the
+    /// repository its secrets are granted to.
+    #[test]
+    fn a_root_the_tag_moved_on_from_keeps_its_repository() {
+        use rig_core::registry::local_images as images;
+        use rig_core::registry::store_trust::{PathSource, StoreTarget};
+        let data = tempfile::tempdir().unwrap();
+        let old = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kit-agent-x";
+        let new = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-kit-agent-x";
+        let mut db = images::open_rig_db(data.path()).unwrap();
+        let pulled = |home: &str, digest: &str| images::PulledImage {
+            image: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
+            card: serde_json::from_value(serde_json::json!({
+                "name": "x", "tag": "latest", "kind": "agent",
+                "description": format!("mentions {old}"),
+                "system": "x86_64-linux", "digest": digest,
+                "materializeStorePath": home,
+            }))
+            .unwrap(),
+            store_path: None,
+            materialize_store_path: Some(home.into()),
+        };
+        images::record_pulled_image(&mut db, &pulled(old, "sha256:old")).unwrap();
+        images::record_pulled_image(&mut db, &pulled(new, "sha256:new")).unwrap();
+        let origin = |path: &str| {
+            let root = data.path().join("store").join(&path[1..]);
+            LayerOrigin::of_root(&root, "spoofed", vec!["operator".into()])
+        };
+        // The history alone grants nothing: the store has to know the pull.
+        assert!(origin(old).pulls.is_empty());
+        let store = StoreTarget::chroot(&data.path().join("store"));
+        let image = "https://repo.slopkit.dev/agents/x/tags/latest";
+        store.record([old], PathSource::Trusted, image).unwrap();
+        let replaced = origin(old);
+        assert_eq!(replaced.pulls.len(), 1, "{replaced:?}");
+        assert_eq!(replaced.pulls[0].repository, "repo.slopkit.dev/x");
+        assert_eq!(
+            replaced.pulls[0].digests,
+            ["sha256:old"],
+            "only the digest whose card names the path, not one that mentions it"
+        );
+        let list = "operator|repo.slopkit.dev/x=KEY";
+        let names = |origin: &LayerOrigin| allowed_names(Some(list), origin, true, false);
+        assert!(names(&replaced).unwrap().contains("KEY"));
+        assert_eq!(origin(new).pulls.len(), 1);
+        // A path no pull ever named has no repository.
+        assert!(
+            origin("/nix/store/2123456789abcdfghijklmnpqrsvwxyz-kit-agent-x")
+                .pulls
+                .is_empty()
+        );
+        // Nor has a replaced one another repository, trusted or not, put
+        // (back) into the store.
+        let other = "https://repo.slopkit.dev/agents/y/tags/latest";
+        store.record([old], PathSource::Trusted, other).unwrap();
+        assert!(origin(old).pulls.is_empty());
+        store.record([old], PathSource::Trusted, image).unwrap();
+        store.claim_untrusted([old], "upload").unwrap();
+        assert!(origin(old).pulls.is_empty());
+    }
+
     #[test]
     fn a_manifest_the_agent_writes_never_names_a_host_variable() {
         // The home's manifest is not the layer's: a recorded materialized
@@ -920,8 +1016,8 @@ mod tests {
         assert_eq!(record.secret_env()["GITLAB_TOKEN"], "from-create");
     }
 
-    #[test]
-    fn a_replacement_token_takes_over_the_sessions_and_their_bag() {
+    #[tokio::test]
+    async fn a_replacement_token_takes_over_the_sessions_and_their_bag() {
         let (_dir, registry) = registry();
         let mut mine = spec_with_bag(&[("A", "1")]);
         let mine = registry.begin_create(&mut mine).unwrap().id;
@@ -930,7 +1026,7 @@ mod tests {
         let other = registry.begin_create(&mut other).unwrap().id;
 
         assert_eq!(
-            registry.transfer_token_sessions("j1", "j2").unwrap(),
+            registry.transfer_token_sessions("j1", "j2").await.unwrap(),
             vec![mine.clone()]
         );
         assert!(registry.sessions_of_token("j1").unwrap().is_empty());
@@ -948,5 +1044,30 @@ mod tests {
         let next: BTreeMap<String, String> = BTreeMap::new();
         assert!(!registry.refresh_bag(&mine, "j1", &next).unwrap());
         assert!(registry.refresh_bag(&mine, "j2", &next).unwrap());
+    }
+
+    /// The next login with the new token looks for its home by that name.
+    #[tokio::test]
+    async fn a_replacement_token_finds_the_home_of_the_old_one() {
+        use crate::homes::{home_name, HomeLogins};
+        let (_dir, registry) = registry();
+        registry.set_homes(HomeLogins::parse("desk=desk-env").unwrap());
+        let create = |name: &str, agent: &str, jti: &str| {
+            let mut spec = spec_with_bag(&[]);
+            spec.name = Some(name.into());
+            spec.agent = agent.into();
+            spec.bag.as_mut().unwrap().jti = jti.into();
+            registry.begin_home(&mut spec).unwrap().id
+        };
+        let home = create(&home_name("desk", "j1"), "desk-env", "j1");
+        let named = create("mine", "desk-env", "j1");
+        let name = |id: &str| registry.get(id).unwrap().unwrap().name.unwrap();
+        registry.transfer_token_sessions("j1", "j2").await.unwrap();
+        assert_eq!(name(&home), home_name("desk", "j2"));
+        assert_eq!(name(&named), "mine");
+        // One that is there already keeps its name.
+        create(&home_name("desk", "j3"), "desk-env", "j3");
+        registry.transfer_token_sessions("j2", "j3").await.unwrap();
+        assert_eq!(name(&home), home_name("desk", "j2"));
     }
 }

@@ -1,7 +1,7 @@
 {
   description = "rig composition engine";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  outputs = { self, nixpkgs }:
+  outputs = { nixpkgs, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
@@ -68,6 +68,33 @@
           };
           opencodeLayer = import ../../layers/opencode/default.nix;
           deepseekLayer = import ../../layers/deepseek/default.nix;
+          cineticLayer = import ../../layers/cinetic/default.nix;
+          cineticLayerModules = {
+            base = fixture.base;
+            node = nodeLayerModule;
+            cinetic = cineticLayer;
+          };
+          cineticAgentModule = { layers, ... }: {
+            agent.name = "cinetic-smoke";
+            agent.compose = [ layers.cinetic ];
+          };
+          cineticMat = engine.materializeAgent {
+            layerModules = cineticLayerModules;
+            agentModule = cineticAgentModule;
+          };
+          cineticRoot = engine.sessionRootLayer {
+            layerModules = cineticLayerModules;
+            name = "cinetic";
+          };
+          cineticAgentRoot = engine.sessionRootAgent {
+            layerModules = cineticLayerModules;
+            agentModule = cineticAgentModule;
+          };
+          cineticDefaults = (engine.eval {
+            layerModules = cineticLayerModules;
+            name = "cinetic";
+            mode = "layer";
+          }).secrets;
           flueLayerPkgs = (import ../../layers/flue/default.nix { inherit lib pkgs; }).packages;
           flueServer = builtins.head (builtins.filter
             (p: (p.pname or "") == "flue-agent-server")
@@ -174,6 +201,55 @@
               agent.compose = [ layers.worktrunk layers.opencode ];
             };
           };
+          nodeLayerModule = import ../../layers/node/default.nix;
+          nodeLayer = nodeLayerModule { inherit lib pkgs; };
+          # The shipped marketing-skills demo, built from its own declaration.
+          # The agent names only marketing-skills, so this also proves the
+          # layer's compose edge to node.
+          marketingSkillsMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              node = nodeLayerModule;
+              "marketing-skills" = import ../../layers/marketing-skills/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+            };
+            agentModule = import ../../agents/marketing-skills-demo/default.nix;
+          };
+          # The layer alone on node, to prove it adds no egress of its own.
+          marketingSkillsOnlyMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              node = nodeLayerModule;
+              "marketing-skills" = import ../../layers/marketing-skills/default.nix;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "marketing-skills-smoke";
+              agent.compose = [ layers."marketing-skills" ];
+            };
+          };
+          # The shipped ponytail demo, built by the engine from its own layers.
+          ponytailMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              git = import ../../layers/git/default.nix;
+              ponytail = import ../../layers/ponytail/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+              python = import ../../layers/python/default.nix;
+            };
+            agentModule = import ../../agents/ponytail-demo/default.nix;
+          };
+          # The shipped diagram-design demo, built by the engine from its own layers.
+          diagramDesignMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              "diagram-design" = import ../../layers/diagram-design/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+            };
+            agentModule = import ../../agents/diagram-design-demo/default.nix;
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -213,6 +289,20 @@
               command = [ "bash" "./later-tui.sh" ];
               service = "work";
               env.TUI_MODE = "full";
+            };
+            early.home.runtimeAccess = true;
+            later.home = {
+              workspace = true;
+              service = {
+                command = [ "serve" ];
+                stopUnusedAfterMs = 60000;
+              };
+              artifacts.tool = {
+                archive = "https://x.invalid/{version}/tool-{platform}.tar.gz";
+                checksums = "https://x.invalid/{version}/SUMS";
+                platforms.x86_64-linux = "x64";
+                executable = "tool";
+              };
             };
           };
           ttyMat = engine.materializeAgent {
@@ -313,7 +403,11 @@
               id = "smoke";
               auth = {
                 env = "SIGNING_SECRET";
-                hmac.header = "x-smoke-signature";
+                hmac = {
+                  header = "x-smoke-signature";
+                  message = "{{headers.x-smoke-time}}.{{body}}";
+                  timestamp.header = "x-smoke-time";
+                };
               };
               routes = [{ path = "webhooks/smoke"; }];
               kinds.mention.match.payload.type = "mention";
@@ -361,6 +455,19 @@
               ];
               mode = "agent";
             }).triggers true);
+          # A timestamp the signature does not cover would let anyone redate a
+          # captured request.
+          unsignedTimestamp = builtins.tryEval (builtins.deepSeq
+            (engine.eval {
+              layerModules = {
+                base = fixture.base;
+                trigger = lib.recursiveUpdate triggerLayer {
+                  triggerProvider.auth.hmac.message = "{{body}}";
+                };
+              };
+              agentModules = [ triggerAgent ];
+              mode = "agent";
+            }).triggerProviders true);
           secretGuardMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -512,7 +619,7 @@
               touch "$out"
             '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
-            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
+            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs_26 ]; }
             ''
               test -f "$mat/opencode.json"
               test -f "$mat/.opencode/plugins/kit-hooks.js"
@@ -582,8 +689,100 @@
               test "$(sort hooks.log)" = "$(printf 'after completed\nend\nidle\nprompt\nstart\n')"
               touch "$out"
             '';
+          # What the home holds, not what upstream wrote: four pinned skills,
+          # the four OpenCode command files from the same tree, and the
+          # AGENTS.md line in compose order. bundled-ponytail-layer proves
+          # OpenCode reads the commands.
+          ponytail-layer = pkgs.runCommand "rig-ponytail-layer"
+            { mat = ponytailMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              for name in ponytail ponytail-review ponytail-audit ponytail-debt; do
+                test -f "$mat/skills/$name/SKILL.md"
+                jq -e --arg name "$name" '.repo == "DietrichGebert/ponytail" and .skill == $name
+                  and .rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  and .hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8="' \
+                  "$mat/skills/$name/skill-ref.json" >/dev/null
+                cmd="$mat/.opencode/command/$name.md"
+                test -f "$cmd"
+                case "$(readlink -f "$cmd")" in
+                  /nix/store/*-source/.opencode/command/"$name".md) ;;
+                  *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                esac
+              done
+              test "$(ls "$mat/.opencode/command" | wc -l)" = 4
+              test ! -e "$mat/.claude/commands"
+              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                = '<!-- rig:layer:ponytail --> <!-- rig:layer:openrouter --> '
+              grep -A1 '^<!-- rig:layer:ponytail -->' "$mat/AGENTS.md" | grep -q '`ponytail` skill at `full` level.*`ponytail-review`'
+              grep -q '^OpenRouter is a model provider' "$mat/AGENTS.md"
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+              touch "$out"
+            '';
+          # What the home holds and that the skill's scripts run in it, not
+          # what upstream wrote: the pinned skill, the five command files from
+          # the same tree under both harness directories, the AGENTS.md line,
+          # and the packaged python3 importing Playwright. Then, with only the
+          # session's secret defaults and no network (so no Google Fonts), the
+          # skill's self-check passes and its exporter writes a PNG from a
+          # writable copy of the upstream example.
+          diagram-design-layer = pkgs.runCommand "rig-diagram-design-layer"
+            { mat = diagramDesignMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              skill="$mat/skills/diagram-design"
+              test -f "$skill/SKILL.md"
+              test -d "$skill/references" && test -d "$skill/scripts" && test -d "$skill/assets"
+              jq -e '.repo == "cathrynlavery/diagram-design" and .skill == "diagram-design"
+                and .rev == "aadb0331b392a43329d6bae45f5976e22a519a24"
+                and .hash == "sha256-rWbYda9aQUssgVOplubY/MIyKg6yhypVV5dS2iOspgA="' \
+                "$skill/skill-ref.json" >/dev/null
+              for dir in .claude/commands .opencode/command; do
+                for name in export-diagram import-mermaid import-drawio import-excalidraw import-plantuml; do
+                  cmd="$mat/$dir/$name.md"
+                  test -f "$cmd"
+                  case "$(readlink -f "$cmd")" in
+                    /nix/store/*-source/commands/"$name".md) ;;
+                    *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                  esac
+                done
+                test "$(ls "$mat/$dir" | wc -l)" = 5
+              done
+              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                = '<!-- rig:layer:diagram-design --> <!-- rig:layer:openrouter --> '
+              grep -A1 '^<!-- rig:layer:diagram-design -->' "$mat/AGENTS.md" | grep -q '`diagram-design` skill.*checks.*default skin'
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+
+              # A session with no env set: both Playwright variables come from
+              # their non-required defaults, and nothing else is required.
+              spec="$mat/secrets/diagram-design.secretspec.toml"
+              python3="$mat/packages/bin/python3"
+              eval "$("$python3" -I -c '
+              import shlex, sys, tomllib
+              defaults = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
+              expected = {"PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"}
+              assert set(defaults) == expected, sorted(defaults)
+              for k, v in defaults.items():
+                  assert v["required"] is False and "default" in v, (k, v)
+                  print("export %s=%s" % (k, shlex.quote(v["default"])))
+              ' "$spec")"
+              test -d "$PLAYWRIGHT_BROWSERS_PATH"
+              test "$PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS" = true
+              "$python3" -c 'import playwright.sync_api'
+
+              # Chromium wants a writable HOME and TMPDIR; the exporter writes
+              # beside its source, so work on a writable copy.
+              export HOME="$TMPDIR/home" TMPDIR="$TMPDIR/tmp"
+              mkdir -p "$HOME" "$TMPDIR"
+              cp -rL "$skill" "$HOME/diagram-design"
+              chmod -R u+w "$HOME/diagram-design"
+              cd "$HOME/diagram-design"
+              "$python3" scripts/self_check.py assets/example-architecture.html
+              "$python3" scripts/export_png.py assets/example-architecture.html "$HOME/architecture.png"
+              test -s "$HOME/architecture.png"
+              echo "exported $HOME/architecture.png ($(wc -c < "$HOME/architecture.png") bytes) with HOME=$HOME TMPDIR=$TMPDIR"
+              touch "$out"
+            '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
-            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash pkgs.nodejs ]; }
+            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash pkgs.nodejs_26 ]; }
             ''
               test -f "$mat/skills/worktrunk/SKILL.md"
               grep -q 'name: worktrunk' "$mat/skills/worktrunk/SKILL.md"
@@ -648,6 +847,93 @@
 
               touch "$out"
             '';
+          cinetic-layer = pkgs.runCommand "rig-cinetic-layer"
+            {
+              mat = cineticMat;
+              browser = cineticDefaults.CINETIC_BROWSER.default;
+              nodeModules = cineticDefaults.CINETIC_NODE_MODULES.default;
+              root = cineticRoot;
+              agentRoot = cineticAgentRoot;
+              layerClosure = pkgs.writeClosure [ cineticRoot ];
+              agentClosure = pkgs.writeClosure [ cineticAgentRoot ];
+            }
+            ''
+              set -euo pipefail
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME" "$HOME/workdir"
+              cp -a "$mat/." "$HOME/"
+              chmod -R u+w "$HOME"
+              export PATH="$HOME/packages/bin:$PATH"
+
+              test -f "$HOME/skills/cinetic/SKILL.md"
+              test -f "$HOME/skills/cinetic/kit/scripts/frames.mjs"
+              test -f "$HOME/skills/cinetic-studio/SKILL.md"
+              instruction="$(grep -A1 '^<!-- rig:layer:cinetic -->' "$HOME/AGENTS.md")"
+              printf '%s\n' "$instruction" | grep -q '`cinetic` skill'
+              printf '%s\n' "$instruction" | grep -q -- '--no-install'
+              printf '%s\n' "$instruction" | grep -qF '$CINETIC_NODE_MODULES'
+              printf '%s\n' "$instruction" | grep -q 'frames.mjs check'
+
+              ffmpeg -version >/dev/null
+              ffprobe -version >/dev/null
+              python3 -c 'import numpy, cv2'
+
+              browser_store="$(printf '%s' "$browser" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
+              nodeModules_store="$(printf '%s' "$nodeModules" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
+              grep -qxF "$browser_store" "$layerClosure"
+              grep -qxF "$browser_store" "$agentClosure"
+              grep -qxF "$nodeModules_store" "$layerClosure"
+              grep -qxF "$nodeModules_store" "$agentClosure"
+              test -x "$root/bin/chrome-headless-shell"
+              test -x "$agentRoot/bin/chrome-headless-shell"
+              test "$(readlink -f "$root/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
+              test "$(readlink -f "$agentRoot/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
+
+              export CINETIC_BROWSER="$browser"
+              export CINETIC_NODE_MODULES="$nodeModules"
+              version="$("$CINETIC_BROWSER" --version)"
+              echo "$version"
+              case "$version" in *Chrome*) ;; *) echo "unexpected browser version: $version" >&2; exit 1;; esac
+              "$root/bin/chrome-headless-shell" --version | grep -q Chrome
+
+              cd "$HOME/workdir"
+              node "$HOME/skills/cinetic/kit/scripts/new-film.mjs" film --name Test --no-install
+              ln -s "$CINETIC_NODE_MODULES" film/node_modules
+              cd film
+              node node_modules/typescript/bin/tsc --noEmit -p .
+              CINETIC_CONCURRENCY=1 node scripts/frames.mjs still --frame 0
+              test -s out/main-f0.png
+
+              python3 "$HOME/skills/cinetic-studio/scripts/fx_preview.py" --help >/dev/null
+              touch "$out"
+            '';
+          marketing-skills-layer = pkgs.runCommand "rig-marketing-skills-layer"
+            {
+              mat = marketingSkillsMat;
+              only = marketingSkillsOnlyMat;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+              for skill in product-marketing copywriting copy-editing seo-audit ai-seo schema site-architecture launch; do
+                test -f "$mat/skills/$skill/SKILL.md"
+              done
+              test -f "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs"
+              grep -q '\.agents/product-marketing\.md' "$mat/AGENTS.md"
+              grep -q '`product-marketing` first' "$mat/AGENTS.md"
+              grep -q 'optional' "$mat/AGENTS.md"
+              # The layer adds no egress: the session allowlist is node's alone.
+              jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
+                '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
+                "$only/sandbox.json" >/dev/null
+              # The crawler runs on the node that marketing-skills composes.
+              test -x "$mat/packages/bin/node"
+              # The crawler checks a local robots.txt fixture with no network.
+              printf 'User-agent: OAI-SearchBot\nDisallow: /\n' > robots.txt
+              "$mat/packages/bin/node" "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
+              grep -q 'OAI-SearchBot.*robots=disallowed' report.txt
+              touch "$out"
+            '';
           services-behavior = pkgs.runCommand "rig-services-behavior"
             { mat = servicesMat; nativeBuildInputs = [ pkgs.jq ]; }
             ''
@@ -665,6 +951,8 @@
             ''
               jq -e '.tty == {"command":["bash","./later-tui.sh"],"service":"work","env":{"TUI_MODE":"full"}}' "$mat/runtime.json" >/dev/null
               jq -e 'has("tty") | not' "$none/runtime.json" >/dev/null
+              jq -e '.home == {"runtimeAccess":false,"workspace":true,"sessionView":false,"service":{"command":["serve"],"stopUnusedAfterMs":60000},"artifacts":{"tool":{"archive":"https://x.invalid/{version}/tool-{platform}.tar.gz","checksums":"https://x.invalid/{version}/SUMS","platforms":{"x86_64-linux":"x64"},"executable":"tool","files":{}}}}' "$mat/runtime.json" >/dev/null
+              jq -e 'has("home") | not' "$none/runtime.json" >/dev/null
               touch "$out"
             '';
           flue-service-env = pkgs.runCommand "rig-flue-service-env"
@@ -768,6 +1056,7 @@
             ''
               jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
               jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
+              jq -e '.providers.smoke.auth.hmac.timestamp == { header: "x-smoke-time", toleranceSeconds: 300 }' "$mat/trigger-providers.json" >/dev/null
               jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
               jq -e '.triggers[] | select(.name=="eyes") | .handler[0] == "qjs"' "$mat/triggers.json" >/dev/null
               test -f "$mat/triggers/handlers/eyes.js"
@@ -778,9 +1067,13 @@
               touch "$out"
             '';
           triggers-errors = pkgs.runCommand "rig-triggers-errors"
-            { unknownOk = builtins.toJSON unknownTrigger.success; }
+            {
+              unknownOk = builtins.toJSON unknownTrigger.success;
+              unsignedTimeOk = builtins.toJSON unsignedTimestamp.success;
+            }
             ''
               test "$unknownOk" = false
+              test "$unsignedTimeOk" = false
               touch "$out"
             '';
           secret-guard-behavior = pkgs.runCommand "rig-secret-guard-behavior"

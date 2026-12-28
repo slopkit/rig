@@ -122,6 +122,8 @@ pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
     /// The runner's key. Create-time env is sealed to it at rest.
     identity: Arc<rig_core::runner::RunnerIdentity>,
+    /// Counts the writes to session records.
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl SessionStore {
@@ -148,7 +150,17 @@ impl SessionStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             identity: Arc::new(identity),
+            changes: Arc::default(),
         })
+    }
+
+    /// Changes when a session record is written or removed.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// The runner's identity key, loaded (or created) with the store.
@@ -219,6 +231,11 @@ impl SessionStore {
 
     /// Insert or update a session. `false` when the id is a tombstone: the
     /// write is refused, so a late create can tell the session was deleted.
+    ///
+    /// An update leaves the fields of a personal home as stored (its token, the
+    /// token's id, when it was used): a caller may have read `record` long
+    /// before, and a token it overwrites is lost but still valid. Only
+    /// [`Self::set_home_token`] and [`Self::set_home_used_at`] change them.
     pub fn upsert(&self, record: &SessionRecord) -> Result<bool, RigError> {
         // `SessionRecord::env` is `skip_serializing` so per-session credentials
         // never appear in API responses. Persist it here, out of band, so
@@ -260,7 +277,10 @@ impl SessionStore {
                    status = excluded.status,
                    created_at = excluded.created_at,
                    error = excluded.error,
-                   record_json = excluded.record_json
+                   record_json = json_patch(excluded.record_json, json_object(
+                     'homeTokenSealed', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeTokenSealed'),
+                     'homeTokenJti', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeTokenJti'),
+                     'homeUsedAt', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeUsedAt')))
                  WHERE sessions.deleted_at IS NULL",
                 params![
                     record.id,
@@ -280,7 +300,63 @@ impl SessionStore {
                 }
                 _ => RigError::new(format!("cannot write session {}: {e}", record.id)),
             })?;
+        self.changed();
         Ok(written > 0)
+    }
+
+    /// Keep `token`, whose id is `jti`, as the home token of session `id`.
+    /// `false` when there is no such session (any more).
+    pub fn set_home_token(&self, id: &str, token: &str, jti: &str) -> Result<bool, RigError> {
+        let held = std::collections::BTreeMap::from([("token".to_string(), token.to_string())]);
+        let sealed = self.seal_map(&held)?;
+        self.set_home_fields(
+            "UPDATE sessions SET record_json =
+               json_set(record_json, '$.homeTokenSealed', ?2, '$.homeTokenJti', ?3)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, sealed.as_str(), jti],
+        )
+    }
+
+    /// Note that a client used the personal home `id` at `at` (RFC 3339).
+    pub fn set_home_used_at(&self, id: &str, at: &str) -> Result<bool, RigError> {
+        self.set_home_fields(
+            "UPDATE sessions SET record_json = json_set(record_json, '$.homeUsedAt', ?2)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, at],
+        )
+    }
+
+    /// The ids of the home tokens that live sessions hold. Fails when any
+    /// record cannot be read: what it holds is unknown then.
+    pub fn held_home_tokens(&self) -> Result<std::collections::HashSet<String>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read the home tokens: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT json_extract(record_json, '$.homeTokenJti') FROM sessions
+                 WHERE deleted_at IS NULL",
+            )
+            .map_err(err)?;
+        let held = stmt
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .map_err(err)?
+            .filter_map(|jti| jti.transpose())
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        Ok(held)
+    }
+
+    fn set_home_fields(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<bool, RigError> {
+        let changed = self
+            .lock()
+            .execute(sql, params)
+            .map_err(|e| RigError::new(format!("cannot write a home's record: {e}")))?;
+        self.changed();
+        Ok(changed > 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
@@ -311,24 +387,25 @@ impl SessionStore {
     /// It does not skip tombstones: given a tombstone's id it removes the row
     /// and the transcript it keeps. Callers pass live ids only.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        let conn = self.lock();
-        let changed = conn
+        // One transaction: a row deleted without its transcript would leave
+        // the text behind with nothing to find it by.
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        let changed = tx
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-            .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
+            .map_err(err)?;
         if changed > 0 {
-            let _ = conn.execute(
-                "DELETE FROM session_updates WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_logs WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_usage WHERE session_id = ?1",
-                params![id],
-            );
+            for table in ["session_updates", "session_logs", "session_usage"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                    params![id],
+                )
+                .map_err(err)?;
+            }
         }
+        tx.commit().map_err(err)?;
+        self.changed();
         Ok(changed > 0)
     }
 
@@ -336,24 +413,35 @@ impl SessionStore {
     /// [`Self::get`], [`Self::get_by_name`] and [`Self::list`]. It has
     /// `deleted_at` set and status `stopped`, gives its name up for reuse,
     /// and keeps only that name in its record: the sealed env and the work spec
-    /// go. Its process logs go now; its `session_updates` stay until
-    /// [`Self::purge_tombstones`]. `false` when no live session has this id.
+    /// go. A session with its own `lifecycle.retentionMs` also keeps when that
+    /// ends (`purgeAt`), so the delete never extends it. Its process logs go
+    /// now; its `session_updates` stay until [`Self::purge_tombstones`].
+    /// `false` when no live session has this id.
     pub fn tombstone(&self, id: &str, deleted_at: &str) -> Result<bool, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let name: Option<Option<String>> = tx
+        let row: Option<(Option<String>, String)> = tx
             .query_row(
-                "SELECT name FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT name, record_json FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(err)?;
-        let Some(name) = name else {
+        let Some((name, record_json)) = row else {
             return Ok(false);
         };
-        let kept = serde_json::json!({ "name": name }).to_string();
+        let mut kept = serde_json::json!({ "name": name });
+        if let Some(at) = serde_json::from_str::<SessionRecord>(&record_json)
+            .ok()
+            .and_then(|record| crate::lifecycle::expires_at(&record))
+        {
+            kept["purgeAt"] = at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into();
+        }
+        let kept = kept.to_string();
         tx.execute(
             "UPDATE sessions SET deleted_at = ?2, name = NULL, status = 'stopped',
                  work_json = NULL, record_json = ?3
@@ -372,31 +460,35 @@ impl SessionStore {
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
+        self.changed();
         Ok(true)
     }
 
-    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms),
+    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms), or
+    /// whose own `purgeAt` has come ([`Self::tombstone`]),
     /// with its transcript and any log rows written after the delete, in one
     /// transaction. Returns how many sessions were purged.
     pub fn purge_tombstones(&self, cutoff: &str) -> Result<usize, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot purge deleted sessions: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1";
+        let now = rig_core::core::time::now_rfc3339_millis();
+        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL
+             AND (deleted_at <= ?1 OR json_extract(record_json, '$.purgeAt') <= ?2)";
         tx.execute(
             &format!("DELETE FROM session_updates WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         tx.execute(
             &format!("DELETE FROM session_logs WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         let purged = tx
             .execute(
-                "DELETE FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-                params![cutoff],
+                &format!("DELETE FROM sessions WHERE id IN ({expired})"),
+                params![cutoff, now],
             )
             .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -784,6 +876,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    /// Whoever writes a record may have read it before the home got its token.
+    #[test]
+    fn an_old_copy_of_a_home_does_not_overwrite_its_token() {
+        let (_dir, store) = store();
+        let old = SessionRecord {
+            id: "h1".into(),
+            agent: "desk-env".into(),
+            ..Default::default()
+        };
+        store.upsert(&old).unwrap();
+        assert!(store.set_home_token("h1", "secret", "j-home").unwrap());
+        assert!(store
+            .set_home_used_at("h1", "2026-12-27T00:00:00.000Z")
+            .unwrap());
+        store.upsert(&old).unwrap();
+        let home = store.get("h1").unwrap().unwrap();
+        assert_eq!(home.home_token.as_deref(), Some("secret"));
+        assert_eq!(home.home_token_jti.as_deref(), Some("j-home"));
+        assert_eq!(
+            home.home_used_at.as_deref(),
+            Some("2026-12-27T00:00:00.000Z")
+        );
+        // And the other way: these change nothing else, also not a deleted row.
+        let mut newer = home.clone();
+        newer.error = Some("newer".into());
+        newer.token_jti = Some("j-owner".into());
+        store.upsert(&newer).unwrap();
+        store.set_home_token("h1", "second", "j-second").unwrap();
+        let home = store.get("h1").unwrap().unwrap();
+        assert_eq!(home.token_jti.as_deref(), Some("j-owner"));
+        assert_eq!(home.error.as_deref(), Some("newer"));
+        assert_eq!(home.home_token.as_deref(), Some("second"));
+        store.tombstone("h1", "2026-12-27T00:00:00.000Z").unwrap();
+        assert!(!store.set_home_token("h1", "late", "j-late").unwrap());
     }
 
     #[test]
@@ -1271,5 +1399,31 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// A record this runtime cannot read still holds its token.
+    #[test]
+    fn held_home_tokens_are_read_from_every_live_row_or_not_at_all() {
+        let (_dir, store) = store();
+        for id in ["h1", "h2", "gone", "plain"] {
+            let record = SessionRecord {
+                id: id.into(),
+                ..Default::default()
+            };
+            store.upsert(&record).unwrap();
+            if id != "plain" {
+                store.set_home_token(id, "secret", id).unwrap();
+            }
+        }
+        store.tombstone("gone", "2026-12-27T00:00:00.000Z").unwrap();
+        let set = |json: &str| {
+            let sql = format!("UPDATE sessions SET record_json = {json} WHERE id = 'h2'");
+            assert_eq!(store.lock().execute(&sql, []).unwrap(), 1);
+        };
+        set("json_set(record_json, '$.status', 'unknown-to-this-runtime')");
+        let held = store.held_home_tokens().unwrap();
+        assert_eq!(held, ["h1", "h2"].map(String::from).into());
+        set("'{'");
+        assert!(store.held_home_tokens().is_err());
     }
 }

@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::constant_time;
 
@@ -85,10 +84,42 @@ pub struct Token {
     /// for a session that manages other sessions ([`Token::manages_session`]).
     pub manages: Vec<String>,
     /// A home token's owner (the `delegateOf` claim): the owner id
-    /// ([`Token::owner_id`]) of the token whose `t3-env` home session holds
+    /// ([`Token::owner_id`]) of the token whose personal home session holds
     /// it. Such a token acts as that owner: it reaches what the owner
     /// reaches and what it creates belongs to the owner.
     pub delegate_of: Option<String>,
+    /// Tenants whose sessions a home token of the administrative owner
+    /// reaches beside its own: the runner's [`ADMIN_HOME_TENANTS_ENV`], set
+    /// when the token is validated. Empty for every other token.
+    pub home_tenants: Vec<String>,
+}
+
+/// `TENANT[;TENANT…]` ([`crate::session_origin::session_tenants`]): the
+/// tenants the administrator's personal homes reach. The administrative token
+/// reaches every session of the runner, other people's too, so its home gets
+/// only the ones listed here. Unset: what the home created itself.
+pub const ADMIN_HOME_TENANTS_ENV: &str = "RIG_ADMIN_HOME_TENANTS";
+
+/// Read [`ADMIN_HOME_TENANTS_ENV`].
+pub fn admin_home_tenants() -> Result<Vec<String>, RigError> {
+    parse_home_tenants(&rig_core::core::env::var(ADMIN_HOME_TENANTS_ENV).unwrap_or_default())
+}
+
+fn parse_home_tenants(raw: &str) -> Result<Vec<String>, RigError> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|tenant| !tenant.is_empty())
+        .map(|tenant| {
+            if crate::session_origin::valid_tenant(tenant) {
+                Ok(tenant.to_string())
+            } else {
+                Err(RigError::new(format!(
+                    "{ADMIN_HOME_TENANTS_ENV}: {tenant:?} is no tenant (operator, label:<label>, \
+                     trigger:<key>, jwt:<id> or token:<id>)"
+                )))
+            }
+        })
+        .collect()
 }
 
 /// The owner id of the administrative token ([`Token::owner_id`]).
@@ -132,6 +163,18 @@ pub fn owned_by(session: &crate::session::SessionRecord, owner: &str) -> bool {
                 || session.handed_to.iter().any(|h| h == id)
         }
     }
+}
+
+/// Whether `session` acts for one of `tenants`.
+fn of_tenants(session: &crate::session::SessionRecord, tenants: &[String]) -> bool {
+    !tenants.is_empty()
+        && crate::session_origin::session_tenants(
+            session.token_jti.as_deref(),
+            session.creator_token.as_deref(),
+            session.trigger_key.as_deref(),
+        )
+        .iter()
+        .any(|tenant| tenants.contains(tenant))
 }
 
 /// The private half of a token's bag key (an age X25519 identity). It comes
@@ -198,7 +241,7 @@ impl Token {
 
     /// Who this token acts for: its `delegateOf` for a home token, else the
     /// JWT's `jti`, the opaque token's id, or [`ADMIN_OWNER`]. `None` for a
-    /// session-bound token, which owns nothing. A `t3-env` home is named
+    /// session-bound token, which owns nothing. A personal home is named
     /// after it, and lane A's home mapping compares it: a home token of `H`'s
     /// owner counts as `H`'s owner.
     pub fn owner_id(&self) -> Option<String> {
@@ -210,6 +253,21 @@ impl Token {
         }
         if self.session_id.is_some() {
             return None;
+        }
+        self.jti.clone().or_else(|| self.opaque_id.clone())
+    }
+
+    /// This token itself, as the creator of an ACP session: the JWT's `jti`,
+    /// the opaque token's id, or [`ADMIN_OWNER`]. Unlike [`Self::owner_id`], a
+    /// home token is not its owner here, so a client in a home that opens a
+    /// session its owner started elsewhere is not that session's creator.
+    /// `None` for a session-bound token, which creates nothing.
+    pub fn creator_id(&self) -> Option<String> {
+        if self.session_id.is_some() {
+            return None;
+        }
+        if self.is_administrative() {
+            return Some(ADMIN_OWNER.to_string());
         }
         self.jti.clone().or_else(|| self.opaque_id.clone())
     }
@@ -231,7 +289,10 @@ impl Token {
     ///   ([`SessionRecord::token_jti`]);
     /// - any other token bound to none (a connect link, a runner login)
     ///   reaches the sessions it created ([`SessionRecord::creator_token`])
-    ///   and the ones handed to it ([`SessionRecord::handed_to`]).
+    ///   and the ones handed to it ([`SessionRecord::handed_to`]);
+    /// - a home token reaches what its owner reaches, but no home. One of the
+    ///   administrative owner reaches what it created and the sessions of
+    ///   the tenants the runner lists ([`ADMIN_HOME_TENANTS_ENV`]).
     ///
     /// [`SessionRecord::token_jti`]: crate::session::SessionRecord::token_jti
     /// [`SessionRecord::creator_token`]: crate::session::SessionRecord::creator_token
@@ -243,12 +304,17 @@ impl Token {
         if let Some(bound) = &self.session_id {
             return *bound == session.id;
         }
-        // A home token reaches what its owner reaches, except that the
-        // administrative owner's lends it nothing of the whole runner: it
-        // owns what it creates, as any JWT does.
         if let Some(owner) = &self.delegate_of {
+            // A process inside a home holds this token: entering a home with
+            // it would loop.
+            if session.home_token_jti.is_some() {
+                return false;
+            }
             if OwnerKind::of(owner) != OwnerKind::Admin {
                 return owned_by(session, owner);
+            }
+            if of_tenants(session, &self.home_tenants) {
+                return true;
             }
         }
         match (&self.jti, &self.opaque_id) {
@@ -272,13 +338,7 @@ impl Token {
         if self.manages.is_empty() || self.session_id.is_some() {
             return false;
         }
-        crate::session_origin::session_tenants(
-            session.token_jti.as_deref(),
-            session.creator_token.as_deref(),
-            session.trigger_key.as_deref(),
-        )
-        .iter()
-        .any(|tenant| self.manages.contains(tenant))
+        of_tenants(session, &self.manages)
     }
 
     /// Who this token creates sessions for, as a persistent workdir claim
@@ -365,6 +425,9 @@ pub struct MintedToken {
 struct Entry {
     record: Token,
     one_time: bool,
+    /// It speaks for a durable token or a JWT ([`TokenStore::mint_grant`]), and
+    /// so ends with it.
+    granted: bool,
 }
 
 /// Every credential the runtime issues, plus the administrative token.
@@ -385,6 +448,8 @@ pub struct TokenStore {
     default_ttl_ms: i64,
     /// JWT tokens and their bags, once the runner identity is known.
     jwt: Option<crate::token_bags::TokenBags>,
+    /// What the administrator's homes reach ([`ADMIN_HOME_TENANTS_ENV`]).
+    admin_home_tenants: Vec<String>,
 }
 
 impl TokenStore {
@@ -404,7 +469,14 @@ impl TokenStore {
             global: global.into(),
             default_ttl_ms,
             jwt: None,
+            admin_home_tenants: Vec::new(),
         }
+    }
+
+    /// The tenants the administrator's homes reach ([`ADMIN_HOME_TENANTS_ENV`]).
+    pub fn with_admin_home_tenants(mut self, tenants: Vec<String>) -> Self {
+        self.admin_home_tenants = tenants;
+        self
     }
 
     /// Accept and mint JWT tokens (see [`crate::token_bags`]).
@@ -513,18 +585,7 @@ impl TokenStore {
     /// it (`rig on laptop`), for listing and revoking.
     pub fn mint_durable(&self, spec: TokenSpec, label: &str) -> Result<MintedToken, RigError> {
         let token = random_token();
-        let record = Token {
-            session_id: spec.session_id,
-            scopes: spec.scopes,
-            expires_at: if spec.ttl_ms == 0 {
-                0
-            } else {
-                now_millis() + spec.ttl_ms
-            },
-            opaque_id: Some(token_id(&token)),
-            manages: Vec::new(),
-            ..Token::default()
-        };
+        let record = new_token_record(&spec, &token);
         let id = durable_id(&token);
         let mut durable = self.durable.lock().expect("token store");
         durable.insert(
@@ -656,7 +717,7 @@ impl TokenStore {
             return Ok(());
         };
         let bytes = serde_json::to_vec_pretty(durable).expect("json");
-        write_private(path, &bytes)
+        rig_core::core::atomic::write_private(path, &bytes)
             .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
     }
 
@@ -667,8 +728,9 @@ impl TokenStore {
     /// An in-memory secret that carries `grant` as it is (session, scopes,
     /// expiry, `jti`, `agents`, the opaque id and, when the grant has one,
     /// the bag key), for a channel that speaks for the grant's holder: the SSH
-    /// server's `rig-api` subsystem. It lives in this process only. Revoke it
-    /// with [`Self::revoke`] when the channel ends.
+    /// server's `rig-api` subsystem. It lives in this process only, and validates
+    /// while the holder's own token does. Revoke it with [`Self::revoke`] when
+    /// the channel ends.
     pub fn mint_grant(&self, grant: &Token) -> MintedToken {
         let token = random_token();
         let record = grant.clone();
@@ -677,6 +739,7 @@ impl TokenStore {
             Entry {
                 record: record.clone(),
                 one_time: false,
+                granted: true,
             },
         );
         MintedToken { token, record }
@@ -686,23 +749,13 @@ impl TokenStore {
     /// is measured from now.
     pub fn mint(&self, spec: TokenSpec) -> MintedToken {
         let token = random_token();
-        let record = Token {
-            session_id: spec.session_id,
-            scopes: spec.scopes,
-            expires_at: if spec.ttl_ms == 0 {
-                0
-            } else {
-                now_millis() + spec.ttl_ms
-            },
-            opaque_id: Some(token_id(&token)),
-            manages: Vec::new(),
-            ..Token::default()
-        };
+        let record = new_token_record(&spec, &token);
         self.entries.lock().expect("token store").insert(
             token.clone(),
             Entry {
                 record: record.clone(),
                 one_time: spec.one_time,
+                granted: false,
             },
         );
         MintedToken { token, record }
@@ -734,13 +787,15 @@ impl TokenStore {
             return Some(Token::administrative());
         }
         if crate::jwt::looks_like_jwt(presented) {
-            let token = self.jwt.as_ref()?.validate(presented)?;
-            // A JWT owner's revocation reaches a home token through its
-            // parent chain; an opaque owner's only through this check.
-            if let Some(OwnerKind::Opaque(id)) = token.delegate_of.as_deref().map(OwnerKind::of) {
-                if !self.opaque_live(id) {
-                    return None;
+            let mut token = self.jwt.as_ref()?.validate(presented)?;
+            match token.delegate_of.as_deref().map(OwnerKind::of) {
+                // A JWT owner's revocation reaches a home token through its
+                // parent chain; an opaque owner's only through this check.
+                Some(OwnerKind::Opaque(id)) if !self.opaque_live(id) => return None,
+                Some(OwnerKind::Admin) => {
+                    token.home_tenants.clone_from(&self.admin_home_tenants);
                 }
+                _ => {}
             }
             return Some(token);
         }
@@ -756,7 +811,15 @@ impl TokenStore {
             entries.remove(presented);
             return None;
         }
-        Some(entry.record.clone())
+        let (token, granted) = (entry.record.clone(), entry.granted);
+        drop(entries);
+        if granted {
+            let jwt_live = |jti: &String| self.jwt.as_ref().is_some_and(|jwt| jwt.is_live(jti));
+            let live = token.jti.as_ref().is_none_or(jwt_live)
+                && (token.opaque_id.as_deref()).is_none_or(|id| self.opaque_live(id));
+            return live.then_some(token);
+        }
+        Some(token)
     }
 
     /// Whether the durable opaque token with id `id` still exists and has not
@@ -895,30 +958,14 @@ impl DurableEntry {
 /// SHA-256 of a token secret, hex: the key durable tokens and JWT records are
 /// stored under.
 pub fn durable_id(secret: &str) -> String {
-    hex::encode(Sha256::digest(secret.as_bytes()))
+    rig_core::core::digest::sha256_hex(secret.as_bytes())
 }
 
 /// A token's id as listings show it and `DELETE /v1/tokens/{id}` takes it:
 /// the first 16 hex characters of the SHA-256 of the secret. A holder computes
 /// it without asking the runner (`rig runner rm`).
 pub fn token_id(secret: &str) -> String {
-    durable_id(secret)[..16].to_string()
-}
-
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let partial = path.with_extension("partial");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&partial, path)
+    rig_core::core::digest::token_id(secret)
 }
 
 /// The OAuth device authorization grant (RFC 8628), on top of this store: a
@@ -1108,6 +1155,23 @@ fn random_token() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
+}
+
+/// The record a newly minted opaque token is stored under: its spec's session
+/// and scopes, expiry from its TTL, and the id derived from its secret.
+fn new_token_record(spec: &TokenSpec, token: &str) -> Token {
+    Token {
+        session_id: spec.session_id.clone(),
+        scopes: spec.scopes.clone(),
+        expires_at: if spec.ttl_ms == 0 {
+            0
+        } else {
+            now_millis() + spec.ttl_ms
+        },
+        opaque_id: Some(token_id(token)),
+        manages: Vec::new(),
+        ..Token::default()
+    }
 }
 
 #[cfg(test)]
@@ -1431,7 +1495,9 @@ mod tests {
         let grant = restarted.mint_grant(&over_ssh);
         assert_eq!(grant.record.opaque_id.as_deref(), Some(id.as_str()));
         assert_eq!(restarted.durable_tokens()[0].0, id);
+        assert!(restarted.validate(&grant.token).is_some());
         assert_eq!(restarted.revoke_durable(&id).unwrap(), Some(id));
+        assert!(restarted.validate(&grant.token).is_none());
     }
 
     #[test]

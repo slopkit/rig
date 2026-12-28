@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::schemas::WorkdirSpec;
 use crate::session_fs::SessionFs;
+use rig_core::session_wire::{SessionWork, WorkdirSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -73,19 +73,6 @@ impl SessionStatus {
     }
 }
 
-/// Initial work included in a create request.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionWork {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    /// Context contribution for this turn, deep-merged into the session's
-    /// persisted `context.json` before the harness runs. A trigger returns
-    /// `{ prompt, contextOverrides? }`; these overrides become this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<Value>,
-}
-
 /// An in-flight work service turn the runtime replays idempotently after a
 /// restart. The idempotency key makes a re-delivery an exact replay, and the
 /// service derives the same submission id from it, so `read()` re-attaches to
@@ -130,12 +117,21 @@ pub struct AppliedSandbox {
 pub struct SessionLifecycle {
     pub idle_timeout_ms: u64,
     pub recycle_after_ms: u64,
+    /// Delete the session, with no tombstone, this long after its last turn
+    /// (`lifecycle.retentionMs`, [`crate::lifecycle::expires_at`]). `0`, and a
+    /// record written before the field, leave it to the runtime's settings.
+    #[serde(default, skip_serializing_if = "no_retention")]
+    pub retention_ms: u64,
     #[serde(default)]
     pub keep_paths: Vec<String>,
     /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
-    /// home is the user's workspace, such as `t3-env`'s.
+    /// home is the user's workspace (a personal home, [`crate::homes`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub persistent_home: bool,
+}
+
+fn no_retention(ms: &u64) -> bool {
+    *ms == 0
 }
 
 /// How an ACP client picks a session's agent: the `model` config option.
@@ -156,6 +152,12 @@ pub struct AcpBinding {
     /// The client's `cwd`. An unbound session has no filesystem to keep it in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guest_workdir: Option<String>,
+    /// The token whose `session/new` created this session
+    /// ([`crate::tokens::Token::creator_id`]). Its `session/close` stops the
+    /// session; any other client's only detaches that client. `None` for a
+    /// session no ACP client created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// A session as returned by the API and persisted. Unknown fields round-trip
@@ -214,7 +216,7 @@ pub struct SessionRecord {
     /// ([`crate::session_origin::session_tenants`]). Not a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_key: Option<String>,
-    /// A `t3-env` home session's home token: the JWT its exec and shell
+    /// A personal home's home token: the JWT its exec and shell
     /// entries get as `RIG_RUNTIME_TOKEN`. Like `env`, never serialized; the
     /// store keeps it sealed to the runner key (`homeTokenSealed`).
     #[serde(skip_serializing)]
@@ -225,6 +227,11 @@ pub struct SessionRecord {
     /// session itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_token_jti: Option<String>,
+    /// When a client was last connected to this personal home. Its declared
+    /// service runs for a while after that
+    /// ([`crate::homes::HomeService::stop_unused_after_ms`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -310,6 +317,25 @@ impl SessionRecord {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
         self.trigger_key = spec.trigger_key.clone();
+    }
+
+    /// Take from `stored`, the row a create replaces, what no backend knows and
+    /// what may have changed while the create ran: the ACP model selection, who
+    /// holds the turn, the tokens of a personal home that starts over, and the
+    /// token that owns the session with its bag: one that replaced it takes the
+    /// session over, a home under another name, and a request may have resealed
+    /// the bag.
+    pub fn keep_from(&mut self, stored: SessionRecord) {
+        self.acp = stored.acp;
+        self.handed_to = stored.handed_to;
+        self.home_token = stored.home_token;
+        self.home_token_jti = stored.home_token_jti;
+        self.home_used_at = stored.home_used_at;
+        if stored.token_jti.is_some() {
+            self.name = stored.name;
+            self.token_jti = stored.token_jti;
+            self.bag = stored.bag;
+        }
     }
 
     /// The record as a caller that only manages the session sees it
@@ -435,6 +461,40 @@ pub struct HomeSeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The administrator's grants name a home by its token's id, so a home that
+    /// starts over on a new image must come back with the same token.
+    #[test]
+    fn a_create_keeps_the_tokens_of_the_home_it_replaces() {
+        let stored = SessionRecord {
+            name: Some("desk-new".into()),
+            token_jti: Some("j-owner".into()),
+            bag: BTreeMap::from([("KEY".to_string(), "resealed".to_string())]),
+            home_token: Some("secret".into()),
+            home_token_jti: Some("j-home".into()),
+            home_used_at: Some("2026-12-27T00:00:00.000Z".into()),
+            ..Default::default()
+        };
+        let mut created = SessionRecord {
+            token_jti: Some("j-owner".into()),
+            ..Default::default()
+        };
+        created.keep_from(stored.clone());
+        assert_eq!(created.home_token, stored.home_token);
+        assert_eq!(created.home_token_jti, stored.home_token_jti);
+        assert_eq!(created.home_used_at, stored.home_used_at);
+        assert_eq!(created.bag, stored.bag);
+        // Another token took the home over while it started.
+        let mut old = SessionRecord {
+            name: Some("desk-old".into()),
+            token_jti: Some("j-replaced".into()),
+            ..Default::default()
+        };
+        old.keep_from(stored.clone());
+        assert_eq!(old.name, stored.name);
+        assert_eq!(old.token_jti, stored.token_jti);
+        assert_eq!(old.bag, stored.bag);
+    }
 
     /// What a backend's create does before the session's first start, whose
     /// layer secrets resolve for the record's tenants.
@@ -579,6 +639,7 @@ mod tests {
                 selectable: true,
                 inner_model: Some("deepseek-v4".into()),
                 guest_workdir: Some("/home/dev/project".into()),
+                created_by: Some("admin".into()),
             }),
             ..Default::default()
         };
@@ -606,6 +667,7 @@ mod tests {
             lifecycle: Some(SessionLifecycle {
                 idle_timeout_ms: 900000,
                 recycle_after_ms: 82800000,
+                retention_ms: 0,
                 keep_paths: vec!["~/.local/share/opencode".into()],
                 persistent_home: false,
             }),
@@ -617,5 +679,27 @@ mod tests {
         assert_eq!(json["lifecycle"]["keepPaths"][0], "~/.local/share/opencode");
         let back: SessionRecord = serde_json::from_value(json).unwrap();
         assert_eq!(back.lifecycle.unwrap().keep_paths.len(), 1);
+    }
+
+    #[test]
+    fn a_lifecycle_stored_before_retention_loads_and_writes_as_before() {
+        let old = serde_json::json!({
+            "id": "s1",
+            "status": "recycled",
+            "lifecycle": {"idleTimeoutMs": 900000, "recycleAfterMs": 82800000, "keepPaths": []},
+        });
+        let record: SessionRecord = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(record.lifecycle.as_ref().unwrap().retention_ms, 0);
+        assert_eq!(
+            serde_json::to_value(&record).unwrap()["lifecycle"],
+            old["lifecycle"]
+        );
+
+        let mut limited = record;
+        limited.lifecycle.as_mut().unwrap().retention_ms = 2592000000;
+        let json = serde_json::to_value(&limited).unwrap();
+        assert_eq!(json["lifecycle"]["retentionMs"], 2592000000u64);
+        let back: SessionRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.lifecycle, limited.lifecycle);
     }
 }

@@ -37,11 +37,11 @@ pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -
 /// Pure selection of sessions due for a lifecycle transition at `now`.
 ///
 /// `stopped_archive_after_ms` is runtime-wide (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`):
-/// an editor's `session/close` stops a session, and nothing else would ever
+/// an editor's `session/close` stops the session it created, and nothing else would ever
 /// move it on. Once archived it takes the session's own recycle timer.
 ///
-/// A timer of `0` never fires: `t3-env` declares `idleTimeoutMs = 0` and
-/// `recycleAfterMs = 0` so the T3 server it runs between logins is never
+/// A timer of `0` never fires: a personal home declares `idleTimeoutMs = 0` and
+/// `recycleAfterMs = 0` so a server it runs between logins is never
 /// parked under it.
 pub fn due_actions(
     records: &[SessionRecord],
@@ -96,6 +96,35 @@ pub fn due_actions(
     actions
 }
 
+/// When a session's own `lifecycle.retentionMs` ends; `None` without one.
+///
+/// It counts from the last turn (or the create or resume, if no turn settled
+/// after it), not from `stoppedAt` or `recycledAt`: those come later, and a
+/// repeated stop moves them. A resume restarts the count.
+pub fn expires_at(record: &SessionRecord) -> Option<DateTime<Utc>> {
+    let retention = record.lifecycle.as_ref()?.retention_ms;
+    if retention == 0 {
+        return None;
+    }
+    let last = record
+        .last_active_at
+        .as_deref()
+        .and_then(parse_time)
+        .or_else(|| parse_time(&record.created_at))?;
+    last.checked_add_signed(Duration::try_milliseconds(saturating_millis(retention))?)
+}
+
+/// Whether `record` is past its own limit at `now`. A `running`, `idle` or
+/// `suspended` session can only go once nothing of it runs, which the caller
+/// checks (a crash whose recovery failed leaves one `running` for good). One
+/// that is unbound or still being created never had a turn.
+pub fn is_expired(record: &SessionRecord, now: DateTime<Utc>) -> bool {
+    !matches!(
+        record.status,
+        SessionStatus::Unbound | SessionStatus::Creating
+    ) && expires_at(record).is_some_and(|at| at <= now)
+}
+
 /// Age an unanchored session from its `created_at`, not from `now`: a legacy
 /// idle record with a missing or unparseable anchor must still age out. Only
 /// when `created_at` itself is unusable do we fall back to `now`.
@@ -134,6 +163,7 @@ mod tests {
             lifecycle: Some(SessionLifecycle {
                 idle_timeout_ms: 900000,
                 recycle_after_ms: 82800000,
+                retention_ms: 0,
                 keep_paths: vec![],
                 persistent_home: false,
             }),
@@ -307,7 +337,7 @@ mod tests {
         );
     }
 
-    /// `0` is "never" for both timers: a `t3-env` home keeps its T3 server.
+    /// `0` is "never" for both timers: a personal home keeps its servers.
     #[test]
     fn a_zero_timer_never_fires() {
         let mut idle = record(SessionStatus::Idle, Some("2026-01-01T00:00:00.000Z"), None);
@@ -324,5 +354,39 @@ mod tests {
         }
         let much_later = parse_time("2027-01-01T00:00:00.000Z").unwrap();
         assert!(due_actions(&[idle, archived], much_later, 1, 1, HOUR).is_empty());
+    }
+
+    /// The limit counts from the last turn: neither a late `stopped_at` nor
+    /// the archive and recycle marks move it.
+    #[test]
+    fn retention_counts_from_the_last_turn() {
+        let last = "2026-10-05T00:00:00.000Z";
+        let end = parse_time("2026-11-04T00:00:00.000Z").unwrap();
+        let mut record = record(
+            SessionStatus::Recycled,
+            Some(last),
+            Some("2026-10-05T00:01:00.000Z"),
+        );
+        record.stopped_at = Some("2026-10-20T00:00:00.000Z".into());
+        record.recycled_at = Some("2026-10-20T01:00:00.000Z".into());
+        assert_eq!(expires_at(&record), None, "off unless the agent sets it");
+        assert!(!is_expired(&record, end));
+
+        record.lifecycle.as_mut().unwrap().retention_ms = 30 * 24 * HOUR;
+        assert_eq!(expires_at(&record), Some(end));
+        assert!(is_expired(&record, end));
+        assert!(!is_expired(&record, end - Duration::milliseconds(1)));
+
+        record.last_active_at = None;
+        record.created_at = last.into();
+        assert_eq!(expires_at(&record), Some(end), "falls back to the create");
+
+        for status in [SessionStatus::Creating, SessionStatus::Unbound] {
+            record.status = status;
+            assert!(!is_expired(&record, end));
+        }
+
+        record.lifecycle.as_mut().unwrap().retention_ms = u64::MAX;
+        assert_eq!(expires_at(&record), None, "past any date is never");
     }
 }

@@ -46,7 +46,7 @@ in
   # Agent environments: rig build + rig shell / attach — not devenv profiles.
   packages = [
     pkgs.git
-    pkgs.nodejs_22
+    pkgs.nodejs_26
     bun
     pkgs.direnv
   ]

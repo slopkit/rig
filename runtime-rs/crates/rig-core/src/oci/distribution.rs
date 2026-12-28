@@ -599,7 +599,7 @@ impl Registry {
             file.write_all(&chunk)
                 .map_err(|e| RigError::new(format!("cannot write {}: {e}", partial.display())))?;
         }
-        let got = format!("sha256:{}", hex::encode(hasher.finalize()));
+        let got = crate::core::digest::sha256_finalize(hasher);
         if got != digest {
             let _ = fs::remove_file(&partial);
             return Err(RigError::new(format!("blob {digest} downloaded as {got}")));

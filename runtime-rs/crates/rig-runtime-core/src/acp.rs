@@ -108,12 +108,59 @@ struct Inner {
     work_replayed: HashSet<String>,
     /// The turn currently running for a session, used to stamp `_meta.turnId`
     /// on every update it produces.
-    active_turns: HashMap<String, String>,
+    active_turns: HashMap<String, ActiveTurn>,
+    /// Every session's turn starts and ends, for a client that follows many
+    /// sessions ([`AcpBridge::turn_events`]).
+    turn_events: broadcast::Sender<TurnEvent>,
     /// When each session's running model request went out, as far as its
     /// updates show (see [`precedes_model_request`]).
     request_started: HashMap<String, String>,
     logs: SessionLogStore,
     store: Option<crate::store::SessionStore>,
+}
+
+struct ActiveTurn {
+    id: String,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+/// A turn started (`stop_reason` is `None`) or ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEvent {
+    pub session_id: String,
+    pub turn_id: String,
+    pub stop_reason: Option<String>,
+}
+
+/// The key that marks a [`TurnEvent`] among a session's live updates: it goes
+/// out in order with them, is not an ACP update and is never stored.
+const TURN_EVENT_KEY: &str = "rigTurn";
+
+/// The turn event a live update stands for, if it is one.
+pub fn turn_event(session_id: &str, update: &Value) -> Option<TurnEvent> {
+    let event = update.get(TURN_EVENT_KEY)?;
+    Some(TurnEvent {
+        session_id: session_id.to_string(),
+        turn_id: event.get("turnId")?.as_str()?.to_string(),
+        stop_reason: event
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+impl Inner {
+    fn announce(&self, session_id: &str, turn_id: &str, stop_reason: Option<&str>) {
+        if let Some(sender) = self.subscribers.get(session_id) {
+            let _ = sender
+                .send(json!({TURN_EVENT_KEY: {"turnId": turn_id, "stopReason": stop_reason}}));
+        }
+        let _ = self.turn_events.send(TurnEvent {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+            stop_reason: stop_reason.map(str::to_string),
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -131,6 +178,7 @@ impl AcpBridge {
                 subscribers: HashMap::new(),
                 work_replayed: HashSet::new(),
                 active_turns: HashMap::new(),
+                turn_events: broadcast::channel(4096).0,
                 request_started: HashMap::new(),
                 logs,
                 store: None,
@@ -187,8 +235,8 @@ impl AcpBridge {
                 // the only record of this session.
                 inner.loaded.insert(session_id.to_string());
             }
-            if let Some(turn_id) = inner.active_turns.get(session_id).cloned() {
-                stamp_turn(&mut update, &turn_id);
+            if let Some(turn_id) = inner.active_turns.get(session_id).map(|turn| &turn.id) {
+                stamp_turn(&mut update, turn_id);
             }
             let item = AcpUpdate {
                 session_id: session_id.to_string(),
@@ -254,28 +302,42 @@ impl AcpBridge {
         }
     }
 
-    /// Mark the turn currently running for `session_id`. `push_update` stamps
-    /// every subsequent update with its id until [`Self::clear_active_turn`].
-    pub fn set_active_turn(&self, session_id: &str, turn_id: Option<&str>) {
+    /// Mark the turn now running for `session_id`. `push_update` stamps every
+    /// subsequent update with its id until [`Self::end_turn`]. Returns the
+    /// signal [`Self::cancel_turn`] raises.
+    pub fn begin_turn(&self, session_id: &str, turn_id: &str) -> Arc<tokio::sync::Notify> {
+        let cancel = Arc::new(tokio::sync::Notify::new());
         let mut inner = self.inner.lock().expect("acp bridge");
-        match turn_id {
-            Some(turn_id) => {
-                inner
-                    .active_turns
-                    .insert(session_id.to_string(), turn_id.to_string());
-            }
-            None => {
-                inner.active_turns.remove(session_id);
-            }
+        inner.active_turns.insert(
+            session_id.to_string(),
+            ActiveTurn {
+                id: turn_id.to_string(),
+                cancel: cancel.clone(),
+            },
+        );
+        inner.announce(session_id, turn_id, None);
+        cancel
+    }
+
+    /// The turn running for `session_id` ended with `stop_reason`. No-op when
+    /// none runs.
+    pub fn end_turn(&self, session_id: &str, stop_reason: &str) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        if let Some(turn) = inner.active_turns.remove(session_id) {
+            inner.announce(session_id, &turn.id, Some(stop_reason));
         }
     }
 
-    pub fn clear_active_turn(&self, session_id: &str) {
-        self.inner
-            .lock()
-            .expect("acp bridge")
-            .active_turns
-            .remove(session_id);
+    /// Stop `turn_id`, whoever started it. Returns whether it was running.
+    pub fn cancel_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        let inner = self.inner.lock().expect("acp bridge");
+        match inner.active_turns.get(session_id) {
+            Some(turn) if turn.id == turn_id => {
+                turn.cancel.notify_one();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The turn currently running for `session_id`, if any.
@@ -285,7 +347,16 @@ impl AcpBridge {
             .expect("acp bridge")
             .active_turns
             .get(session_id)
-            .cloned()
+            .map(|turn| turn.id.clone())
+    }
+
+    /// Every session's turn starts and ends from now on.
+    pub fn turn_events(&self) -> broadcast::Receiver<TurnEvent> {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .turn_events
+            .subscribe()
     }
 
     pub fn drain_updates(&self, session_id: &str) -> Vec<AcpUpdate> {
@@ -734,11 +805,11 @@ mod tests {
     fn active_turn_stamps_every_update() {
         let logs = SessionLogStore::new(1024);
         let bridge = AcpBridge::new(logs);
-        bridge.set_active_turn("s1", Some("turn-1"));
+        bridge.begin_turn("s1", "turn-1");
         assert_eq!(bridge.active_turn("s1").as_deref(), Some("turn-1"));
         bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk"}));
         bridge.push_update("s1", json!({"sessionUpdate": "agent_thought_chunk"}));
-        bridge.clear_active_turn("s1");
+        bridge.end_turn("s1", "end_turn");
         bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk"}));
 
         let history = bridge.transcript("s1");
@@ -746,6 +817,40 @@ mod tests {
         assert_eq!(update_turn_id(&history[1].update), Some("turn-1"));
         assert_eq!(update_turn_id(&history[2].update), None);
         assert!(bridge.active_turn("s1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_turn_announces_its_start_and_end_around_its_updates() {
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        let mut session = bridge.subscribe("s1");
+        let mut all = bridge.turn_events();
+        let cancel = bridge.begin_turn("s1", "t1");
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk"}));
+        assert!(!bridge.cancel_turn("s1", "t0"), "another turn's id");
+        assert!(bridge.cancel_turn("s1", "t1"));
+        cancel.notified().await;
+        bridge.end_turn("s1", "cancelled");
+        bridge.end_turn("s1", "end_turn");
+
+        let started = TurnEvent {
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            stop_reason: None,
+        };
+        let ended = TurnEvent {
+            stop_reason: Some("cancelled".into()),
+            ..started.clone()
+        };
+        let first = session.try_recv().expect("start");
+        assert_eq!(turn_event("s1", &first), Some(started.clone()));
+        let update = session.try_recv().expect("update");
+        assert_eq!(turn_event("s1", &update), None);
+        let last = session.try_recv().expect("end");
+        assert_eq!(turn_event("s1", &last), Some(ended.clone()));
+        assert!(session.try_recv().is_err(), "a turn ends once");
+        assert_eq!(all.try_recv().expect("start"), started);
+        assert_eq!(all.try_recv().expect("end"), ended);
+        assert_eq!(bridge.transcript("s1").len(), 1, "events are not stored");
     }
 
     #[test]

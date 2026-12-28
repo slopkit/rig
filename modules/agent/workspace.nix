@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ lib, ... }:
 { self, rig, nixpkgs, ... }@args:
 let
   root = if builtins.isAttrs self && self ? outPath then self.outPath else self;
@@ -131,7 +131,7 @@ let
       })
     layerModules;
   catalogAgents = lib.mapAttrs
-    (name: module:
+    (_name: module:
       (engineFor "x86_64-linux").eval {
         inherit layerModules layerDirs;
         agentModules = [ module ];

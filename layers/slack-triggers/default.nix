@@ -1,5 +1,5 @@
 # Slack trigger provider — webhook ingress (HMAC v0 signing).
-{ lib, ... }:
+{ ... }:
 {
     description = "Slack webhook trigger provider: HMAC v0 auth, event kinds, /webhooks/slack route.";
 

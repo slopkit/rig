@@ -465,8 +465,8 @@ fn owner_key(data: &Path, home_dir: &Path, workdir: &Path) -> Option<String> {
     relative_key(data, owner)
 }
 
-/// The persistent workdir (`workdirs/<name>`) `workdir` is or lies in. A T3
-/// thread on a project below its home's `~/workdir` works inside the home's
+/// The persistent workdir (`workdirs/<name>`) `workdir` is or lies in. A session
+/// on a project below its owner's `~/workdir` works inside that home's
 /// persistent workdir, so it shares the uid that workdir has.
 fn shared_workdir(data: &Path, workdir: &Path) -> Option<PathBuf> {
     let root = data.join("workdirs");
@@ -477,7 +477,7 @@ fn shared_workdir(data: &Path, workdir: &Path) -> Option<PathBuf> {
 }
 
 /// The dir of the session `H` whose tree `workdir` is inside, when that is
-/// another session than the one at `home_dir` (a T3 thread's home mapping,
+/// another session than the one at `home_dir` (a home mapping,
 /// `sessions/<H>/home/<rel>`).
 fn mapped_owner(data: &Path, home_dir: &Path, workdir: &Path) -> Option<PathBuf> {
     let session_dir = home_dir.parent()?;
@@ -544,21 +544,9 @@ fn read_uid_map(path: &Path) -> Result<BTreeMap<String, u32>, RigError> {
 }
 
 fn write_uid_map(path: &Path, map: &BTreeMap<String, u32>) -> Result<(), RigError> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     let err = |e: std::io::Error| RigError::new(format!("{}: {e}", path.display()));
-    let tmp = path.with_extension("json.tmp");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(err)?;
     let body = serde_json::to_vec_pretty(map).map_err(|e| RigError::new(e.to_string()))?;
-    file.write_all(&body).map_err(err)?;
-    file.sync_all().map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    rig_core::core::atomic::write_private(path, body).map_err(err)
 }
 
 fn allocate_identity(
@@ -790,7 +778,7 @@ fn is_dir(stat: &libc::stat) -> bool {
 /// time with `O_NOFOLLOW`: a symlink anywhere below `base` fails the walk
 /// (`ENOTDIR`) except as the last component, which is then the link itself.
 /// `base` (the data dir) is the runtime's and resolved normally.
-fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
     let rest = target.strip_prefix(base).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the data dir")
     })?;
@@ -841,37 +829,6 @@ fn chown_entry(base: &Path, path: &Path, identity: Identity) -> std::io::Result<
     chown_fd(&fd, &stat, identity)
 }
 
-/// The names in the directory `dir` (not `.` and `..`).
-fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
-    // SAFETY: dup of an open descriptor; fdopendir takes the copy and
-    // closedir closes it; readdir's entries are read before the next call.
-    unsafe {
-        let copy = libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
-        if copy < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let stream = libc::fdopendir(copy);
-        if stream.is_null() {
-            let e = std::io::Error::last_os_error();
-            libc::close(copy);
-            return Err(e);
-        }
-        let mut names = Vec::new();
-        loop {
-            let entry = libc::readdir(stream);
-            if entry.is_null() {
-                break;
-            }
-            let name = CStr::from_ptr((*entry).d_name.as_ptr());
-            if name != c"." && name != c".." {
-                names.push(name.to_owned());
-            }
-        }
-        libc::closedir(stream);
-        Ok(names)
-    }
-}
-
 /// Chown every entry under `root` that the identity does not own yet. Works on
 /// descriptors only: each entry is opened `O_PATH | O_NOFOLLOW` relative to its
 /// parent's descriptor, checked, and chowned through that descriptor, and a
@@ -905,7 +862,7 @@ fn chown_tree_within(
     }
     let device = stat.st_dev;
     let dir = open_at(Some(&top), c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
-    let names = list_dir(&dir)?;
+    let names = crate::beneath::list_dir_names(&dir)?;
     let mut stack: Vec<(OwnedFd, Vec<CString>)> = vec![(dir, names)];
     let mut too_deep = false;
     while let Some((dir, names)) = stack.last_mut() {
@@ -934,7 +891,7 @@ fn chown_tree_within(
             continue;
         }
         let sub = open_at(Some(&entry), c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
-        let names = list_dir(&sub)?;
+        let names = crate::beneath::list_dir_names(&sub)?;
         stack.push((sub, names));
     }
     if too_deep {
@@ -947,7 +904,7 @@ fn chown_tree_within(
 }
 
 /// [`grant_traverse`] for a runtime-owned directory sessions bind read-only
-/// (the T3 server cache): a no-op unless the runtime is root.
+/// (a personal home's artifacts): a no-op unless the runtime is root.
 pub fn grant_search(data_dir: &Path, target: &Path) -> Result<(), RigError> {
     if !runtime_is_root() {
         return Ok(());
@@ -1027,12 +984,44 @@ impl Holder {
             && (self.ns.net_ino == 0 || ns_inode(self.ns.pid, "net") == Some(self.ns.net_ino))
     }
 
-    fn end(mut self) {
+    /// Ends the hold. The namespace lasts until its last process has exited.
+    fn end(mut self) -> NsRef {
         drop(self.link.take());
         drop(self.lifeline.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.ns
     }
+}
+
+/// How long the processes left in a session's namespace have to exit once its
+/// hold ends: a service may still finish its work.
+const END_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `ns.pid` is still the init of that namespace, and no zombie (whose
+/// IPC namespace is gone).
+fn init_alive(ns: &NsRef) -> bool {
+    ns_inode(ns.pid, "user") == Some(ns.user_ino)
+        && ns_inode(ns.pid, "pid") == Some(ns.pid_ino)
+        && ns_inode(ns.pid, "ipc") == Some(ns.ipc_ino)
+}
+
+/// End `holder` and, after `grace`, SIGKILL its namespace's init. The kernel
+/// then kills every process in it, also one that ignores SIGTERM and the end
+/// of its stdin. The hold does the same ([`reap_namespace`]) for a runtime
+/// that exits; this does not depend on a process the session could kill.
+fn end_within(holder: Holder, grace: std::time::Duration) {
+    let ns = holder.end();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + grace;
+        while init_alive(&ns) {
+            if std::time::Instant::now() >= deadline {
+                crate::session_processes::sigkill(ns.pid);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
 }
 
 fn holders() -> &'static Mutex<HashMap<String, Holder>> {
@@ -1141,6 +1130,9 @@ pub fn holder_argv(
         // startup reopens a closed standard fd on /dev/null or aborts.
         "--dev".into(),
         "/dev".into(),
+        // Only the namespace's own processes, for `reap_namespace`.
+        "--proc".into(),
+        "/proc".into(),
         "--ro-bind".into(),
         exe,
         "/rig-hold".into(),
@@ -1332,7 +1324,7 @@ pub fn session_namespace(
             return Ok(Some(holder.ns));
         }
         if let Some(stale) = holders.remove(session_id) {
-            stale.end();
+            end_within(stale, END_GRACE);
         }
     }
     match spawn_holder(session_id, &helper, bwrap, identity) {
@@ -1374,8 +1366,14 @@ pub fn session_net_owner(session_id: &str) -> Option<(NetRef, Option<Identity>)>
         })
 }
 
-/// End the session's namespace: every process still in it is killed.
+/// End the session's namespace: every process still in it after a grace
+/// period is killed.
 pub fn stop_session_namespace(session_id: &str) {
+    stop_session_namespace_within(session_id, END_GRACE);
+}
+
+/// [`stop_session_namespace`] with a grace period of its own.
+pub fn stop_session_namespace_within(session_id: &str, grace: std::time::Duration) {
     // The next start grants them again (`session_net::grant_session_rules`).
     crate::session_net::forget_session_rules(session_id);
     let holder = holders()
@@ -1383,7 +1381,7 @@ pub fn stop_session_namespace(session_id: &str) {
         .expect("session holders")
         .remove(session_id);
     if let Some(holder) = holder {
-        holder.end();
+        end_within(holder, grace);
     }
 }
 
@@ -1444,7 +1442,13 @@ pub fn helper_main() {
         return;
     }
     let code = match args.get(2).map(String::as_str) {
-        Some("hold") => hold(),
+        // A grace period in milliseconds is for tests.
+        Some("hold") => hold(
+            args.get(3)
+                .and_then(|ms| ms.parse().ok())
+                .map_or(END_GRACE, std::time::Duration::from_millis),
+        ),
+        Some(crate::homes::views::HOLD_MODE) => crate::homes::views::hold_userns(),
         Some("net-exec") => match net_exec(&args[3..]) {
             Ok(never) => match never {},
             Err(message) => {
@@ -1508,7 +1512,7 @@ pub fn scrub_process_env(keep: impl Fn(&str) -> bool) {
 
 /// Hold the namespace until the runtime closes stdin. Not dumpable, so the
 /// session cannot open its `/proc` entries.
-fn hold() -> i32 {
+fn hold(grace: std::time::Duration) -> i32 {
     // SAFETY: plain prctl with constant arguments.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -1524,12 +1528,71 @@ fn hold() -> i32 {
     let mut stdin = std::io::stdin();
     loop {
         match stdin.read(&mut sink) {
-            Ok(0) => return 0,
+            Ok(0) => break,
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return 0,
+            Err(_) => break,
         }
     }
+    reap_namespace(grace);
+    0
+}
+
+/// Wait up to `grace` for the processes the namespace's init has adopted, then
+/// SIGKILL all that is left. Runs in the hold, so also when the runtime
+/// crashed. An adopted process is one whose starter is gone, such as a service
+/// that was told to stop. Everything else (a shell, an attached terminal) is
+/// not waited for: the init exits once it has no child, which ends them too.
+fn reap_namespace(grace: std::time::Duration) {
+    // `kill(-1)` is every process of the caller's PID namespace but its init
+    // and the caller, so this must never run on the host's. The hold is the
+    // first child of its namespace's init, PID 2; on a host that is a kernel
+    // thread.
+    // SAFETY: plain syscalls.
+    if unsafe { libc::getpid() != 2 || libc::getppid() != 1 } {
+        return;
+    }
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        // First, so that a service told to stop just before has been adopted.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if !init_has_adopted() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: a plain syscall; see above for its reach.
+            unsafe { libc::kill(-1, libc::SIGKILL) };
+            return;
+        }
+    }
+}
+
+/// Whether PID 1 of this PID namespace has a child other than the caller.
+fn init_has_adopted() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            return false;
+        };
+        pid != std::process::id()
+            && std::fs::read(entry.path().join("stat"))
+                .is_ok_and(|stat| stat_parent(&stat) == Some(1))
+    })
+}
+
+/// The parent PID in `/proc/<pid>/stat`: the second field after the command,
+/// which stands in parentheses and may hold any byte.
+fn stat_parent(stat: &[u8]) -> Option<u32> {
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 enum Never {}
@@ -2039,7 +2102,7 @@ mod tests {
         )
     }
 
-    /// A T3 thread on its home's worktree runs as the home's user, so
+    /// A session on its owner's home runs as the home's user, so
     /// nothing in the home changes owner.
     #[test]
     fn a_workdir_in_another_sessions_home_takes_that_sessions_uid() {
@@ -2193,6 +2256,13 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_is_read_past_any_command_name() {
+        assert_eq!(stat_parent(b"7 (sleep) S 1 7 7 0"), Some(1));
+        assert_eq!(stat_parent(b"7 (a) S 9 (\xff) S 12 7 7 0"), Some(12));
+        assert_eq!(stat_parent(b"7 sleep"), None);
+    }
+
+    #[test]
     fn the_holder_binds_only_the_runtime_binary_when_it_is_static() {
         let dir = tempfile::tempdir().unwrap();
         // A minimal static ELF64 header: no program headers, so no PT_INTERP.
@@ -2216,7 +2286,7 @@ mod tests {
         );
         assert!(!joined.contains("/nix/store"), "{joined}");
         assert!(joined.ends_with(&format!(
-            "--dev /dev --ro-bind {} /rig-hold /rig-hold __rig-sandbox hold",
+            "--dev /dev --proc /proc --ro-bind {} /rig-hold /rig-hold __rig-sandbox hold",
             exe.display()
         )));
         let own = holder_argv("/proc/self/exe", "/bin/bwrap", &exe, None, true).join(" ");

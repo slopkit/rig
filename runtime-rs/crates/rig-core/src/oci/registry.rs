@@ -24,8 +24,8 @@ use crate::oci::distribution::{OciRef, Registry, Sent};
 use crate::oci::image::{BlobStore, ImageConfig};
 use crate::oci::import::{install, nar_dir, unpack_layer};
 use crate::oci::manifest::{
-    layer_store_path_info, Descriptor, ImageIndex, ImageManifest, Platform, AGENT_ARTIFACT_TYPE,
-    INDEX_MEDIA_TYPE, LAYER_ARTIFACT_TYPE,
+    layer_store_path_info, parse_json, Descriptor, ImageIndex, ImageManifest, Platform,
+    AGENT_ARTIFACT_TYPE, INDEX_MEDIA_TYPE, LAYER_ARTIFACT_TYPE,
 };
 use crate::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
 use crate::registry::pull::{realized_if_present, PullResult, RealizedImage};
@@ -80,14 +80,8 @@ impl MountIndex {
 
     /// Best effort: a lost index only costs uploads.
     fn save(&self) {
-        if let Some(dir) = self.path.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
         if let Ok(bytes) = serde_json::to_vec(&self.blobs) {
-            let tmp = self.path.with_extension("json.tmp");
-            if fs::write(&tmp, bytes).is_ok() {
-                let _ = fs::rename(tmp, &self.path);
-            }
+            let _ = crate::core::atomic::write(&self.path, bytes);
         }
     }
 }
@@ -270,7 +264,7 @@ fn push_layout_into(
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut entry, &mut bytes)
                 .map_err(|e| RigError::new(format!("unreadable index.json: {e}")))?;
-            index = Some(parse(&bytes, "index.json")?);
+            index = Some(parse_json(&bytes, "index.json")?);
         } else if let Some(hex) = name.strip_prefix("blobs/sha256/") {
             if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(RigError::new(format!("unexpected archive entry {name}")));
@@ -304,7 +298,7 @@ fn push_layout_into(
         .ok_or_else(|| RigError::new(format!("{} lacks its manifest blob", file.display())))?;
     let manifest_bytes =
         fs::read(manifest_path).map_err(|e| RigError::new(format!("unreadable manifest: {e}")))?;
-    let manifest: ImageManifest = parse(&manifest_bytes, "the manifest")?;
+    let manifest: ImageManifest = parse_json(&manifest_bytes, "the manifest")?;
     let mut sources = BTreeMap::new();
     for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
         let path = blobs.get(&descriptor.digest).ok_or_else(|| {
@@ -421,7 +415,7 @@ fn pull_into(
             return Err(RigError::new(format!("{reference} does not exist")));
         };
         let (manifest_bytes, card) = if media_type == INDEX_MEDIA_TYPE || is_index(&bytes) {
-            let index: ImageIndex = parse(&bytes, "the image index")?;
+            let index: ImageIndex = parse_json(&bytes, "the image index")?;
             let descriptor = rig_manifest_for(&index, system).ok_or_else(|| {
                 RigError::new(format!(
                     "{reference} has no rig image for {system} (it has {})",
@@ -439,7 +433,7 @@ fn pull_into(
                 })?
                 .1;
             let card = match index.annotations.get(ANNOTATION_CARD) {
-                Some(digest) => Some(parse::<ArtifactCard>(
+                Some(digest) => Some(parse_json::<ArtifactCard>(
                     &registry.get_blob_bytes(digest).await?,
                     "the card",
                 )?),
@@ -449,7 +443,7 @@ fn pull_into(
         } else {
             (bytes, None)
         };
-        let manifest: ImageManifest = parse(&manifest_bytes, "the image manifest")?;
+        let manifest: ImageManifest = parse_json(&manifest_bytes, "the image manifest")?;
         if manifest.artifact_type.as_deref() == Some(crate::oci::overlay::OVERLAY_ARTIFACT_TYPE) {
             return Err(RigError::new(format!(
                 "{reference} {}: continue it with `rig run {reference}`, which decrypts it on your machine",
@@ -469,7 +463,7 @@ fn pull_into(
     let manifest_digest = manifest.descriptor().digest;
     // A pin names the index or this manifest; `get_manifest` already
     // checked the bytes it fetched against it.
-    let config: ImageConfig = parse(
+    let config: ImageConfig = parse_json(
         &crate::core::async_rt::block_on(registry.get_blob_bytes(&manifest.config.digest))?,
         "the image config",
     )?;
@@ -541,17 +535,14 @@ fn pull_into(
         .into_iter()
         .map(|(_, info)| info.store_path)
         .collect();
+    // An OCI registry is nobody's to vouch for: its paths never evict.
+    crate::registry::store_trust::StoreTarget::chroot(dest_store)
+        .claim_untrusted(copied.iter().map(String::as_str), "oci")?;
     install(
         staging,
         &crate::oci::import::manifest_infos(&manifest),
         &format!("local?root={}", dest_store.display()),
         &copied,
-    )?;
-    // An OCI registry is nobody's to vouch for: its paths never evict.
-    crate::registry::store_trust::StoreTarget::chroot(dest_store).record(
-        copied.iter().map(String::as_str),
-        crate::registry::store_trust::PathSource::Untrusted,
-        "oci",
     )?;
 
     let mut card = card.unwrap_or_else(|| ArtifactCard {
@@ -676,10 +667,6 @@ fn is_index(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
         .is_some_and(|v| v.get("manifests").is_some())
-}
-
-fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, RigError> {
-    serde_json::from_slice(bytes).map_err(|e| RigError::new(format!("{what} is invalid: {e}")))
 }
 
 #[cfg(test)]
