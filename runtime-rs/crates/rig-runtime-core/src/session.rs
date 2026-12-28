@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::session_fs::SessionFs;
-use rig_core::session_wire::{SessionWork, WorkdirSpec};
+use rig_core::session_wire::{
+    AcpBinding, AppliedSandbox, PendingTurn, SessionLifecycle, SessionWork, WorkdirSpec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -71,93 +73,6 @@ impl SessionStatus {
     pub fn is_resumable(self) -> bool {
         matches!(self, Self::Idle | Self::Archived | Self::Stopped)
     }
-}
-
-/// An in-flight work service turn the runtime replays idempotently after a
-/// restart. The idempotency key makes a re-delivery an exact replay, and the
-/// service derives the same submission id from it, so `read()` re-attaches to
-/// the original submission instead of dispatching a duplicate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingTurn {
-    /// Stable idempotency key for this turn; replayed verbatim on resume.
-    pub key: String,
-    /// The exact work replayed on resume (same prompt + context).
-    pub work: SessionWork,
-    /// Opaque receipt the work service streamed early, when seen.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<Value>,
-    /// The turn ran and its prompt is in the transcript, so a re-delivery
-    /// does not record it again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub started: bool,
-    /// The work service's `cursor` of the last update the transcript holds; a
-    /// re-delivery sends it as `after`. It is saved at most once a second
-    /// while the turn streams, and exactly when the turn breaks off, so after
-    /// a crash the transcript can repeat at most that last second.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<Value>,
-}
-
-/// Applied sandbox policy summary attached to a session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppliedSandbox {
-    pub mode: String,
-    pub backend: String,
-    pub policy_path: Option<String>,
-    pub policy: Value,
-    pub gaps: Vec<String>,
-}
-
-/// Resolved lifecycle policy for one session, read from the agent
-/// `runtime.json` at create and frozen onto the record.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionLifecycle {
-    pub idle_timeout_ms: u64,
-    pub recycle_after_ms: u64,
-    /// Delete the session, with no tombstone, this long after its last turn
-    /// (`lifecycle.retentionMs`, [`crate::lifecycle::expires_at`]). `0`, and a
-    /// record written before the field, leave it to the runtime's settings.
-    #[serde(default, skip_serializing_if = "no_retention")]
-    pub retention_ms: u64,
-    #[serde(default)]
-    pub keep_paths: Vec<String>,
-    /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
-    /// home is the user's workspace (a personal home, [`crate::homes`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub persistent_home: bool,
-}
-
-fn no_retention(ms: &u64) -> bool {
-    *ms == 0
-}
-
-/// How an ACP client picks a session's agent: the `model` config option.
-///
-/// A session created over ACP without an agent offers the runner's agents as
-/// models, and each harness model as `<agent> · <model>`. The bound agent is
-/// [`SessionRecord::agent`]; this keeps what ACP needs besides it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AcpBinding {
-    /// Created without an agent, so the `model` option offers the whole
-    /// catalog. A session created with an agent offers only that agent.
-    pub selectable: bool,
-    /// The harness model picked with `<agent> · <model>`, forwarded to the
-    /// harness whenever its ACP service (re)starts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inner_model: Option<String>,
-    /// The client's `cwd`. An unbound session has no filesystem to keep it in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guest_workdir: Option<String>,
-    /// The token whose `session/new` created this session
-    /// ([`crate::tokens::Token::creator_id`]). Its `session/close` stops the
-    /// session; any other client's only detaches that client. `None` for a
-    /// session no ACP client created.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub created_by: Option<String>,
 }
 
 /// A session as returned by the API and persisted. Unknown fields round-trip

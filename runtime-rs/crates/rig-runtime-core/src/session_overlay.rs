@@ -215,7 +215,7 @@ impl SessionRegistry {
                 return Err(err);
             }
         };
-        let pending: Option<crate::session::PendingTurn> = record
+        let pending: Option<rig_core::session_wire::PendingTurn> = record
             .pending_turn
             .clone()
             .and_then(|turn| serde_json::from_value(turn).ok());
