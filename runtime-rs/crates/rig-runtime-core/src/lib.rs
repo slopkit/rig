@@ -278,6 +278,15 @@ pub(crate) mod test_support {
         (dir, registry, fake)
     }
 
+    /// Give the registry a bridge of its own: the shared one's store is swapped
+    /// by every other test that opens a registry.
+    pub(crate) fn own_bridge(registry: &mut Arc<SessionRegistry>) {
+        let registry = Arc::get_mut(registry).expect("sole owner");
+        registry.bridge =
+            crate::acp::AcpBridge::new(crate::session_logs::SessionLogStore::new(1024));
+        registry.bridge.set_store(registry.db.clone());
+    }
+
     /// A settled session on backend `backend`, named `review-mr-42`.
     pub(crate) fn live_session(
         registry: &SessionRegistry,

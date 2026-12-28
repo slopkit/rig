@@ -100,6 +100,8 @@ pub struct AcpUpdate {
 }
 
 struct Inner {
+    /// Updates waiting for the JSON-RPC answer that hands them out
+    /// ([`AcpBridge::drain_updates`]).
     pending: HashMap<String, Vec<AcpUpdate>>,
     history: HashMap<String, Vec<AcpUpdate>>,
     /// Sessions whose stored transcript has been pulled into `history`.
@@ -122,6 +124,8 @@ struct Inner {
 struct ActiveTurn {
     id: String,
     cancel: Arc<tokio::sync::Notify>,
+    /// Whether its updates wait in `pending` for the caller.
+    buffered: bool,
 }
 
 /// A turn started (`stop_reason` is `None`) or ended.
@@ -252,11 +256,17 @@ impl AcpBridge {
                 &item.update,
                 inner.request_started.get(session_id).unwrap_or(&item.at),
             );
-            inner
-                .pending
-                .entry(session_id.to_string())
-                .or_default()
-                .push(item.clone());
+            if inner
+                .active_turns
+                .get(session_id)
+                .is_none_or(|turn| turn.buffered)
+            {
+                inner
+                    .pending
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .push(item.clone());
+            }
             // A session that has not been read yet will read this update back
             // from the store when a client attaches, so it is not kept here as
             // well. An attached session keeps appending, so its next snapshot
@@ -313,10 +323,21 @@ impl AcpBridge {
             ActiveTurn {
                 id: turn_id.to_string(),
                 cancel: cancel.clone(),
+                buffered: true,
             },
         );
         inner.announce(session_id, turn_id, None);
         cancel
+    }
+
+    /// Nobody drains the turn now running for `session_id`, so its updates go
+    /// to the store and the subscribers only. Kept in `pending`, they would
+    /// stay in memory until the session is deleted.
+    pub fn stop_buffering(&self, session_id: &str) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        if let Some(turn) = inner.active_turns.get_mut(session_id) {
+            turn.buffered = false;
+        }
     }
 
     /// The turn running for `session_id` ended with `stop_reason`. No-op when
@@ -384,6 +405,19 @@ impl AcpBridge {
         inner.active_turns.remove(session_id);
         inner.request_started.remove(session_id);
         inner.work_replayed.remove(session_id);
+    }
+
+    /// Free what a parked session holds in memory. Unlike [`Self::clear`] it
+    /// keeps the subscribers, so an attached client still follows the session
+    /// once it resumes, and the mark that its first prompt is recorded. The
+    /// transcript goes only when the store can give it back.
+    pub fn release(&self, session_id: &str) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        inner.pending.remove(session_id);
+        if inner.store.is_some() {
+            inner.history.remove(session_id);
+            inner.loaded.remove(session_id);
+        }
     }
 
     pub fn subscribe(&self, session_id: &str) -> broadcast::Receiver<Value> {
@@ -799,6 +833,69 @@ mod tests {
         assert_eq!(bridge.drain_updates("s1").len(), 1);
         assert_eq!(bridge.drain_updates("s1").len(), 0);
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn a_released_session_keeps_its_clients_and_records_its_first_prompt_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SessionStore::open(dir.path()).unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store);
+        let mut session =
+            SessionRecord::new("s1".into(), None, "a".into(), "nix".into(), "t".into());
+        session.work = Some(rig_core::session_wire::SessionWork {
+            prompt: Some("first".into()),
+            context: None,
+        });
+        replay_session_work(&bridge, &session);
+        let (mut client, before) = bridge.subscribe_with_snapshot("s1");
+        assert_eq!(before.len(), 2, "the prompt and the ready line");
+
+        bridge.release("s1");
+        {
+            let inner = bridge.inner.lock().unwrap();
+            assert!(!inner.pending.contains_key("s1"));
+            assert!(!inner.history.contains_key("s1"));
+        }
+
+        replay_session_work(&bridge, &session);
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "back"}}));
+        let live = client.try_recv().expect("the client still follows");
+        assert_eq!(live["content"]["text"], "back");
+        let texts: Vec<Value> = bridge
+            .transcript("s1")
+            .into_iter()
+            .map(|update| update.update["content"]["text"].clone())
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!((&texts[0], &texts[2]), (&json!("first"), &json!("back")));
+    }
+
+    #[test]
+    fn a_background_turn_leaves_an_undrained_answer_alone() {
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        let answer = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "answer"}});
+        bridge.begin_turn("s1", "prompt");
+        bridge.push_update("s1", answer);
+        bridge.end_turn("s1", "end_turn");
+        // The next turn is admitted before the prompt's caller has drained.
+        bridge.begin_turn("s1", "webhook");
+        bridge.stop_buffering("s1");
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_thought_chunk"}));
+        bridge.end_turn("s1", "end_turn");
+
+        let drained = bridge.drain_updates("s1");
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].update["content"]["text"], "answer");
+    }
+
+    #[test]
+    fn a_release_without_a_store_keeps_the_only_transcript() {
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk"}));
+        bridge.release("s1");
+        assert_eq!(bridge.transcript("s1").len(), 1);
+        assert!(bridge.drain_updates("s1").is_empty());
     }
 
     #[test]
