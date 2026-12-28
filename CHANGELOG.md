@@ -86,6 +86,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `rig publish` sends its usage events in the background, all in one request and their metrics in a second, while it writes the catalog. Before, it sent one image's after another's and waited up to a second for each, so a publish of 66 images spent 66 seconds on them. When the publish is done first, the events get up to one second more.
 - `rig publish` asks the store far less. A card on the store names its image's store path and is written after the upload, so nothing in that image's closure is checked again: publishing agency's 11 roles went from about 1,200 checks to 52. What is left is checked and uploaded eight files at a time.
 - **Breaking:** `rig publish` takes its source directory as `--path DIR`, not as a second argument, because it now takes several images.
 - `layers.node` puts Node 26 on PATH instead of nixpkgs' default (24). The memory `ask` service, the T3 session view and the cinetic kit run on 26 too, the version Flue already used.

@@ -7,9 +7,10 @@
 use std::time::Duration;
 
 use serde_json::json;
-use slopkit_analytics::{create_analytics, AnalyticsOptions, EventCall};
+use slopkit_analytics::{create_analytics, Analytics, AnalyticsOptions, EventCall};
+use tokio::task::JoinHandle;
 
-use crate::core::async_rt::block_on;
+use crate::core::async_rt::{block_on, spawn};
 
 use super::config;
 use super::event::{metrics_from_event, AnalyticsEvent, MetricPoint as RigMetricPoint};
@@ -81,29 +82,69 @@ pub fn metric_points(event: &AnalyticsEvent) -> Vec<slopkit_analytics::MetricPoi
         .collect()
 }
 
-/// Total time the CLI will spend on one event's telemetry. Bounded so a slow
+/// Total time the CLI will wait for telemetry at one point of a command. Bounded so a slow
 /// or unreachable collector can never delay the command's output or exit code.
 pub const TELEMETRY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Best-effort dispatch of one event under a single, shared time budget. Every
 /// failure is swallowed.
 pub fn record_and_dispatch(event: &AnalyticsEvent) {
-    let options = resolve_options();
+    let analytics = queue_events(resolve_options(), std::slice::from_ref(event));
+    block_on(async {
+        let _ = tokio::time::timeout(TELEMETRY_TIMEOUT, analytics.flush()).await;
+    });
+}
+
+/// A client with the events, and the metrics that go with them, in its queue.
+fn queue_events(options: DispatchOptions, events: &[AnalyticsEvent]) -> Analytics {
     let analytics = create_analytics(AnalyticsOptions {
         host: options.host,
         write_key: Some(options.write_key),
         flush_interval_ms: None,
-        // TELEMETRY_TIMEOUT below bounds the whole flush.
+        // The SDK's own limit per request; callers bound the whole flush.
         timeout_ms: None,
     });
-    analytics.events_track(event_call(event));
-    let points = metric_points(event);
-    if !points.is_empty() {
-        analytics.metrics_record_many(&points);
+    for event in events {
+        analytics.events_track(event_call(event));
+        analytics.metrics_record_many(&metric_points(event));
     }
-    block_on(async {
-        let _ = tokio::time::timeout(TELEMETRY_TIMEOUT, analytics.flush()).await;
-    });
+    analytics
+}
+
+/// Events on their way to the collector while the command works on.
+#[must_use = "events still on their way are lost when the process exits"]
+pub struct Dispatch(Option<JoinHandle<()>>);
+
+impl Dispatch {
+    /// Nothing to send.
+    pub fn none() -> Self {
+        Dispatch(None)
+    }
+
+    /// Call last, right before the command exits: returns at once when the
+    /// events are out, and gives them [`TELEMETRY_TIMEOUT`] otherwise.
+    pub fn finish(self) {
+        if let Some(send) = self.0 {
+            block_on(async {
+                let _ = tokio::time::timeout(TELEMETRY_TIMEOUT, send).await;
+            });
+        }
+    }
+}
+
+/// Send events in the background, together: one request for the events and one
+/// for their metrics, however many there are. Failures are swallowed.
+pub fn dispatch_in_background(events: Vec<AnalyticsEvent>) -> Dispatch {
+    send_in_background(resolve_options(), events)
+}
+
+fn send_in_background(options: DispatchOptions, events: Vec<AnalyticsEvent>) -> Dispatch {
+    if events.is_empty() {
+        return Dispatch::none();
+    }
+    Dispatch(Some(spawn(async move {
+        let _ = queue_events(options, &events).flush().await;
+    })))
 }
 
 #[cfg(test)]
@@ -152,6 +193,71 @@ mod tests {
         );
         assert!(call.anonymous_id.is_some());
         assert!(call.message_id.is_some());
+    }
+
+    /// A collector that answers every request after `delay` and hands back the
+    /// request lines it saw.
+    fn collector(delay: Duration) -> (DispatchOptions, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = DispatchOptions {
+            host: format!("http://{}", listener.local_addr().unwrap()),
+            write_key: "sk_test".into(),
+        };
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_lowercase();
+                    let done = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        head.lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .is_some_and(|length| body.len() >= length.parse().unwrap())
+                    });
+                    if done || read == 0 {
+                        break;
+                    }
+                }
+                std::thread::sleep(delay);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                if seen
+                    .send(String::from_utf8_lossy(&request).into_owned())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        (options, requests)
+    }
+
+    #[test]
+    fn background_events_share_two_requests() {
+        let (options, requests) = collector(Duration::ZERO);
+        send_in_background(options, vec![sample_event(); 20]).finish();
+        let events = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let metrics = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(events.starts_with("POST /v1/batch "));
+        assert_eq!(events.matches("cli.command.completed").count(), 20);
+        assert!(metrics.starts_with("POST /v1/metrics "));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_slow_collector_does_not_hold_up_the_command() {
+        let (options, _requests) = collector(Duration::from_secs(30));
+        let started = std::time::Instant::now();
+        let dispatch = send_in_background(options, vec![sample_event()]);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        dispatch.finish();
+        assert!(started.elapsed() < TELEMETRY_TIMEOUT + Duration::from_secs(2));
     }
 
     #[test]
