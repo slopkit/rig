@@ -165,12 +165,44 @@ impl SessionRegistry {
         })
     }
 
+    /// The reaper's pass, every minute: [`Self::gc_pass`] when the last store
+    /// part is [`STORE_GC_INTERVAL`] old, and otherwise everything but the
+    /// store part, which copies every session's Nix database under the store
+    /// lock. A store part skipped because the lock was busy stays due.
+    pub fn gc_tick(
+        &self,
+        grace: std::time::Duration,
+        retention: std::time::Duration,
+    ) -> crate::gc::GcReport {
+        let last = *self.store_gc_at.lock().expect("store gc time");
+        if last.is_none_or(|at| at.elapsed() >= STORE_GC_INTERVAL) {
+            self.gc_pass(grace, retention)
+        } else {
+            self.gc_pass_parts(grace, retention, None, |_| None)
+        }
+    }
+
     /// [`Self::gc_pass`] with the store-closure resolver injected, so tests can
     /// exercise the reference set without a real Nix store.
     pub(crate) fn gc_pass_with<F>(
         &self,
         grace: std::time::Duration,
         retention: std::time::Duration,
+        closure_of: F,
+    ) -> crate::gc::GcReport
+    where
+        F: Fn(&HashSet<String>) -> Option<HashSet<String>>,
+    {
+        self.gc_pass_parts(grace, retention, Some(STORE_LOCK_WAIT), closure_of)
+    }
+
+    /// One pass. `store_wait` is how long its store part waits for the store
+    /// lock; `None` leaves that part out.
+    fn gc_pass_parts<F>(
+        &self,
+        grace: std::time::Duration,
+        retention: std::time::Duration,
+        store_wait: Option<std::time::Duration>,
         closure_of: F,
     ) -> crate::gc::GcReport
     where
@@ -263,21 +295,26 @@ impl SessionRegistry {
         // Never queue behind a reader: a queued writer stalls every new reader
         // (tokio's lock is fair), so one slow pull would stall every create.
         // Try for a while, then skip the store part of this pass.
-        let deadline = std::time::Instant::now() + STORE_LOCK_WAIT;
+        let started = std::time::Instant::now();
         let store_guard = loop {
+            let Some(wait) = store_wait else {
+                break None;
+            };
             if let Ok(guard) = crate::gc::store_lock().try_write() {
                 break Some(guard);
             }
-            if std::time::Instant::now() >= deadline {
+            if started.elapsed() >= wait {
                 break None;
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
         match store_guard {
+            None if store_wait.is_none() => {}
             None => runtime_log(
                 "gc: store GC skipped: a pull or import held the store too long; the next pass tries again",
             ),
             Some(_store) => {
+                *self.store_gc_at.lock().expect("store gc time") = Some(std::time::Instant::now());
                 let (entries, registered) = store_entry_ages(&self.data_dir);
                 let stale: HashSet<String> =
                     stale_entries(&entries, now, grace).into_iter().collect();
@@ -787,6 +824,10 @@ fn session_pin_secs(record: &SessionRecord) -> i64 {
     .max()
     .unwrap_or(i64::MAX)
 }
+
+/// How often [`SessionRegistry::gc_tick`] does the store part of a pass.
+/// Garbage waits that much longer on disk, on top of the grace.
+const STORE_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// How long a GC pass waits for the store lock before it skips the store.
 const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2096,6 +2137,79 @@ mod tests {
 
         assert_eq!(reg.gc_pass(DAY, Duration::ZERO).expired, 1);
         assert_gone(dir.path(), &store, "limit-busy");
+    }
+
+    /// An empty shared store and one path in it that nothing names.
+    fn orphan_store_path(dir: &std::path::Path) -> PathBuf {
+        let db = dir.join("store/nix/var/nix/db/db.sqlite");
+        if !db.exists() {
+            nix_db(&db, &[]);
+        }
+        let orphan = dir.join("store/nix/store/orphan");
+        std::fs::create_dir_all(&orphan).unwrap();
+        orphan
+    }
+
+    #[test]
+    fn a_tick_soon_after_a_store_pass_leaves_only_the_store_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+
+        let orphan = orphan_store_path(dir.path());
+        assert_eq!(reg.gc_tick(Duration::ZERO, Duration::ZERO).store_paths, 1);
+        assert!(
+            !orphan.exists(),
+            "the first tick after start does the store"
+        );
+
+        orphan_store_path(dir.path());
+        aged(
+            dir.path(),
+            &store,
+            "tick-limit",
+            SessionStatus::Recycled,
+            30 * DAY,
+            true,
+        );
+        let recycled = record("tick-recycled", SessionStatus::Recycled, None, None);
+        store.upsert(&recycled).unwrap();
+        let overlay = dir.path().join("sessions/tick-recycled/nix");
+        std::fs::create_dir_all(overlay.join("upper")).unwrap();
+
+        let report = reg.gc_tick(Duration::ZERO, Duration::ZERO);
+
+        assert_eq!(report.store_paths, 0);
+        assert!(orphan.exists(), "a light pass deletes no store path");
+        assert_eq!((report.expired, report.recycled_nix), (1, 1));
+        assert_gone(dir.path(), &store, "tick-limit");
+        assert!(!overlay.exists(), "a recycled overlay goes on every tick");
+
+        // `POST /v1/gc` does the store whenever it is called.
+        assert_eq!(reg.gc_pass(Duration::ZERO, Duration::ZERO).store_paths, 1);
+        assert!(!orphan.exists());
+
+        orphan_store_path(dir.path());
+        *reg.store_gc_at.lock().unwrap() = std::time::Instant::now().checked_sub(STORE_GC_INTERVAL);
+        assert_eq!(reg.gc_tick(Duration::ZERO, Duration::ZERO).store_paths, 1);
+    }
+
+    #[test]
+    fn a_store_pass_the_lock_kept_out_runs_on_the_next_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let orphan = orphan_store_path(dir.path());
+
+        let install = store_lock().blocking_read();
+        let report = reg.gc_pass_parts(Duration::ZERO, Duration::ZERO, Some(Duration::ZERO), |r| {
+            Some(r.clone())
+        });
+        drop(install);
+        assert_eq!(report.store_paths, 0);
+        assert!(orphan.exists(), "an install held the store");
+
+        assert_eq!(reg.gc_tick(Duration::ZERO, Duration::ZERO).store_paths, 1);
+        assert!(!orphan.exists());
     }
 
     #[test]

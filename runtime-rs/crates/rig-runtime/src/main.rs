@@ -288,7 +288,7 @@ async fn serve(config: RuntimeConfig) {
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ =
-                    tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await;
+                    tokio::task::spawn_blocking(move || registry.gc_tick(grace, retention)).await;
             });
         }
     });
