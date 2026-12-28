@@ -94,10 +94,14 @@ impl CreateSessionRequest {
     }
 
     /// Store a typed workdir as the wire JSON value, or clear it.
+    ///
+    /// A `WorkdirSpec` is strings and numbers in a tagged enum, so it always
+    /// serializes to a JSON value; `expect` keeps that invariant explicit
+    /// instead of silently clearing the workdir if a future variant breaks it.
     pub fn set_workdir(&mut self, workdir: Option<WorkdirSpec>) {
-        // A `WorkdirSpec` is strings and numbers in a tagged enum, so it
-        // always serializes to a JSON value.
-        self.workdir = workdir.and_then(|spec| serde_json::to_value(spec).ok());
+        self.workdir = workdir.map(|spec| {
+            serde_json::to_value(spec).expect("a WorkdirSpec serializes to a JSON value")
+        });
     }
 }
 
