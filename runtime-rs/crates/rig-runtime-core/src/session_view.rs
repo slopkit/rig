@@ -199,6 +199,7 @@ mod tests {
             receipt: Some(json!({"submissionId": "sub_1"})),
             started: true,
             cursor: Some(json!({"batch": 7, "index": 2})),
+            spent_usd: None,
         });
         record.last_active_at = Some("2026-12-25T00:01:00.000Z".into());
         record.stopped_at = Some("2026-12-25T00:02:00.000Z".into());
@@ -250,6 +251,7 @@ mod tests {
             receipt: None,
             started: false,
             cursor: None,
+            spent_usd: None,
         });
         record.acp = Some(AcpBinding::default());
         record.workdir = Some(WorkdirSpec::Clone {

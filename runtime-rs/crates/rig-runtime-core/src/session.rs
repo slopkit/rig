@@ -463,6 +463,7 @@ mod tests {
                 receipt: Some(serde_json::json!({"submissionId": "sub_ik_1"})),
                 started: true,
                 cursor: Some(serde_json::json!({"batch": 7, "index": 2})),
+                spent_usd: None,
             }),
             ..Default::default()
         };

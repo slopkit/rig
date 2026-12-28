@@ -357,6 +357,9 @@ in this order:
 - A non-null `update` is a streamed ACP update.
 - A record carrying any of `ok`, `stopReason`, `output`, `code` is the settlement, even
   when it also carries `receipt`.
+- A record with none of those keys and a numeric `costUsd` is the run's cost so far, saved
+  on the pending turn and never recorded as an update (run cost limit, see the Flue
+  paragraph in [layers](../../architecture/layers.md)).
 - A record with none of those keys and a non-null `receipt` is the early receipt.
 - `{"update": null}` and `{"receipt": null}` carry nothing and are ignored.
 
