@@ -120,6 +120,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed the CI `mbx` settings to allow a 120 s request attempt and a 120 s upload stall budget, so a 62 MB compiler-cache blob uploaded while the runner is compiling is not aborted at 30 s and the rest of the job's uploads skipped as if the cache were down.
 - Changed `DELETE /v1/sessions/{id}`, when `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, to keep the transcript and a hidden record of the session (its id, name, agent and times) until the window ends, and changed `POST /v1/gc` to report `transcripts` when it purged some. Expiry of a recycled session keeps its transcript the same way. With the default `0` both behave as before.
 - Changed the slopkit runtime's deployment to keep deleted sessions' transcripts for 30 days, readable with the `RIG_TRANSCRIPT_TOKENS` group variable.
+- A session starts faster when another agent's image recorded the same store paths last: the pull writes who installed its paths in one transaction instead of one per path (418 paths: 9.3 s before, 0.05 s after on a developer machine's disk). A write that fails partway records none of them.
 
 ### Removed
 
