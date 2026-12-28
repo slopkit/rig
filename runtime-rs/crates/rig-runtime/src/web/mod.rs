@@ -36,12 +36,13 @@ use rig_core::core::avatar::{avatar_path, svg_avatar};
 use rig_core::core::html::esc;
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
 use rig_core::core::url::form_component;
+use rig_runtime_core::home_mounts::home_tail;
 use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
 use rig_runtime_core::web::{
     directory_size_bytes, format_size, format_uptime_now, list_start_agent_options, read_cookie,
-    session_rss_bytes, token_cookie_header, TOKEN_COOKIE,
+    sessions_rss_bytes, token_cookie_header, TOKEN_COOKIE,
 };
 
 use crate::reject::unauthorized;
@@ -269,16 +270,28 @@ async fn summary(
     } else {
         page_summary::summary_filter(params.get("filter").map(String::as_str))
     };
-    let views: Vec<SessionSummaryView> = state
-        .registry
-        .list_without_secrets()
-        .unwrap_or_default()
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|s| listed(s.status, true))
-        .filter(|s| cookie_reaches(&state, &headers, s))
-        .map(summary_view)
-        .collect();
+    let mut sessions = state.registry.list_without_secrets().unwrap_or_default();
+    sessions.retain(|s| {
+        let s = s.as_ref();
+        listed(s.status, true) && cookie_reaches(&state, &headers, s)
+    });
+    // Off the async workers: it walks every home and reads all of `/proc`.
+    let views = match tokio::task::spawn_blocking(move || {
+        summary_views(&sessions, std::path::Path::new("/proc"))
+    })
+    .await
+    {
+        Ok(views) => views,
+        Err(err) => {
+            return error_page(
+                &state,
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Session list failed",
+                &format!("The session list task failed: {err}."),
+            )
+        }
+    };
     // Awaited, not `block_on`: this handler already runs on a tokio worker, and
     // driving a second runtime from inside one panics the request.
     let catalog_agents = state
@@ -762,7 +775,23 @@ struct SessionSummaryView {
     can_stop: bool,
 }
 
-fn summary_view(session: &SessionRecord) -> SessionSummaryView {
+fn summary_views(
+    sessions: &[impl AsRef<SessionRecord>],
+    proc_root: &std::path::Path,
+) -> Vec<SessionSummaryView> {
+    // A visitor without a token lists nothing, and that needs no scan.
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let memory = sessions_rss_bytes(proc_root);
+    sessions
+        .iter()
+        .map(|session| summary_view(session.as_ref(), &memory))
+        .collect()
+}
+
+/// `memory` is [`sessions_rss_bytes`].
+fn summary_view(session: &SessionRecord, memory: &HashMap<String, u64>) -> SessionSummaryView {
     let home = session
         .fs
         .as_ref()
@@ -778,8 +807,8 @@ fn summary_view(session: &SessionRecord) -> SessionSummaryView {
     let memory = session
         .fs
         .as_ref()
-        .and_then(|fs| session_rss_bytes(&fs.home_dir, "/proc"))
-        .map(format_size)
+        .and_then(|fs| memory.get(&home_tail(&fs.home_dir)?))
+        .map(|bytes| format_size(*bytes))
         .unwrap_or_else(|| "—".into());
     SessionSummaryView {
         name: session.address().to_string(),
@@ -1725,7 +1754,49 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         session.status = SessionStatus::Failed;
         let view = detail_view(&session);
         assert!(view.can_stop);
-        assert!(summary_view(&session).can_stop);
+        assert!(summary_view(&session, &HashMap::new()).can_stop);
+    }
+
+    #[test]
+    fn the_summary_shows_each_sessions_memory_and_a_dash_without_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = |id: &str| {
+            let home = dir.path().join("data/sessions").join(id).join("home");
+            let mut session = SessionRecord::new(
+                id.into(),
+                None,
+                "echo".into(),
+                "nix".into(),
+                "2026-12-28T00:00:00Z".into(),
+            );
+            session.fs = Some(rig_runtime_core::session_fs::SessionFs {
+                workdir_host_path: String::new(),
+                home_dir: home.to_string_lossy().into_owned(),
+                guest_workdir: String::new(),
+                root_store_path: String::new(),
+                nix_upper: None,
+                nix_work: None,
+                nix_state: None,
+                nix_bin: None,
+                materialize_path: None,
+            });
+            session
+        };
+        let sessions = [session("aaaa"), session("bbbb")];
+        let proc = dir.path().join("proc");
+        std::fs::create_dir_all(proc.join("10")).unwrap();
+        std::fs::write(
+            proc.join("10/mountinfo"),
+            format!(
+                "1959 1958 0:38 /@{} /home/agent rw - btrfs /dev/dm-0 rw\n",
+                sessions[0].fs.as_ref().unwrap().home_dir
+            ),
+        )
+        .unwrap();
+        std::fs::write(proc.join("10/status"), "VmRSS:\t  2048 kB\n").unwrap();
+        let views = summary_views(&sessions, &proc);
+        assert_eq!(views[0].memory, "2.0 MiB");
+        assert_eq!(views[1].memory, "—");
     }
 
     #[test]

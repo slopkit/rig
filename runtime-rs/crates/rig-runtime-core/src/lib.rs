@@ -14,6 +14,7 @@ pub(crate) mod constant_time;
 pub mod dev_env;
 pub mod gc;
 pub mod harness_runner;
+pub mod home_mounts;
 pub mod homes;
 pub mod jwt;
 pub mod lifecycle;
