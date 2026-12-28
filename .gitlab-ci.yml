@@ -593,4 +593,4 @@ check:types:
   variables:
     NIX_CONFIG: "experimental-features = nix-command flakes"
   script:
-    - nix shell nixpkgs#bun nixpkgs#nodejs_24 -c sh -euc 'bun install --frozen-lockfile && bun run check'
+    - nix shell nixpkgs#bun nixpkgs#nodejs_26 -c sh -euc 'bun install --frozen-lockfile && bun run check'
