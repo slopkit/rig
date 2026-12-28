@@ -11,14 +11,14 @@ use crate::core::root::workspace_root;
 use crate::core::url::encode_path_segment;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve_flag};
-use crate::runtime::session::{CreateSession, RuntimeSession};
+use crate::runtime::session::RuntimeSession;
 use crate::runtime::supervisor;
 use rig_core::analytics::lifecycle::{self, RuntimeConnected};
 use rig_core::analytics::sanitize::sanitize_agent_ref;
 use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
-use rig_core::session_wire::{SessionWork, WorkdirSpec};
+use rig_core::session_wire::{CreateSessionRequest, SessionWork, WorkdirSpec};
 
 /// One row per session, matching `formatSessionRows` in the TypeScript CLI.
 pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
@@ -247,21 +247,22 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         Err(code) => return code,
     };
 
-    let body = CreateSession {
+    let mut body = CreateSessionRequest {
         name: args.name.map(str::to_string),
-        image: Some(args.agent.to_string()),
         agent: resolved.agent.clone(),
         backend: Some(args.backend.unwrap_or("nix").to_string()),
         work: args.prompt.map(|prompt| SessionWork {
             prompt: Some(prompt.to_string()),
             context: None,
         }),
-        workdir,
+        workdir: None,
         guest_workdir: None,
+        env: None,
         workspace: (resolved.source == SessionSource::Catalog)
             .then(|| root.to_string_lossy().into_owned()),
         pull: args.pull,
     };
+    body.set_workdir(workdir);
 
     // `runtime.connected` is emitted for the create request only, and only when
     // the agent reference survives sanitization (mirrors `sessionAnalyticsRef`).

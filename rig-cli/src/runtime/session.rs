@@ -57,32 +57,6 @@ impl RuntimeSession {
     }
 }
 
-/// Body for `POST /v1/sessions`.
-#[derive(Debug, Clone, Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CreateSession {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
-    pub agent: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub work: Option<SessionWork>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workdir: Option<WorkdirSpec>,
-    /// Guest path the workdir is bound onto inside the sandbox.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guest_workdir: Option<String>,
-    /// Workspace a catalog agent builds from; the CLI's project root.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<String>,
-    /// `missing`, `always` or `never`; absent lets the runtime pick per ref.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pull: Option<rig_core::registry::pull::PullPolicy>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,46 +103,5 @@ mod tests {
         assert_eq!(fs.home_dir, "/data/sessions/s1/home");
         assert_eq!(fs.workdir_host_path, "/data/sessions/s1/workdir");
         assert_eq!(fs.guest_workdir.as_deref(), Some("/home/dev/project"));
-    }
-
-    #[test]
-    fn create_session_request_serializes_todays_json_with_image_and_without_env() {
-        let body = CreateSession {
-            name: Some("demo".into()),
-            image: Some("deepwriter:latest".into()),
-            agent: "deepwriter:latest".into(),
-            backend: Some("nix".into()),
-            work: Some(SessionWork {
-                prompt: Some("do it".into()),
-                context: None,
-            }),
-            workdir: Some(WorkdirSpec::Clone {
-                url: "https://gitlab.com/a/b.git".into(),
-                git_ref: Some("main".into()),
-                depth: Some(1),
-            }),
-            guest_workdir: Some("/home/dev/project".into()),
-            workspace: Some("/home/dev/project".into()),
-            pull: Some(rig_core::registry::pull::PullPolicy::Always),
-        };
-        assert_eq!(
-            serde_json::to_value(&body).unwrap(),
-            json!({
-                "name": "demo",
-                "image": "deepwriter:latest",
-                "agent": "deepwriter:latest",
-                "backend": "nix",
-                "work": {"prompt": "do it"},
-                "workdir": {
-                    "kind": "clone",
-                    "url": "https://gitlab.com/a/b.git",
-                    "ref": "main",
-                    "depth": 1
-                },
-                "guestWorkdir": "/home/dev/project",
-                "workspace": "/home/dev/project",
-                "pull": "always"
-            })
-        );
     }
 }

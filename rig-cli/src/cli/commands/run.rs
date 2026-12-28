@@ -24,9 +24,9 @@ use crate::render::Renderer;
 use crate::runtime::client::{RuntimeClient, TurnEnd};
 use crate::runtime::endpoint::{self, is_local_url, resolve_flag, RuntimeEndpoint};
 use crate::runtime::logs::{read_logs, wants_frame};
-use crate::runtime::session::{CreateSession, RuntimeSession};
+use crate::runtime::session::RuntimeSession;
 use crate::runtime::supervisor;
-use rig_core::session_wire::WorkdirSpec;
+use rig_core::session_wire::{CreateSessionRequest, WorkdirSpec};
 
 /// Exit codes shared by `run`, `session prompt` and `logs`.
 pub const EXIT_OK: i32 = 0;
@@ -650,18 +650,19 @@ fn ensure_session(
         Some(workdir) => (workdir, None),
         None => default_workdir(local),
     };
-    let body = CreateSession {
+    let mut body = CreateSessionRequest {
         // `--new` lets the runtime take the next free suffix.
         name: if args.new { None } else { wanted },
-        image: Some(pushed.clone().unwrap_or_else(|| image.to_string())),
         agent: pushed.clone().unwrap_or_else(|| resolved.agent.clone()),
         backend: Some(args.backend.unwrap_or("nix").to_string()),
         work: None,
-        workdir: Some(workdir),
+        workdir: None,
         guest_workdir,
+        env: None,
         workspace,
         pull: args.pull,
     };
+    body.set_workdir(Some(workdir));
     out.progress(&format!("starting {image}"));
     let created = block_on(client.create_session(&body)).map_err(failed)?;
     let id = created.id.clone();

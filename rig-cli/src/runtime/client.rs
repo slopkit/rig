@@ -4,8 +4,8 @@ use serde::Deserialize;
 
 use crate::core::error::RigError;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::{CreateSession, RuntimeSession};
-use rig_core::session_wire::AttachInfo;
+use crate::runtime::session::RuntimeSession;
+use rig_core::session_wire::{AttachInfo, CreateSessionRequest};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Health {
@@ -240,7 +240,10 @@ impl RuntimeClient {
         Ok(None)
     }
 
-    pub async fn create_session(&self, body: &CreateSession) -> Result<RuntimeSession, RigError> {
+    pub async fn create_session(
+        &self,
+        body: &CreateSessionRequest,
+    ) -> Result<RuntimeSession, RigError> {
         let response = self
             .authed(reqwest::Method::POST, "/v1/sessions")
             .json(body)

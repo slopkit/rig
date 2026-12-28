@@ -401,7 +401,7 @@ pub fn filter_sessions_for_include(
 }
 
 /// Spec passed to a backend to create a session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionSpec {
     pub id: String,
     pub name: Option<String>,
