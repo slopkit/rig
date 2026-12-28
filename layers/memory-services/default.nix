@@ -31,8 +31,8 @@
 # runtime's host. Without them `ask` answers that it is not configured.
 { layers, pkgs, ... }:
 let
-  # slopkit/mem 0.6.0: `mem dump` and flat-wiki's `grep`.
-  memFlake = builtins.getFlake "git+https://gitlab.techtailors.net/slopkit/mem?ref=refs/tags/mem-v0.6.0&rev=aa62b1c71e7625a7be8166a86063294bdfc55b11";
+  # slopkit/mem 0.7.0: reads answer before their push, fewer git round trips.
+  memFlake = builtins.getFlake "git+https://gitlab.techtailors.net/slopkit/mem?ref=refs/tags/mem-v0.7.0&rev=0c7b6047a125ee7c397a52808fca10b93475b756";
   mem = memFlake.packages.${pkgs.stdenv.hostPlatform.system}.mem;
   memEnv = builtins.readFile ./mem-env.sh;
 
