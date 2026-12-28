@@ -631,7 +631,7 @@ fn plan_tags(
 const PUBLISH_WORKERS: usize = 8;
 
 /// Run `f` over `items` on at most [`PUBLISH_WORKERS`] threads, keeping order.
-pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..PUBLISH_WORKERS.min(items.len()))
@@ -1124,7 +1124,13 @@ fn layer_closure(store_path: &str, size_bytes: u64, digest: Option<String>) -> C
 /// that fails does not stop the others; its outcome carries the error. The
 /// error return is for what no image can do without: the evaluation, the
 /// credentials, the catalog.
-pub fn publish_images(root: &Path, plan: &PublishPlan) -> Result<Vec<PublishOutcome>, RigError> {
+///
+/// `on_published` gets the outcomes before the catalog is written.
+pub fn publish_images(
+    root: &Path,
+    plan: &PublishPlan,
+    on_published: impl FnOnce(&[PublishOutcome]),
+) -> Result<Vec<PublishOutcome>, RigError> {
     let system = match plan.system {
         Some(system) => system,
         None => host_nix_system()?,
@@ -1212,6 +1218,7 @@ pub fn publish_images(root: &Path, plan: &PublishPlan) -> Result<Vec<PublishOutc
             },
         })
         .collect();
+    on_published(&outcomes);
     log("writing catalog");
     run.store.rebuild(root)?;
     Ok(outcomes)
