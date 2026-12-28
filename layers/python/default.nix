@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
     description = "Python 3, pip, and Poetry.";
 

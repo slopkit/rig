@@ -1,5 +1,15 @@
 //! URL helpers shared by the CLI and the runtime client.
 
+/// True when `value` starts with `http://` or `https://`, ignoring case.
+pub fn has_http_scheme(value: &str) -> bool {
+    value
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
+        || value
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case("https://"))
+}
+
 /// True when a URL points at loopback (`localhost`, `127.0.0.0/8`, `::1`) or
 /// cannot be parsed (matching the TypeScript fallback).
 pub fn is_local_url(url: &str) -> bool {
@@ -81,6 +91,15 @@ pub fn encode_cookie_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_http_schemes_case_insensitively() {
+        assert!(has_http_scheme("http://a"));
+        assert!(has_http_scheme("HTTPS://a"));
+        assert!(!has_http_scheme("s3://a"));
+        assert!(!has_http_scheme("repo.slopkit.dev/x:latest"));
+        assert!(!has_http_scheme("https:/"));
+    }
 
     #[test]
     fn decodes_percent_escapes_as_utf8() {

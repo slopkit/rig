@@ -2,7 +2,7 @@
 # Drops runtime edges Chromium never needs for headless automation:
 # - gstreamer → python3 (doc-cache helper shebang only)
 # - gst-plugins-bad → flite, wildmidi/freepats, AJA, chromaprint, GPL codecs
-final: prev:
+_final: prev:
 let
   inherit (prev) lib;
   dropBadPlugins = [

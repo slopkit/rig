@@ -23,6 +23,9 @@ use serde_json::json;
 
 mod acp_transport;
 mod auth;
+mod cut_stream;
+mod home_service;
+mod homes;
 mod minting;
 mod overlay;
 mod prompt_stream;
@@ -30,11 +33,11 @@ mod reject;
 mod runner;
 mod session_data;
 mod session_listeners;
+mod session_view;
 mod sessions;
 mod spool;
 mod ssh_server;
 mod store_push;
-mod t3_home;
 #[cfg(test)]
 mod test_support;
 mod token_routes;
@@ -185,6 +188,10 @@ async fn serve(config: RuntimeConfig) {
     registry.set_stopped_archive_after(std::time::Duration::from_millis(
         config.session_stopped_archive_after_ms,
     ));
+    match rig_runtime_core::homes::HomeLogins::from_env() {
+        Ok(homes) => registry.set_homes(homes),
+        Err(err) => exit_with(format!("{SERVICE}: {}", err.message)),
+    }
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -200,7 +207,7 @@ async fn serve(config: RuntimeConfig) {
 
     // Resume persisted sessions in the background, before serving.
     let recover = registry.clone();
-    tokio::spawn(async move { recover.recover().await });
+    let recovered = tokio::spawn(async move { recover.recover().await });
 
     let transcript_dist = rig_core::core::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
@@ -232,7 +239,9 @@ async fn serve(config: RuntimeConfig) {
         plain: config.plain,
         acp_http: Default::default(),
     };
-    t3_home::set_runtime_url(config.plain, config.port);
+    homes::set_runtime_url(config.plain, config.port);
+    session_view::start(&state);
+    home_service::start(&state, recovered);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;
@@ -478,7 +487,8 @@ fn open_tokens(
         TokenStore::DEFAULT_SESSION_TTL_MS,
         &runner_dir.join("tokens.json"),
     )?
-    .with_jwt(bags))
+    .with_jwt(bags)
+    .with_admin_home_tenants(rig_runtime_core::tokens::admin_home_tenants()?))
 }
 
 fn exit_with(message: String) -> ! {
@@ -496,6 +506,8 @@ fn router(state: AppState) -> Router {
         // `/v1/tokens`: administrative, or a JWT acting on itself and its
         // descendants; checked in the handlers.
         .merge(token_routes::routes())
+        // A home's own token; checked in the handler.
+        .merge(homes::routes())
         .merge(
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))

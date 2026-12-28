@@ -14,6 +14,16 @@ pub struct HmacAuth {
     pub algorithm: Option<String>,
     pub prefix: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<HmacTimestamp>,
+}
+
+/// The signed header that dates a request, and how far it may be from now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmacTimestamp {
+    pub header: String,
+    pub tolerance_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

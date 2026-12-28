@@ -94,7 +94,7 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 pub fn format_uptime(created_at: &str, now_ms: i64) -> String {
-    let Ok(created) = chrono::DateTime::parse_from_rfc3339(created_at) else {
+    let Some(created) = crate::lifecycle::parse_time(created_at) else {
         return "—".to_string();
     };
     let seconds = ((now_ms - created.timestamp_millis()) / 1000).max(0);

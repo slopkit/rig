@@ -75,6 +75,10 @@ throwaway `$HOME`, runs those services until they listen, snapshots the `initCap
 into a store path and points `copies.json` at them; session create reflink-copies them into
 `$HOME` (`cp --reflink=auto`), so a new home installs nothing.
 
+**Harness command files from a pinned tree.** `layers/ponytail` ([agent](../../agents/ponytail-demo/default.nix)) ships upstream's OpenCode commands without copying them into this repo: its generator returns `links` (dest → store path) into the same `fetchFromGitHub` tree its skills pin. A `files` entry would not do: materialize reads each file's content during evaluation, so pointing one into a fetched tree makes the fetch an import-from-derivation. OpenCode 2.5.1 loads `{command,commands}/**/*.md` from each config directory (`~/.opencode`, the workdir's `.opencode`, `~/.config/opencode`) and follows symlinks; a command file overrides the command a skill of the same name adds, which is how `bundled-ponytail-layer` (`tests/opencode/acp-commands.py`) tells them apart over ACP. Claude Code needs no command files: it offers each skill as `/<skill-name>`.
+
+**Store paths named only in config text.** A secret default or an MCP `args` string that names a store path is text, not a Nix reference, and a session root links only `/bin`, `/usr`, `/lib` and `/etc` of its packages, so neither reaches the closure a remote runtime copies by itself. `layers/diagram-design` ([agent](../../agents/diagram-design-demo/default.nix)) carries both through the one package its root links: its `python3` wrapper refers to the Chromium-only Playwright browsers store (`PLAYWRIGHT_BROWSERS_PATH`'s default, also the wrapper's own default) and keeps a `share/` link to the pinned tree its skill, MCP server (`scripts/mcp_server.py`) and command files come from. It ships upstream's export and import commands as `links` into `.claude/commands/` and `.opencode/command/`: their names differ from the skill's, so neither harness would offer them otherwise. `bundled-diagram-design-layer` proves the closure with `closureInfo` on the demo's root and runs `tools/list` on the entry as `mcp.json` names it, then gives that entry to `opencode acp` the way the runtime does and has a stub model call `check` (`tests/opencode/acp-mcp.py`); `diagram-design-layer` runs the skill's `self_check.py` and a PNG export inside the build sandbox, with no network.
+
 **Flue.** The harness runner stays harness-agnostic: `@flue` and Flue's Node layout belong in
 the `flue` layer. Flue runs as a warm session service, with agent Node packages under `/lib`
 (Flue-only resolve) and workspace dependencies under the workdir's `node_modules`. Flue's
@@ -91,7 +95,10 @@ workspace installs do not conflict.
 ## Prebuilt binaries and the T3 env
 
 - **`layers/fhs-loader`**: nix-ld at the FHS loader path (`/lib64/ld-linux-x86-64.so.2`, `/lib/ld-linux-aarch64.so.1` on aarch64), so a prebuilt glibc binary (T3's release `t3`, vendored node addons) runs in a session. nix-ld's defaults are patched at build time to the store's glibc loader and a library path of gcc's lib output (libstdc++, libgcc_s, libatomic) and glibc, because the runtime passes no layer env to exec and shell processes; `/etc/profile.d/nix-ld.sh` (read through the layer's `/etc/profile` by login shells) exports the same `NIX_LD` and `NIX_LD_LIBRARY_PATH`. The loader package sets `passthru.sessionRootLinks = [ "/lib64" ]`; `session-root.nix` links an extra top-level dir only when a package asks, so other roots stay the same derivation.
-- **`layers/t3-env`** and **`agents/t3-env`**: the home session T3 Code's SSH launcher lands in (no harness). The layer adds procps, `rig` built from this checkout (the same derivation as `packages.<system>.rig`; its default.nix reads `../../nix/rig.nix`, so its published flake archive is not self-contained), and `/etc/profile.d/t3-rig-provider.sh`, which seeds `providerInstances.rig` (`commandPath = "/bin/rig"`, `commandArgs = ["acp"]`) into `${T3CODE_HOME:-~/.t3}/userdata/settings.json` from a login shell, only when the file is missing or empty or a JSON object with no `rig` instance. A login shell, because the launcher starts T3 with `$SHELL -l -c`, and a script rather than a layer `files` entry, so a re-materialized home never overwrites the user's settings. The agent composes shell, git, unix-tools, fhs-loader and t3-env and never ages out (see the TODO next to its `lifecycle`).
+- **`layers/t3-env`** and **`agents/t3-env`**: the home session T3 Code's SSH launcher lands in (no harness). What the runtime does for such a home is the layer's `home` declaration ([personal homes](./auth-and-runners.md)); rig's own code does not know T3. The layer adds procps, a `t3` stand-in (`t3.sh`) that the launcher asks for its version before it looks for a release: it reads the wanted version from the calling script, has the runtime fetch it (`POST /v1/homes/artifacts/t3`), links it at `~/.t3/runtime/versions/<v>` and fails, so the launcher goes on and finds it there (on any fault the launcher downloads by itself; the reason is in `~/.t3/rig-t3.log`; `test-t3.sh` runs T3's own launch script against it, flake check `t3-env-launcher`), `rig` built from this checkout (the same derivation as `packages.<system>.rig`; its default.nix reads `../../nix/rig.nix`, so its published flake archive is not self-contained), and `/etc/profile.d/t3-rig-provider.sh`, which seeds `providerInstances.rig` (`commandPath = "/bin/rig-t3"`, `commandArgs = ["acp"]`) into `${T3CODE_HOME:-~/.t3}/userdata/settings.json` from a login shell, only when the file is missing or empty or a JSON object with no `rig` instance (or the one an earlier version of the layer wrote). A login shell, because the launcher starts T3 with `$SHELL -l -c`, and a script rather than a layer `files` entry, so a re-materialized home never overwrites the user's settings. The agent composes shell, unix-tools, fhs-loader and t3-env and never ages out.
+  - **`view/`** shows the owner's other sessions as T3 threads ([design](../superpowers/specs/2026-12-27-t3-session-view-design.md)). `rig-t3-view` (`service.mjs`, the home's `service`) follows the sessions over ACP and drives T3's WebSocket API: it imports each session into the project of its repository, sends the prompt of every turn T3 has not shown into the thread, settles or deletes, and starts T3's server again after a restart of the runtime from the launcher's own records (`server.mjs`). `rig-t3` (`adapter.mjs`) is T3's provider command around `rig acp`: it recognises such a prompt, does not pass it on, and shows the turn that already runs. They share small files in `~/.t3/rig-view/<session id>/` (`state.mjs`); logs and `status` are next to them. Sessions T3 started pass through untouched.
+  - **`git`, `glab`, `gh`** (`view/git.sh`, `view/forge.sh`): a repository in `~/sessions` can name programs git runs, so git runs there in a nested bwrap with that session's folder, no network, no home and no token; `push`, `fetch` and `pull` are refused. `glab` and `gh`, which carry the owner's login, run in an empty stand-in repository with the checked branch and remotes.
+  - **Tests**: `test-view.mjs` and `test-t3.sh` in the flake check `t3-env-launcher`; `test-git.sh` attacks the wrappers from a repository, in a real home in the VM check `homes`; `e2e/view.mjs` runs the view against a real T3 release and a local runtime. The CI job `t3-nightly` (`scripts/ci/t3-nightly.sh`) runs the last one against T3's newest nightly: on a change to the layer, and daily, where a failure opens one issue labelled `t3-nightly` and a task merge request for agency's developer, and a pass closes the issue.
 
 ## Sandbox (default deny)
 
@@ -145,7 +152,7 @@ On OpenCode, `prompt.submit` (`ctx.session.hook("prompt")`) and `permission.ask`
 
 ## Capabilities
 
-`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`, and an HTTP service sets `work.replay = true` to accept a replay of an interrupted turn), `secrets` (secretspec), `env`, `contextEnv` (env name → dotted `context.json` path; materialize writes it to `runtime.json`; the runtime applies it to the harness and service env — see [sessions](./sessions.md)), `tty` (the harness terminal `rig attach` runs — see [harness surfaces](./sessions.md#harness-surfaces-tty-and-web)), `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` and registers it from `.opencode/plugins/kit-tools.ts` — the attr key is the tool name, e.g. `slack-send-message`; the source default-exports `{ description, input, execute }`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
+`depends`, `home` (what the agent's sessions get as [personal homes](./auth-and-runners.md), on a runner that maps the agent), `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`, and an HTTP service sets `work.replay = true` to accept a replay of an interrupted turn), `secrets` (secretspec), `env`, `contextEnv` (env name → dotted `context.json` path; materialize writes it to `runtime.json`; the runtime applies it to the harness and service env — see [sessions](./sessions.md)), `tty` (the harness terminal `rig attach` runs — see [harness surfaces](./sessions.md#harness-surfaces-tty-and-web)), `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` and registers it from `.opencode/plugins/kit-tools.ts` — the attr key is the tool name, e.g. `slack-send-message`; the source default-exports `{ description, input, execute }`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
 
 ## Remote layers (v1 — core)
 
@@ -164,20 +171,37 @@ Fetching layers from a **named registry** is required from day one (not deferred
 
 The opt-in `secret-guard` layer wraps session processes with `LD_PRELOAD`; the runtime holds
 the real-to-fake map, and a process sees fakes unless its id is on the layer's privileged list
-(`harness:` / `service:` / `mcp:` ids; other layers and agents may change it). The engine's
+(`harness:` / `service:` ids; other layers and agents may change it). The engine's
 secret submodule stays `description` / `required` / `default`; the layer extends
 `secrets.*.secret`. The default list (`layers/secret-guard/default.nix`) names the processes
 whose own TLS the wrap cannot rewrite, such as Bun `--compile` binaries with a static
-BoringSSL. Flue and Node MCP servers use a dynamic libssl, so exec/stdio/`SSL_write` covers
-them and they stay unprivileged. There is no MITM proxy. `rig shell --raw-secrets` gets the
-real env and no preload.
+BoringSSL. Flue uses a dynamic libssl, so exec/stdio/`SSL_write` covers it and it stays
+unprivileged. An MCP server is a child of the harness and gets what the harness passes on:
+under OpenCode and Claude Code, which are privileged, the real values. There is no MITM
+proxy. `rig shell --raw-secrets` gets the real env and no preload.
 
 ## Triggers
 
 Agents and layers both declare triggers, many per agent or layer. Vendor layers
-(`slack-triggers`, `gitlab-triggers`, `github-triggers`) own auth and the trigger kinds they
+(`slack-triggers`, `gitlab-triggers`, `github-triggers`, `heckle-triggers`) own auth and the trigger kinds they
 expose, and the webhook endpoint shape is theirs. An optional Mustache `session` names the
 upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Specs:
 [layer triggers](../superpowers/specs/2026-09-12-layer-triggers-design.md),
 [trigger session identity](../superpowers/specs/2026-09-13-trigger-session-identity-design.md).
+
+A provider that signs the time of sending sets `auth.hmac.timestamp` (`header`, in Unix seconds;
+`toleranceSeconds`, default 300). The runtime then refuses a request dated further from its own
+clock with the same `401` as a bad signature, before any session exists. Composition fails when
+`hmac.message` does not contain that header, because a time nobody signed can be rewritten.
+Replays inside the window are the kind's `dedup`.
+
+`heckle-triggers` and `heckle-moderator` ([agent](../../agents/heckle-moderator/default.nix)) judge
+website comments that Heckle held. The agent has no harness: `layers/heckle-moderator` is an ACP
+service that takes the raw webhook body as its prompt, makes one tool-less call to the composed
+`openai-compatible` model with the comment as a JSON value, and accepts only an exact
+`{ action, confidence, reason }` object (anything else is `leave`). The service, not the model,
+adds the comment id from the webhook, signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
+The session is archived about a minute after the verdict and recycled a minute later. Its
+`context.json` and transcript hold the comment, so `lifecycle.retentionMs` deletes the whole
+session 30 days after its turn ([aging](./sessions.md)).
 

@@ -373,11 +373,6 @@ fn parse_canonical(rest: &str, transport: Transport, original: &str) -> Result<A
     }
 }
 
-/// The canonical form of a session address.
-pub fn canonical_session(runner_authority: &str, session: &str) -> String {
-    format!("rig://{runner_authority}/sessions/{session}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

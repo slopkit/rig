@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_rfc3339_millis;
 
-use crate::backends::{Backend, Capabilities};
+use crate::backends::{ensure_suspendable, Backend, Capabilities};
 use crate::sandbox::apply_sandbox_policy;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 
@@ -65,12 +65,7 @@ impl Backend for FirecrackerBackend {
     }
 
     async fn suspend(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        if !matches!(record.status, SessionStatus::Running | SessionStatus::Idle) {
-            return Err(RigError::new(format!(
-                "cannot suspend session in status {}",
-                record.status.as_str()
-            )));
-        }
+        ensure_suspendable(record)?;
         record.status = SessionStatus::Suspended;
         if record.error.is_none() {
             record.error = Some(if kvm_available() {

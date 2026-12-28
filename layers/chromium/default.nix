@@ -1,5 +1,5 @@
 # Chromium only — slim GStreamer closure + trimmed unwrapped payload.
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   slimPkgs = pkgs.extend (import ./slim-gst-overlay.nix);
   base = slimPkgs.chromium;

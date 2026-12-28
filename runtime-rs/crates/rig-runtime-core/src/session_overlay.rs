@@ -178,7 +178,7 @@ impl SessionRegistry {
                 .name
                 .as_deref()
                 .map(|name| fork_name_base(name, &record.agent))
-                .and_then(|base| crate::session_names::allocate_from_base(&base, &taken)),
+                .and_then(|base| self.free_name(&base, taken).ok()),
         };
         let mut env = unpacked.env;
         env.extend(options.env);
@@ -194,7 +194,7 @@ impl SessionRegistry {
             agent,
             backend: options.backend.unwrap_or_else(|| record.backend.clone()),
             work: None,
-            workdir: Some(crate::schemas::WorkdirSpec::Persistent { name: id.clone() }),
+            workdir: Some(rig_core::session_wire::WorkdirSpec::Persistent { name: id.clone() }),
             guest_workdir: (guest != crate::bwrap::GUEST_WORKDIR && !guest.is_empty())
                 .then_some(guest),
             env,
@@ -399,7 +399,7 @@ fn remove_tree(dir: &Path) {
 fn snapshot(fs_info: &SessionFs, dir: &Path) -> Result<(), RigError> {
     if fs_info.is_home_mapped() {
         return Err(RigError::new(
-            "a T3 thread session works on its home's worktree; export the home session instead",
+            "this session works in its owner's home; export the home session instead",
         ));
     }
     fs::create_dir_all(dir)

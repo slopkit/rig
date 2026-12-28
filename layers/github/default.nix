@@ -1,5 +1,5 @@
 # GitHub layer — skill, MCP, secrets, sandbox, depends on git.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 {
     description = "GitHub forge integration: workflow skill, MCP server, and GITHUB_* secrets.";
   compose = [ layers.git ];
@@ -17,9 +17,6 @@
       args = [ "-y" "@modelcontextprotocol/server-github" ];
       secretsScope = "github";
       env = { };
-      # Node on a shared libssl: the secretGuard exec/stdio and SSL_write wrap
-      # already carries the fake env to the network, so this server needs no
-      # `agent.layers."secret-guard".privileged` entry.
     };
 
     secrets = {

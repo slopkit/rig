@@ -1,6 +1,6 @@
 {
   description = "rig layer: python — Python 3, pip, Poetry";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

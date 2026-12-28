@@ -1,8 +1,5 @@
 # Shared by devenv integration (`default.nix`) and engine `lib.eval`.
 { lib }:
-let
-  layerType = import ./layer.nix { inherit lib; };
-in
 {
   options.agent = {
     name = lib.mkOption {
@@ -89,6 +86,12 @@ in
       description = "Agent-level terminal surface. Replaces the one the compose collected.";
     };
 
+    home = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./home.nix { inherit lib; }));
+      default = null;
+      description = "Agent-level personal-home declaration. Replaces the one the compose collected.";
+    };
+
     contextEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };
@@ -106,10 +109,15 @@ in
         default = 82800000;
         description = "Recycle an archived session after this many milliseconds parked. 0 never recycles it.";
       };
+      retentionMs = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        description = "Delete an ended session (state, transcript and logs, no tombstone) this many milliseconds after its last turn. 0 leaves it to the runtime's RIG_RECYCLE_RETENTION_MS and RIG_TRANSCRIPT_RETENTION_MS.";
+      };
       persistentHome = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace, such as t3-env's.";
+        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace (`agent.home`).";
       };
       keepPaths = lib.mkOption {
         type = lib.types.listOf lib.types.str;

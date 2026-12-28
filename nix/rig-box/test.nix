@@ -1,4 +1,4 @@
-# End-to-end NixOS VM test of services.rig-box, and with it of the T3 box
+# End-to-end NixOS VM test of services.rig-box with its t3-env add-on, and with it of the T3 box
 # design's tracks (agents as models, session lifecycle, tokens and bags):
 #
 # - the runtime and `t3 serve` run as one user; the administrative token,

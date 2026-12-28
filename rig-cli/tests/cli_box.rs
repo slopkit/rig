@@ -1,4 +1,5 @@
-//! `rig box setup` / `rig box status` against a stubbed host: a private HOME,
+//! `rig box setup` / `rig box status`, alone and with the `t3-env` add-on
+//! (`layers/t3-env/box/`), against a stubbed host: a private HOME,
 //! and `PATH` holding only stub `systemctl`, `loginctl`, `bwrap` and `t3`
 //! scripts that record their arguments. Nothing reaches the real systemd, T3
 //! install or settings: with `PATH` limited to the stubs, a step that called a
@@ -280,8 +281,10 @@ fn setup_with_yes_does_every_step_once() {
             "--yes",
             "--agents",
             "wito-opencode,claude-code",
-            "--hostname",
-            "t3.box.example.com",
+            "--with",
+            "t3-env",
+            "--set",
+            "hostname=t3.box.example.com",
         ])
         .assert()
         .success();
@@ -438,7 +441,7 @@ fn an_untested_t3_gets_the_wizard_rows_and_an_untouched_settings_file() {
     let host = Host::new("box-untested-t3");
     let assert = host
         .rig("0.3.0")
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     let out = stdout(&assert);
@@ -459,7 +462,7 @@ fn a_malformed_settings_file_is_left_alone() {
     std::fs::write(host.settings(), "{ not json").unwrap();
     let assert = host
         .rig(NIGHTLY)
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     let out = stdout(&assert);
@@ -481,8 +484,10 @@ fn without_yes_or_a_terminal_nothing_changes() {
             "setup",
             "--agents",
             "a",
-            "--connect-for",
-            "me@example.com",
+            "--with",
+            "t3-env",
+            "--set",
+            "connect-for=me@example.com",
         ])
         .assert()
         .success();
@@ -515,7 +520,15 @@ fn without_yes_or_a_terminal_nothing_changes() {
 fn connect_for_runs_t3_connect_when_confirmed() {
     let host = Host::new("box-connect");
     host.rig(NIGHTLY)
-        .args(["box", "setup", "--yes", "--connect-for", "me@example.com"])
+        .args([
+            "box",
+            "setup",
+            "--yes",
+            "--with",
+            "t3-env",
+            "--set",
+            "connect-for=me@example.com",
+        ])
         .assert()
         .success();
     assert!(host.log("t3.log").contains("connect --for me@example.com"));
@@ -527,7 +540,7 @@ fn a_missing_bwrap_blocks_setup_with_a_fix() {
     std::fs::remove_file(host.stubs.join("bwrap")).unwrap();
     let assert = host
         .rig(NIGHTLY)
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .failure()
         .code(1);
@@ -547,7 +560,7 @@ fn an_installed_t3_service_is_restarted_onto_the_box_runtime() {
     )
     .unwrap();
     host.rig(NIGHTLY)
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     let t3 = host.log("t3.log");
@@ -569,7 +582,7 @@ fn an_installed_t3_service_is_restarted_onto_the_box_runtime() {
 fn a_stable_release_of_the_tested_line_is_seeded_too() {
     let host = Host::new("box-stable-t3");
     host.rig("0.1.17")
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     assert!(host.settings().exists());
@@ -580,7 +593,7 @@ fn an_unknown_prerelease_suffix_is_not_seeded() {
     let host = Host::new("box-rc-t3");
     let assert = host
         .rig("0.1.17-rc.1")
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     assert!(stdout(&assert).contains("Argument 1: acp"));
@@ -591,7 +604,7 @@ fn an_unknown_prerelease_suffix_is_not_seeded() {
 fn a_revoked_t3_token_is_replaced_and_t3_restarted() {
     let host = Host::new("box-revoked");
     host.rig(NIGHTLY)
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     assert_eq!(Host::read(&host.t3_token_file()), "rigjwt1.stub.1");
@@ -654,7 +667,7 @@ fn a_box_from_before_the_split_keeps_its_admin_token_and_gives_t3_a_jwt() {
     .unwrap();
     let assert = host
         .rig(NIGHTLY)
-        .args(["box", "setup", "--yes"])
+        .args(["box", "setup", "--yes", "--with", "t3-env"])
         .assert()
         .success();
     let out = stdout(&assert);
@@ -718,4 +731,69 @@ fn box_token_mints_once_then_keeps() {
         .args(["box", "token", "--url", &host.runtime.url(), "--wait", "1"])
         .assert()
         .failure();
+}
+
+/// Without an add-on a box is a runtime: nothing of T3 is looked at or written.
+#[test]
+fn setup_alone_sets_up_the_runtime_only() {
+    let host = Host::new("box-alone");
+    let assert = host
+        .rig(NIGHTLY)
+        .args(["box", "setup", "--yes", "--agents", "a"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(out.contains("[3/3]"), "{out}");
+    assert!(!out.contains("T3"), "{out}");
+    assert!(host.unit().exists());
+    assert!(host.admin_token_file().exists());
+    assert_eq!(host.log("t3.log"), "");
+    assert!(!host.t3_home().exists());
+    assert!(!host.t3_token_file().exists());
+    assert!(host.runtime.requests().is_empty());
+
+    let status = |args: &[&str]| -> Vec<String> {
+        let assert = host.rig(NIGHTLY).args(args).assert().success();
+        let rows: Value = serde_json::from_str(&stdout(&assert)).unwrap();
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["step"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        status(&["--json", "box", "status"]),
+        ["sandbox", "runtime", "agents"]
+    );
+    assert_eq!(
+        status(&["--json", "box", "status", "--with", "t3-env"]),
+        ["sandbox", "runtime", "agents", "t3", "browser", "provider", "routes"]
+    );
+}
+
+#[test]
+fn an_unknown_add_on_or_setting_changes_nothing() {
+    let host = Host::new("box-unknown");
+    for (args, needle) in [
+        (vec!["--with", "zed"], "no box add-on 'zed'"),
+        (vec!["--set", "hostname=x"], "name it with --with"),
+        (
+            vec!["--with", "t3-env", "--set", "host=x"],
+            "--set host: no such setting",
+        ),
+        (
+            vec!["--with", "t3-env", "--set", "hostname"],
+            "expected KEY=VALUE",
+        ),
+    ] {
+        let assert = host
+            .rig(NIGHTLY)
+            .args(["box", "setup", "--yes"])
+            .args(&args)
+            .assert()
+            .code(2);
+        let err = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+        assert!(err.contains(needle), "{args:?}: {err}");
+    }
+    assert!(!host.unit().exists());
 }

@@ -254,11 +254,11 @@ async fn session_git_diff_route(
     }
 }
 
-/// Why git does not run on a T3 thread session's workdir: it is the home
+/// Why git does not run on a home-mapped workdir: it is the home
 /// session's worktree, which that session changes at will, and git runs on a
 /// workdir by path.
 const MAPPED_REFUSAL: &str =
-    "this session works on a T3 home's worktree; T3 shows its files and git state";
+    "this session works in its owner's home, which shows its files and git state";
 
 fn mapped_refusal() -> Response {
     (StatusCode::CONFLICT, format!("{MAPPED_REFUSAL}\n")).into_response()
