@@ -14,8 +14,8 @@ use crate::core::image_ref::{is_image_repo_ref, ImageKind, ImageRef};
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::registry::publish::{
-    format_publish_line, parse_publish_args, plan_named_images, plan_publish_all, publish_images,
-    push_layer, PublishOutcome, PublishRequest, DEFAULT_REPOSITORY,
+    format_publish_line, in_parallel, parse_publish_args, plan_named_images, plan_publish_all,
+    publish_images, push_layer, PublishOutcome, PublishRequest, DEFAULT_REPOSITORY,
 };
 use crate::registry::pull::{find_kit_config, load_kit_config, parse_layer_ref};
 use crate::registry::push_source::{find_push_source, resolve_push_image};
@@ -53,27 +53,23 @@ pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
             return 0;
         }
         Err(err) => {
-            for image in &named {
+            in_parallel(&named, |image| {
                 emit_publish(image, AnalyticsResult::Failure, Some(&err), started);
-            }
+            });
             out.error(&err);
             return 1;
         }
     };
+    // Each event is one request to the collector, a second on a slow link.
+    in_parallel(&outcomes, |outcome| match &outcome.result {
+        Ok(result) => emit_publish(&result.image, AnalyticsResult::Success, None, started),
+        Err(err) => emit_publish(&outcome.image, AnalyticsResult::Failure, Some(err), started),
+    });
     let mut code = 0;
-    for outcome in outcomes {
-        match outcome.result {
-            Ok(result) => {
-                out.human(&format_publish_line(&result));
-                emit_publish(&result.image, AnalyticsResult::Success, None, started);
-            }
+    for outcome in &outcomes {
+        match &outcome.result {
+            Ok(result) => out.human(&format_publish_line(result)),
             Err(err) => {
-                emit_publish(
-                    &outcome.image,
-                    AnalyticsResult::Failure,
-                    Some(&err),
-                    started,
-                );
                 out.error(&RigError::new(format!(
                     "publish {} failed: {err}",
                     outcome.image

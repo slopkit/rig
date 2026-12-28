@@ -631,7 +631,7 @@ fn plan_tags(
 const PUBLISH_WORKERS: usize = 8;
 
 /// Run `f` over `items` on at most [`PUBLISH_WORKERS`] threads, keeping order.
-fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..PUBLISH_WORKERS.min(items.len()))
