@@ -16,7 +16,9 @@ use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
 use rig_core::session_wire::{AttachInfo, CreateSessionRequest, SessionWork, WorkdirSpec};
-use rig_runtime_core::session::{SessionBag, SessionRecord, SessionSpec, SessionStatus};
+use rig_runtime_core::session::{
+    ListedSession, SessionBag, SessionRecord, SessionSpec, SessionStatus,
+};
 use rig_runtime_core::tokens::{scope, Token};
 use serde_json::json;
 
@@ -181,16 +183,23 @@ async fn list_sessions(
     // `require_bearer` let a non-administrative token through only to list
     // the sessions it may enter.
     let caller = authenticate(&state, &headers).filter(|token| !token.is_administrative());
-    match state.registry.list() {
+    match state.registry.list_without_secrets() {
         Ok(sessions) => {
-            let sessions: Vec<SessionRecord> = sessions
+            let sessions: Vec<ListedSession> = sessions
                 .into_iter()
                 .filter(|session| {
                     caller.as_ref().is_none_or(|token| {
+                        let session = session.as_ref();
                         ws::may_enter(token, session) || token.manages_session(session)
                     })
                 })
-                .map(|session| view_for(caller.as_ref(), session))
+                .map(|session| match &caller {
+                    // As in [`view_for`].
+                    Some(token) if !ws::may_enter(token, session.as_ref()) => {
+                        session.redacted_for_manager()
+                    }
+                    _ => session,
+                })
                 .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);

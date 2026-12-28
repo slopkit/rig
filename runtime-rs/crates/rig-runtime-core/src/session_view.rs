@@ -84,6 +84,7 @@ impl From<SessionRecord> for SessionView {
             image_digest,
             acp,
             extra,
+            unopened: _,
         } = record;
         Self {
             id,

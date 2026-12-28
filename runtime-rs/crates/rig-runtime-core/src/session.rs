@@ -191,6 +191,47 @@ pub struct SessionRecord {
     pub acp: Option<AcpBinding>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// What the store could not open of this session's env and token bag, one
+    /// text each. A start says so ([`Self::log_missing_secrets`]).
+    #[serde(skip)]
+    pub unopened: Vec<String>,
+}
+
+/// A session as [`crate::store::SessionStore::list_without_secrets`] reads it:
+/// its env, token bag and home token are still sealed. Not a [`SessionRecord`],
+/// so it cannot be written back, which would erase them:
+///
+/// ```compile_fail,E0308
+/// # use rig_runtime_core::store::SessionStore;
+/// fn write_back(store: &SessionStore) {
+///     let listed = store.list_without_secrets().unwrap();
+///     store.upsert(&listed[0]).unwrap();
+/// }
+/// ```
+///
+/// Read its other fields through `as_ref()`. To start, change or write the
+/// session, read it whole by its id first.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct ListedSession(pub(crate) SessionRecord);
+
+impl ListedSession {
+    /// [`SessionRecord::redacted_for_manager`].
+    pub fn redacted_for_manager(self) -> Self {
+        Self(self.0.redacted_for_manager())
+    }
+}
+
+impl AsRef<SessionRecord> for ListedSession {
+    fn as_ref(&self) -> &SessionRecord {
+        &self.0
+    }
+}
+
+impl AsRef<SessionRecord> for SessionRecord {
+    fn as_ref(&self) -> &SessionRecord {
+        self
+    }
 }
 
 impl SessionRecord {
@@ -219,6 +260,14 @@ impl SessionRecord {
         let mut env = self.bag.clone();
         env.extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         env
+    }
+
+    /// Log what this session starts without. Whoever starts it calls this: the
+    /// store logs a value it cannot open only when it first meets it.
+    pub fn log_missing_secrets(&self) {
+        for what in &self.unopened {
+            crate::log::runtime_log(format!("session {} starts without {what}", self.id));
+        }
     }
 
     pub fn set_bag(&mut self, bag: Option<&SessionBag>) {
@@ -297,18 +346,18 @@ impl SessionRecord {
 /// `unbound`, an ACP session nobody picked an agent for) are hidden by default; `all` returns everything; `archived` returns everything
 /// but recycled; `recycled` returns only recycled. Unknown values behave like
 /// the default.
-pub fn filter_sessions_for_include(
-    sessions: Vec<SessionRecord>,
+pub fn filter_sessions_for_include<S: AsRef<SessionRecord>>(
+    sessions: Vec<S>,
     include: &str,
-) -> Vec<SessionRecord> {
+) -> Vec<S> {
     sessions
         .into_iter()
         .filter(|s| match include {
             "all" => true,
-            "archived" => s.status != SessionStatus::Recycled,
-            "recycled" => s.status == SessionStatus::Recycled,
+            "archived" => s.as_ref().status != SessionStatus::Recycled,
+            "recycled" => s.as_ref().status == SessionStatus::Recycled,
             _ => !matches!(
-                s.status,
+                s.as_ref().status,
                 SessionStatus::Archived | SessionStatus::Recycled | SessionStatus::Unbound
             ),
         })

@@ -438,6 +438,7 @@ impl SessionRegistry {
 }
 
 pub(crate) fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
+    record.log_missing_secrets();
     Some(SessionSpec {
         id: record.id.clone(),
         name: record.name.clone(),
