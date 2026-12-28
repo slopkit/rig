@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use futures_util::stream::{self, StreamExt};
+
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
 use crate::registry::publish::log;
@@ -200,6 +202,9 @@ fn cache_metadata_file(rel: &str) -> bool {
     rel.ends_with(".narinfo") || rel == "nix-cache-info"
 }
 
+/// Cache files probed or uploaded at once, per image.
+const CONCURRENCY: usize = 8;
+
 /// What one `rig publish` run has already ensured is in the remote cache.
 ///
 /// One run publishes the layers and then every agent that composes them, so the
@@ -212,6 +217,12 @@ fn cache_metadata_file(rel: &str) -> bool {
 pub(crate) struct SyncedCache {
     keys: Mutex<HashMap<String, u64>>,
     pages: Mutex<HashSet<String>>,
+    /// Store paths a published card names, see [`Self::trust`].
+    published: Mutex<HashSet<String>>,
+    /// Held while copying into the local cache. Images published at once share
+    /// most of their closure; copying one after the other compresses each path
+    /// once, and `nix copy` works on several paths by itself.
+    copying: Mutex<()>,
 }
 
 impl SyncedCache {
@@ -232,6 +243,34 @@ impl SyncedCache {
             .insert(prefix.to_string())
     }
 
+    /// A card on the remote names this store path. A card is written after its
+    /// closure is uploaded, so nothing of that closure needs to be probed: the
+    /// store path is the checksum both sides share.
+    pub(crate) fn trust(&self, store_path: &str) {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(store_path.to_string());
+    }
+
+    /// Cache files of every trusted closure, as far as the local cache holds it.
+    fn trusted_files(&self, local_dir: &Path) -> HashSet<String> {
+        let published: Vec<String> = self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        if published.is_empty() {
+            return HashSet::new();
+        }
+        closure_cache_files(local_dir, &published)
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect()
+    }
+
     /// Layer publishes run on their own threads; a thread that panicked while
     /// holding the map does not make the other threads' bookkeeping wrong.
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
@@ -244,7 +283,8 @@ impl SyncedCache {
 /// Upload the cache files a pull of `store_paths` needs. Content-addressed NARs
 /// that already exist remotely are skipped, and so is metadata the remote copy
 /// already matches, so republishing an unchanged closure uploads nothing while a
-/// stale narinfo is still replaced.
+/// stale narinfo is still replaced. Files of a closure a published card names
+/// are not probed at all, see [`SyncedCache::trust`].
 fn sync_binary_cache_to_s3(
     client: &S3Client,
     repo: &str,
@@ -259,38 +299,52 @@ fn sync_binary_cache_to_s3(
         )));
     }
     let prefix = cache_object_prefix(repo);
-    let mut uploaded = 0u64;
-    let mut skipped = 0u64;
-    for (rel, file) in closure_cache_files(local_dir, store_paths) {
-        let key = format!("{prefix}/{rel}");
-        let size = std::fs::metadata(&file)
-            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", file.display())))?
-            .len();
-        if synced.contains(&key, size) {
-            skipped += 1;
-            continue;
-        }
-        let present = if cache_metadata_file(&rel) {
-            block_on(client.head_size(&key))? == Some(size)
-        } else {
-            block_on(client.head(&key))?
-        };
-        if present {
-            synced.remember(&key, size);
-            skipped += 1;
-            continue;
-        }
-        let bytes = std::fs::read(&file)
-            .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
-        log(&format!("cache {rel}: uploading ({} B)", bytes.len()));
-        block_on(client.put(&key, &bytes, cache_content_type(&rel)))?;
-        synced.remember(&key, size);
-        uploaded += 1;
-    }
+    let trusted = synced.trusted_files(local_dir);
+    let (known, unknown): (Vec<_>, Vec<_>) = closure_cache_files(local_dir, store_paths)
+        .into_iter()
+        .partition(|(rel, _)| trusted.contains(rel));
+    let sent: Vec<Result<bool, RigError>> = block_on(
+        stream::iter(&unknown)
+            .map(|(rel, file)| ensure_remote(client, format!("{prefix}/{rel}"), rel, file, synced))
+            .buffered(CONCURRENCY)
+            .collect(),
+    );
+    let sent = sent.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let uploaded = sent.iter().filter(|sent| **sent).count() as u64;
+    let skipped = (known.len() + sent.len()) as u64 - uploaded;
     log(&format!(
         "cache sync: uploaded {uploaded}, skipped {skipped}"
     ));
     Ok((uploaded, skipped))
+}
+
+/// Upload one cache file unless the remote has it. True when it was uploaded.
+async fn ensure_remote(
+    client: &S3Client,
+    key: String,
+    rel: &str,
+    file: &Path,
+    synced: &SyncedCache,
+) -> Result<bool, RigError> {
+    let size = std::fs::metadata(file)
+        .map_err(|e| RigError::new(format!("cannot stat {}: {e}", file.display())))?
+        .len();
+    if synced.contains(&key, size) {
+        return Ok(false);
+    }
+    let present = if cache_metadata_file(rel) {
+        client.head_size(&key).await? == Some(size)
+    } else {
+        client.head(&key).await?
+    };
+    if !present {
+        let bytes = std::fs::read(file)
+            .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
+        log(&format!("cache {rel}: uploading ({} B)", bytes.len()));
+        client.put(&key, &bytes, cache_content_type(rel)).await?;
+    }
+    synced.remember(&key, size);
+    Ok(!present)
 }
 
 fn cache_content_type(rel: &str) -> &'static str {
@@ -310,7 +364,13 @@ pub(crate) fn push_paths_to_cache(
     synced: &SyncedCache,
 ) -> Result<u64, RigError> {
     let cache_dir = default_cache_dir();
-    copy_to_cache(&cache_dir, store_paths)?;
+    {
+        let _copying = synced
+            .copying
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        copy_to_cache(&cache_dir, store_paths)?;
+    }
     let (uploaded, _skipped) =
         sync_binary_cache_to_s3(client, repo, &cache_dir, store_paths, synced)?;
     Ok(uploaded)
@@ -404,6 +464,51 @@ mod tests {
         assert_eq!(sizes.home_size_bytes, 10);
         assert_eq!(sizes.size_bytes, 35);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store path a remote card names needs no request: only what the new
+    /// closure adds is probed and uploaded.
+    #[test]
+    fn a_published_closure_is_not_probed_again() {
+        let s3 = StubS3::start();
+        let cache = TempTree::new("sync-trust");
+        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let shared = "cccccccccccccccccccccccccccccccc";
+        for (hash, references) in [(old, shared), (new, shared), (shared, "")] {
+            cache.write(
+                &format!("{hash}.narinfo"),
+                &format!("URL: nar/{hash}.nar.zst\nReferences: {references}\n"),
+            );
+            cache.write(&format!("nar/{hash}.nar.zst"), hash);
+        }
+        cache.write("nix-cache-info", "StoreDir: /nix/store\n");
+        let sync = |synced: &SyncedCache| {
+            sync_binary_cache_to_s3(
+                &s3.client,
+                "https://repo.test",
+                cache.path(),
+                &[format!("/nix/store/{new}-root")],
+                synced,
+            )
+            .unwrap()
+        };
+
+        // The stub is empty, so a probe of a shared file would upload it.
+        let synced = SyncedCache::default();
+        synced.trust(&format!("/nix/store/{old}-root"));
+        assert_eq!(sync(&synced), (2, 3));
+        let mut keys: Vec<String> = s3.objects().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                format!("/repo/cache/{new}.narinfo"),
+                format!("/repo/cache/nar/{new}.nar.zst"),
+            ]
+        );
+        // Without a card everything is probed, the cache info too.
+        assert_eq!(sync(&SyncedCache::default()), (3, 2));
     }
 
     /// The sync against a stub S3: one object map, answered by HEAD, written by

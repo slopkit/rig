@@ -193,6 +193,10 @@ fn run_creates_once_then_reuses_the_session() {
         "no --pull leaves the choice to the runtime"
     );
     assert_eq!(body["agent"], "deepwriter:latest");
+    assert!(
+        body.get("image").is_none(),
+        "the CLI sends no image: the runtime never read it"
+    );
     // A local runtime binds cwd at the same path.
     let cwd = std::fs::canonicalize(&dir).unwrap();
     assert_eq!(body["workdir"]["kind"], "host");

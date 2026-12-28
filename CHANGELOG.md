@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- `rig publish` takes several images and `--tag` more than once: `rig publish REF REF --tag latest --tag 0.1.0`. The workspace is evaluated once for all of them, the packages build together, and up to 8 images publish at a time. One failed image does not stop the others.
 - `layers/hunt` pins hunt 0.5.1 (from 0.2.0) with the matching skill, and ships `ffmpeg-headless`. With a hosted service and its token, `hunt run` now records a video of each browser Scenario and sends it there, and `agent-browser record` works in agents that compose the layer (the `hunt` agent and Agency's tester). From hunt 0.5.0 a changed screenshot whose Baseline image is missing fails its Step.
 - Added `layers/cinetic`: the `cinetic` and `cinetic-studio` skills from Leonxlnx/cinetic, pinned at one commit, with the Remotion kit's `node_modules` built in Nix, a headless Chrome shell, ffmpeg and ffprobe, and a `python3` with numpy and OpenCV. It composes `node`, allows egress to the media hosts the skills fetch sounds, footage and marks from, and adds an `AGENTS.md` line that tells the agent to create films with `--no-install`, link or copy the kit's `node_modules`, and run `frames.mjs check` before handing over a render. The kit and the headless shell are in the session root's closure. No shipped agent composes it except its demo.
 - Added the `cinetic-demo` agent: OpenCode with `cinetic` and `openrouter`, on OpenRouter's free GLM 5.3.
@@ -85,6 +86,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `rig publish` asks the store far less. A card on the store names its image's store path and is written after the upload, so nothing in that image's closure is checked again: publishing agency's 11 roles went from about 1,200 checks to 52. What is left is checked and uploaded eight files at a time.
+- **Breaking:** `rig publish` takes its source directory as `--path DIR`, not as a second argument, because it now takes several images.
 - `layers.node` puts Node 26 on PATH instead of nixpkgs' default (24). The memory `ask` service, the T3 session view and the cinetic kit run on 26 too, the version Flue already used.
 - `rig box setup` and `services.rig-box` set up the runtime only. T3 Code is an add-on: `rig box setup --with t3-env` (its options are now `--set hostname=…`, `--set connect-for=…` and `--set version=…` in place of `--hostname`, `--connect-for` and `--t3-version`), and `nixosModules.rig-box-t3-env` in place of `nixosModules.rig-box` on NixOS. A box that has T3 keeps it when setup runs again without `--with`. A NixOS box that wants T3 has to change its import.
 - repo.slopkit.dev shows real pull counts. Its pages no longer carry the estimated "Pulls (est.)" numbers `rig publish` derived from a hash of the name and tag: the browser reads the successful pulls of each image from analytics.slopkit.dev (`/public/repo-pulls.json`) and fills the home page total, each row, a card's total and each version. Until that answers, or when it fails, the counts show a dash. Pages published to any other repository show no pull counts. `card.json` and `catalog.json` no longer have `pulls` fields; older files that still do are read as before.
@@ -127,6 +130,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Publishers that overlap no longer drop each other's images from the repo home page. Every publish used to read `catalog.json` at its start and write it back minutes later. Each image now owns `catalog/<agents|layers>/<name>.json`, and the catalog is built from those. A repository that an older rig published to has no such files yet: the first publish lists only the images it wrote, so run `rig publish --all` on it once.
+- `rig publish` no longer fails with "No such file or directory" when two images with the same package are encoded at the same time and the local cache is empty.
 - `t3-env`: a login to a T3 home no longer restarts the T3 server that runs there. T3's launcher compares files with `cmp`, which the home did not have, so it took every login for an update.
 - A session whose turn was cancelled no longer stays `running`: its status went back to `idle` only when a turn ran to its end, so the reaper never parked it.
 - An editor that opens a session it did not create no longer stops it. ACP `session/close` stops a session only for the token whose `session/new` created it; for a session a trigger, the API or another client started it ends that connection's updates, and the running turn goes on. T3 Code closes every session it opens after two idle minutes, which killed agency's sessions mid-turn.

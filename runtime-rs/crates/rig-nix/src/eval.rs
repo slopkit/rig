@@ -549,20 +549,20 @@ fn unknown_kind(kind: &str) -> Error {
     ))
 }
 
-fn layer_missing(name: &str) -> Error {
+pub fn layer_missing(name: &str) -> Error {
     Error::new(format!(
         "layer '{name}' is not in this workspace\nor create it locally: rig layer new {name}"
     ))
 }
 
-fn agent_missing(name: &str) -> Error {
+pub fn agent_missing(name: &str) -> Error {
     Error::new(format!(
         "agent '{name}' not found (agents/{name}). Create it: rig agent new {name}"
     ))
 }
 
 /// Quote a name as a Nix attribute selector, matching `JSON.stringify(name)`.
-fn nix_string(name: &str) -> String {
+pub(crate) fn nix_string(name: &str) -> String {
     serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
 }
 

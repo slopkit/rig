@@ -310,10 +310,13 @@ impl S3Client {
         }
     }
 
+    /// `query` is the canonical query string: sorted by name, both sides
+    /// already percent-encoded. Empty for an object request.
     fn prepare(
         &self,
         method: &str,
         key: &str,
+        query: &str,
         payload_hash: &str,
         extra: &[(&str, &str)],
     ) -> Result<PreparedRequest, RigError> {
@@ -336,7 +339,7 @@ impl S3Client {
         let signed = sign_v4(
             method,
             &target.canonical_uri,
-            "",
+            query,
             &canonical_headers,
             payload_hash,
             &self.region,
@@ -352,10 +355,12 @@ impl S3Client {
             .collect();
         headers.push(("authorization".to_string(), signed.authorization));
 
-        Ok(PreparedRequest {
-            url: target.url,
-            headers,
-        })
+        let url = if query.is_empty() {
+            target.url
+        } else {
+            format!("{}?{query}", target.url)
+        };
+        Ok(PreparedRequest { url, headers })
     }
 
     /// Send one signed request, retrying transient failures.
@@ -371,13 +376,14 @@ impl S3Client {
         &self,
         method: reqwest::Method,
         key: &str,
+        query: &str,
         payload_hash: &str,
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<reqwest::Response, RigError> {
         let mut last_error: Option<reqwest::Error> = None;
         for attempt in 1..=S3_MAX_ATTEMPTS {
-            let prepared = self.prepare(method.as_str(), key, payload_hash, extra)?;
+            let prepared = self.prepare(method.as_str(), key, query, payload_hash, extra)?;
             let mut request = self.http.request(method.clone(), &prepared.url);
             if let Some(bytes) = body {
                 request = request.body(bytes.to_vec());
@@ -428,6 +434,7 @@ impl S3Client {
             .send_with_retry(
                 reqwest::Method::PUT,
                 key,
+                "",
                 &payload_hash,
                 &[("content-type", content_type), ("x-amz-acl", "public-read")],
                 Some(bytes),
@@ -446,7 +453,7 @@ impl S3Client {
     /// Fetch an object. `None` on 404.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, RigError> {
         let response = self
-            .send_with_retry(reqwest::Method::GET, key, EMPTY_SHA256, &[], None)
+            .send_with_retry(reqwest::Method::GET, key, "", EMPTY_SHA256, &[], None)
             .await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -471,7 +478,7 @@ impl S3Client {
     /// caller comparing sizes never mistakes "unknown" for "the same bytes".
     pub async fn head_size(&self, key: &str) -> Result<Option<u64>, RigError> {
         let response = self
-            .send_with_retry(reqwest::Method::HEAD, key, EMPTY_SHA256, &[], None)
+            .send_with_retry(reqwest::Method::HEAD, key, "", EMPTY_SHA256, &[], None)
             .await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -498,7 +505,7 @@ impl S3Client {
     /// Delete an object (idempotent; a missing key is not an error).
     pub async fn delete(&self, key: &str) -> Result<(), RigError> {
         let response = self
-            .send_with_retry(reqwest::Method::DELETE, key, EMPTY_SHA256, &[], None)
+            .send_with_retry(reqwest::Method::DELETE, key, "", EMPTY_SHA256, &[], None)
             .await?;
         let status = response.status();
         if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
@@ -509,6 +516,67 @@ impl S3Client {
             "S3 DELETE {key} failed: {status} {body}"
         )))
     }
+
+    /// Every object under `prefix`, in key order, following continuation tokens.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<ListedObject>, RigError> {
+        let mut objects = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let query = list_query(prefix, token.as_deref());
+            let response = self
+                .send_with_retry(reqwest::Method::GET, "", &query, EMPTY_SHA256, &[], None)
+                .await?;
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .map_err(|e| RigError::new(format!("S3 LIST {prefix} read failed: {e}")))?;
+            if !status.is_success() {
+                return Err(RigError::new(format!(
+                    "S3 LIST {prefix} failed: {status} {body}"
+                )));
+            }
+            let page: ListPage = quick_xml::de::from_str(&body)
+                .map_err(|e| RigError::new(format!("S3 LIST {prefix} is not a listing: {e}")))?;
+            objects.extend(page.contents);
+            match page.next_continuation_token.filter(|_| page.is_truncated) {
+                Some(next) => token = Some(next),
+                None => return Ok(objects),
+            }
+        }
+    }
+}
+
+/// One object of a bucket listing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ListedObject {
+    pub key: String,
+    /// Changes when the object's bytes do.
+    #[serde(rename = "ETag", default)]
+    pub etag: String,
+}
+
+/// The parts of a `ListObjectsV2` answer this client reads.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListPage {
+    #[serde(default)]
+    contents: Vec<ListedObject>,
+    #[serde(default)]
+    is_truncated: bool,
+    #[serde(default)]
+    next_continuation_token: Option<String>,
+}
+
+/// The canonical query of one `ListObjectsV2` page: names in sorted order.
+fn list_query(prefix: &str, token: Option<&str>) -> String {
+    let mut query = String::new();
+    if let Some(token) = token {
+        query.push_str(&format!("continuation-token={}&", uri_encode(token, true)));
+    }
+    query.push_str(&format!("list-type=2&prefix={}", uri_encode(prefix, true)));
+    query
 }
 
 fn apply_headers(
@@ -885,5 +953,51 @@ mod tests {
         };
         client.put("key", b"x", "text/plain").await.unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn list_query_is_sorted_and_encoded() {
+        assert_eq!(
+            list_query("a b/catalog/", None),
+            "list-type=2&prefix=a%20b%2Fcatalog%2F"
+        );
+        assert_eq!(
+            list_query("catalog/", Some("t+/=")),
+            "continuation-token=t%2B%2F%3D&list-type=2&prefix=catalog%2F"
+        );
+    }
+
+    #[test]
+    fn a_listing_page_parses_with_and_without_objects() {
+        let page: ListPage = quick_xml::de::from_str(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>repo</Name><Prefix>catalog/</Prefix><KeyCount>2</KeyCount>
+  <IsTruncated>true</IsTruncated><NextContinuationToken>abc=</NextContinuationToken>
+  <Contents><Key>catalog/a&amp;b.json</Key><LastModified>x</LastModified><ETag>&quot;1&quot;</ETag><Size>3</Size></Contents>
+  <Contents><Key>catalog/c.json</Key><ETag>&quot;2&quot;</ETag></Contents>
+</ListBucketResult>"#,
+        )
+        .unwrap();
+        assert!(page.is_truncated);
+        assert_eq!(page.next_continuation_token.as_deref(), Some("abc="));
+        assert_eq!(
+            page.contents,
+            vec![
+                ListedObject {
+                    key: "catalog/a&b.json".into(),
+                    etag: "\"1\"".into()
+                },
+                ListedObject {
+                    key: "catalog/c.json".into(),
+                    etag: "\"2\"".into()
+                },
+            ]
+        );
+        let empty: ListPage = quick_xml::de::from_str(
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+        )
+        .unwrap();
+        assert!(empty.contents.is_empty() && !empty.is_truncated);
     }
 }

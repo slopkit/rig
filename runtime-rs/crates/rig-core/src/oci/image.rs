@@ -189,16 +189,20 @@ impl BlobStore {
     }
 
     /// Encode a layer into a staging file named after `label`, then move it
-    /// under its digest.
+    /// under its digest. The staging name is unique per call: images encoded at
+    /// the same time share store paths, and two writers of one file would leave
+    /// the second without anything to move.
     pub fn put_layer(
         &self,
         label: &str,
         encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<EncodedLayer>,
     ) -> io::Result<EncodedLayer> {
-        let staging = self
-            .root
-            .join("tmp")
-            .join(format!("{label}.{}", std::process::id()));
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let staging = self.root.join("tmp").join(format!(
+            "{label}.{}.{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -390,6 +394,30 @@ mod tests {
         assert!(blobs.has_blob(&manifest_digest(&a)));
         assert!(blobs.has_blob(&a.config.digest));
         assert!(a.layers.iter().all(|l| blobs.has_blob(&l.digest)));
+    }
+
+    #[test]
+    fn images_encoded_at_once_may_share_store_paths() {
+        let (store, infos) = store_with_paths(&["shared", "other"]);
+        let cache = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::new(cache.path());
+        let shared = &infos[0].store_path;
+        let source = store_path_source(Some(store.path()), shared);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    // Every thread is past the "is it cached" check before the
+                    // first one moves its file into place.
+                    blobs
+                        .put_layer("shared", |out| {
+                            start.wait();
+                            encode_store_path(&source, shared, out)
+                        })
+                        .unwrap();
+                });
+            }
+        });
     }
 
     #[test]

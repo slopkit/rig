@@ -1,5 +1,6 @@
-//! Shared session HTTP wire shapes: workdir kinds, initial work, the session
-//! response view, its nested objects, the session filesystem and attach info.
+//! Shared session HTTP wire shapes: workdir kinds, initial work, the create
+//! request, the session response view, its nested objects, the session
+//! filesystem and attach info.
 //!
 //! The runtime converts its own `SessionRecord` into [`SessionView`] and its
 //! `SessionFs` into [`SessionFsView`] when a route answers; the CLI parses the
@@ -7,8 +8,13 @@
 //! `bagSealed`, `homeToken`, `homeTokenSealed`) have no counterpart here, so
 //! no view can serialize them.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::registry::pull::PullPolicy;
 
 /// Discriminated union of workdir kinds, strict like the TS Zod schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +264,81 @@ pub struct SessionView {
     /// Unknown fields the store round-trips.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Body for `POST /v1/sessions`: the CLI builds it and the runtime parses it.
+///
+/// The union of the CLI's and the runtime's create bodies, with `image` gone:
+/// the CLI sent it and the runtime never read it. `workdir` stays a raw JSON
+/// value so a malformed workdir (an unknown kind or an unknown field inside a
+/// kind) is dropped by [`Self::workdir_spec`] instead of failing the whole
+/// request; the create then keeps the default persistent workdir. Unknown
+/// top-level keys are ignored, and every optional parses from absent or `null`
+/// and omits from the output when absent.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<SessionWork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<Value>,
+    /// Guest path the workdir is bound onto. An editor sends its project
+    /// directory so the agent's file paths resolve there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Workspace directory a catalog agent builds from (`rig run` sends its
+    /// project root). Ignored for image refs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// `missing`, `always` or `never`; absent picks per ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<PullPolicy>,
+}
+
+impl CreateSessionRequest {
+    /// The request's `workdir` parsed strictly: an unknown kind or an unknown
+    /// field inside a kind is `None`, so the create keeps its default
+    /// persistent workdir.
+    pub fn workdir_spec(&self) -> Option<WorkdirSpec> {
+        self.workdir.as_ref().and_then(parse_workdir_spec)
+    }
+
+    /// Store a typed workdir as the wire JSON value, or clear it.
+    ///
+    /// A `WorkdirSpec` is strings and numbers in a tagged enum, so it always
+    /// serializes to a JSON value; `expect` keeps that invariant explicit
+    /// instead of silently clearing the workdir if a future variant breaks it.
+    pub fn set_workdir(&mut self, workdir: Option<WorkdirSpec>) {
+        self.workdir = workdir.map(|spec| {
+            serde_json::to_value(spec).expect("a WorkdirSpec serializes to a JSON value")
+        });
+    }
+}
+
+impl fmt::Debug for CreateSessionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `env` can carry credentials (a token bag's base value, an operator
+        // secret): print its keys only, never its values.
+        let env_keys: Option<Vec<&String>> = self.env.as_ref().map(|env| env.keys().collect());
+        f.debug_struct("CreateSessionRequest")
+            .field("name", &self.name)
+            .field("agent", &self.agent)
+            .field("backend", &self.backend)
+            .field("work", &self.work)
+            .field("workdir", &self.workdir)
+            .field("guest_workdir", &self.guest_workdir)
+            .field("env", &env_keys)
+            .field("workspace", &self.workspace)
+            .field("pull", &self.pull)
+            .finish()
+    }
 }
 
 /// `attachInfo` / `shellInfo` response.
