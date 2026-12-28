@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use rig_runtime_core::bwrap::GUEST_HOME;
+use rig_runtime_core::home_mounts::{home_tail, mounted_homes};
 
 const TCP_LISTEN: &str = "0A";
 
@@ -46,18 +46,6 @@ pub(crate) fn session_serves_in(proc: &Path, home_dir: &str, dest: IpAddr, port:
                 .any(|pid| in_session(&proc.join(pid.to_string()).join("mountinfo"), &tail))
         })
     })
-}
-
-/// `sessions/<id>/home`, the part of a home's path every mount of it ends
-/// with, whatever filesystem prefix the mount table shows.
-fn home_tail(home_dir: &str) -> Option<String> {
-    let parts: Vec<&str> = home_dir.trim_end_matches('/').rsplitn(4, '/').collect();
-    match parts.as_slice() {
-        [home, id, sessions, _] if !id.is_empty() && !home.is_empty() && !sessions.is_empty() => {
-            Some(format!("/{sessions}/{id}/{home}"))
-        }
-        _ => None,
-    }
 }
 
 /// Socket inodes of the LISTEN rows in one `/proc/net/tcp{,6}` table that
@@ -165,44 +153,7 @@ fn in_session(mountinfo: &Path, tail: &str) -> bool {
     let Ok(text) = std::fs::read_to_string(mountinfo) else {
         return false;
     };
-    text.lines().any(|line| {
-        let mut fields = line.split(' ');
-        let (Some(root), Some(point)) = (fields.nth(3), fields.next()) else {
-            return false;
-        };
-        unescape(point) == GUEST_HOME && unescape(root).ends_with(tail)
-    })
-}
-
-/// Undo the octal escapes the mount table uses for space, tab, newline and
-/// backslash.
-fn unescape(field: &str) -> String {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let code = bytes
-            .get(index + 1..index + 4)
-            .filter(|_| bytes[index] == b'\\')
-            .filter(|digits| digits.iter().all(|digit| (b'0'..=b'7').contains(digit)))
-            .map(|digits| {
-                digits
-                    .iter()
-                    .fold(0u32, |value, digit| value * 8 + u32::from(digit - b'0'))
-            })
-            .and_then(|value| u8::try_from(value).ok());
-        match code {
-            Some(value) => {
-                out.push(value);
-                index += 4;
-            }
-            None => {
-                out.push(bytes[index]);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    mounted_homes(&text).contains(tail)
 }
 
 #[cfg(test)]
@@ -339,11 +290,5 @@ mod tests {
             3773
         )
         .is_empty());
-    }
-
-    #[test]
-    fn the_home_tail_is_the_last_three_components() {
-        assert_eq!(home_tail(A).as_deref(), Some("/sessions/aaaa/home"));
-        assert_eq!(home_tail("home").as_deref(), None);
     }
 }
