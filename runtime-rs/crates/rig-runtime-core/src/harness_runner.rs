@@ -825,10 +825,17 @@ pub fn service_work_timeout_ms() -> u64 {
 }
 
 /// `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` — how long a streamed work turn may stay
-/// silent between frames before it fails. Default 30 minutes.
+/// silent between frames before it fails. Default 60 minutes.
 pub fn service_work_idle_timeout_ms() -> u64 {
-    env_ms("RIG_SERVICE_WORK_IDLE_TIMEOUT_MS", 30 * 60_000)
+    env_ms(
+        "RIG_SERVICE_WORK_IDLE_TIMEOUT_MS",
+        DEFAULT_SERVICE_WORK_IDLE_TIMEOUT_MS,
+    )
 }
+
+/// One model call may think for a long time without a frame; an hour of
+/// silence is a stuck turn.
+const DEFAULT_SERVICE_WORK_IDLE_TIMEOUT_MS: u64 = 60 * 60_000;
 
 /// The two clocks on one work POST.
 ///
@@ -1720,6 +1727,11 @@ mod tests {
         let body = http_work_body(None, "go", &serde_json::json!({"k": 1}), None);
         assert!(body.get("idempotencyKey").is_none(), "{body}");
         assert_eq!(body["context"], serde_json::json!({"k": 1}));
+    }
+
+    #[test]
+    fn a_streamed_turn_may_stay_silent_for_an_hour() {
+        assert_eq!(DEFAULT_SERVICE_WORK_IDLE_TIMEOUT_MS, 3_600_000);
     }
 
     #[test]

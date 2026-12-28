@@ -181,12 +181,12 @@ A work POST has two budgets, not one deadline over the body:
   answer with response headers. The service writes them before it awaits settlement
   (`startNdjson` runs before `agent.dispatch`), so a turn that runs for an hour never
   spends this budget. The same setting stays the total budget of one ACP prompt.
-- `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` (default 30 minutes) — how long the stream may stay
+- `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` (default 60 minutes) — how long the stream may stay
   silent between frames. An agent that keeps producing updates may stream for as long as it
   needs; silence means the service is stuck.
 
 A stall or a broken connection settles the turn as `transient` and says which it was, with the
-chunk count: `work POST to … stalled: no frame for 1800000ms after 12 chunk(s)` or `work POST to
+chunk count: `work POST to … stalled: no frame for 3600000ms after 12 chunk(s)` or `work POST to
 … returned 200 and the stream broke after 3 chunk(s): error decoding response body`. Both keep the
 pending turn for replay. Before this the runtime set one `ClientBuilder::timeout` over the whole
 response body, so every turn longer than 10 minutes was cut mid-stream and reported as `work POST
