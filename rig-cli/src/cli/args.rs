@@ -768,16 +768,17 @@ pub enum ConfigCmd {
 
 #[derive(Debug, Args)]
 pub struct PublishArgs {
+    /// Images to publish. Several share one evaluation and one set of tags.
     #[arg(value_name = "REF")]
-    pub reference: Option<String>,
-    /// Source directory when `REF` is an image without a discoverable path.
-    #[arg(value_name = "PATH")]
+    pub references: Vec<String>,
+    /// Source directory of a single image that is not in this workspace.
+    #[arg(long, value_name = "DIR", conflicts_with = "all")]
     pub path: Option<String>,
     /// Publish every catalog layer then agent. `REF` is the repository.
     #[arg(long)]
     pub all: bool,
-    /// Tags to write with `--all`; a tag never implies `:latest`. Repeat to
-    /// write several tags (including `latest`). Default: `latest`.
+    /// Tag to write; a tag never implies `:latest`. Repeat to write several.
+    /// Default: the tag in `REF`, or `latest`.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
     #[arg(long)]

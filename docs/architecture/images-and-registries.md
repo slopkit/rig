@@ -13,7 +13,7 @@ addresses are `rig://<runner>/sessions/<name>` and
 ## S3 image repos
 
 `rig publish s3://bucket[/prefix]/{agents|layers}/name:tag` or
-`rig publish repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
+`rig publish repo.slopkit.dev/<name>:latest` (`--path DIR`; otherwise cwd is searched for
 agent/layer config) uploads a **Nix binary cache** at `$repo/cache/` plus business
 cards and a repo home page. `rig publish --all <repo>` covers the whole catalog,
 minus a layer or agent that sets `publish = false`, and minus every agent that
@@ -153,10 +153,16 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
 
 - Artifacts may carry **any tags**.
 - Prefer **`name:latest`** as the default moving tag; content digests (`name#sha256:…`) remain the source of truth for pulls when pinned.
-- A requested tag is **authoritative**. `rig publish …:v1` publishes and probes `:v1` only — it never mirrors to `:latest`. Move the moving tag with `--tag latest` (`--all` writes every requested tag and treats the first as the primary ref).
+- A requested tag is **authoritative**. `rig publish …:v1` publishes and probes `:v1` only — it never mirrors to `:latest`. Move the moving tag with `--tag latest`.
+- `--tag` repeats, for named images and for `--all`. Named images get **every** requested tag: a tag that already carries this image stays, the others are written. With `--all` the **first** tag decides whether an image changed, so a commit tag is written only for the images that commit changed.
 
 ## Publish skips work it has already done
 
+- One `rig publish` evaluates the workspace once and builds every package together, however many
+  images and tags it was given. A layer that several agents compose is published once, before
+  them. Images are then published several at a time, and one that fails does not stop the others:
+  the command names each failure and exits 1. Prefer one call with many refs to many calls, since
+  each call pays for the evaluation again.
 - `rig publish` reuses `$XDG_CACHE_HOME/rig/nix-cache` and skips `nix copy` when the closure
   is already there. It skips the cache upload and the new card when the remote `card.json`
   for the tag being published already carries this `storePath` (package-less: when that card
@@ -177,9 +183,12 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
 ## `repo.slopkit.dev`
 
 The default named registry is `repo.slopkit.dev`, a Garage website bucket.
-`load_catalog` (`rig-cli/src/registry/publish.rs`) reads `catalog.json` over anonymous
-HTTPS before S3, so a publish never wipes the home page's entries from other publishers;
-publish leaves third-party entries on the home page alone. The bucket, its ingress and CORS
+Several projects publish to it, often at the same time, so no publisher edits `catalog.json`.
+Each image owns one object, `catalog/{agents|layers}/<name>.json`, and `catalog.json` and the
+home page are built from all of them (`rig-cli/src/registry/catalog_store.rs`). Garage has no
+conditional writes to lock with, so a publisher lists the entries again after it wrote the
+catalog and starts over when one changed: whoever writes last has seen every entry. Two
+publishers of the *same* image still race for its tags, and the last one wins. The bucket, its ingress and CORS
 headers are the Push static app `deploy/repo/deploy.nix` (jobs `deploy:repo` / `wait:repo`,
 `staticUpload = false`: Push uploads nothing). `rig publish` in CI uses the Push-created key
 from Secret `slopkit-rig-repo/slopkit-rig-repo-s3`, copied into the masked `AWS_*` CI

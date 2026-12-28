@@ -1,7 +1,7 @@
 mod common;
 
 #[test]
-fn publish_tag_without_all_exits_1() {
+fn publish_with_two_places_for_the_tag_exits_1() {
     let dir = common::temp_dir("publish-tag");
     let assert = common::rig_in(&dir)
         .args(["publish", "repo.slopkit.dev/x:1", "--tag", "dev"])
@@ -10,7 +10,7 @@ fn publish_tag_without_all_exits_1() {
         .code(1);
     let stderr = common::stderr_of(&assert);
     assert!(
-        stderr.contains("publish --tag requires --all"),
+        stderr.contains("names a tag and --tag does too"),
         "got: {stderr:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);

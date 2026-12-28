@@ -1,4 +1,4 @@
-//! `rig publish <ref|path>` and `rig publish --all <repo>`.
+//! `rig publish <ref|path>...` and `rig publish --all <repo>`.
 //!
 //! `publish` absorbs `push`: an image ref publishes to its S3/repo, a
 //! `registry/name@tag` declared in `rig.toml` pushes a flake to a filesystem
@@ -10,12 +10,12 @@ use std::time::Instant;
 use super::looks_like_path;
 use crate::cli::args::PublishArgs;
 use crate::core::error::RigError;
-use crate::core::image_ref::{format_image_ref, is_image_repo_ref, ImageKind, ImageRef};
+use crate::core::image_ref::{is_image_repo_ref, ImageKind, ImageRef};
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::registry::publish::{
-    format_publish_line, parse_publish_args, publish_all, publish_image, push_layer,
-    PublishAllArgs, PublishOpts, SyncedCache, DEFAULT_REPOSITORY,
+    format_publish_line, parse_publish_args, plan_named_images, plan_publish_all, publish_images,
+    push_layer, PublishOutcome, PublishRequest, DEFAULT_REPOSITORY,
 };
 use crate::registry::pull::{find_kit_config, load_kit_config, parse_layer_ref};
 use crate::registry::push_source::{find_push_source, resolve_push_image};
@@ -24,13 +24,13 @@ use rig_core::analytics::lifecycle::{self, PublishCompleted};
 use rig_core::analytics::sanitize::sanitize_agent_ref;
 
 pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
-    let parsed = match parse_publish_args(
-        args.reference.as_deref(),
+    let request = match parse_publish_args(
+        &args.references,
         args.all,
         &args.tags,
         args.system.as_deref(),
     ) {
-        Ok(parsed) => parsed,
+        Ok(request) => request,
         Err(err) => {
             out.error(&err);
             return 1;
@@ -41,85 +41,127 @@ pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
         return 1;
     }
     let started = Instant::now();
-    match parsed {
-        PublishAllArgs::All { repo, tags, system } => {
-            match publish_all(root, &repo, &tags, PublishOpts { tags: None, system }) {
-                Ok(results) => {
-                    for result in results {
-                        out.human(&format_publish_line(&result));
-                        emit_publish(&result.image, AnalyticsResult::Success, None, started);
-                    }
-                    0
-                }
-                Err(err) => {
-                    out.error(&err);
-                    1
-                }
-            }
+    let named = match &request {
+        PublishRequest::Images { images, .. } => images.clone(),
+        PublishRequest::All { .. } => Vec::new(),
+    };
+    let outcomes = match publish(root, cwd, request, args.path.as_deref()) {
+        Ok(Published::Images(outcomes)) => outcomes,
+        Ok(Published::Registry { dest, image }) => {
+            out.human(&dest);
+            emit_publish(&image, AnalyticsResult::Success, None, started);
+            return 0;
         }
-        PublishAllArgs::One { image, system } => {
-            match publish_one(root, cwd, &image, args.path.as_deref(), system) {
-                Ok(published) => {
-                    out.human(&published.line);
-                    emit_publish(&published.image, AnalyticsResult::Success, None, started);
-                    0
-                }
-                Err(err) => {
-                    emit_publish(&image, AnalyticsResult::Failure, Some(&err), started);
-                    out.error(&err);
-                    1
-                }
+        Err(err) => {
+            for image in &named {
+                emit_publish(image, AnalyticsResult::Failure, Some(&err), started);
+            }
+            out.error(&err);
+            return 1;
+        }
+    };
+    let mut code = 0;
+    for outcome in outcomes {
+        match outcome.result {
+            Ok(result) => {
+                out.human(&format_publish_line(&result));
+                emit_publish(&result.image, AnalyticsResult::Success, None, started);
+            }
+            Err(err) => {
+                emit_publish(
+                    &outcome.image,
+                    AnalyticsResult::Failure,
+                    Some(&err),
+                    started,
+                );
+                out.error(&RigError::new(format!(
+                    "publish {} failed: {err}",
+                    outcome.image
+                )));
+                code = 1;
             }
         }
     }
+    code
 }
 
-/// A completed publish: the human line plus the image it landed at.
-struct Published {
-    line: String,
-    image: String,
+/// What a request turned into.
+enum Published {
+    Images(Vec<PublishOutcome>),
+    /// A flake pushed to a filesystem registry of `rig.toml`.
+    Registry {
+        dest: String,
+        image: String,
+    },
 }
 
-/// Publish one ref/path. Returns the line to print and its image reference.
-fn publish_one(
+fn publish(
+    root: &Path,
+    cwd: &Path,
+    request: PublishRequest,
+    path: Option<&str>,
+) -> Result<Published, RigError> {
+    let (images, tags, system) = match request {
+        PublishRequest::All { repo, tags, system } => {
+            let plan = plan_publish_all(root, &repo, &tags, system)?;
+            return publish_images(root, &plan).map(Published::Images);
+        }
+        PublishRequest::Images {
+            images,
+            tags,
+            system,
+        } => (images, tags, system),
+    };
+    if path.is_some() && images.len() > 1 {
+        return Err(RigError::new("publish --path takes one image"));
+    }
+    if let [image] = images.as_slice() {
+        if let Some(dest) = push_to_registry(root, cwd, image, path)? {
+            return Ok(Published::Registry {
+                dest,
+                image: image.clone(),
+            });
+        }
+    }
+    let references = images
+        .iter()
+        .map(|image| resolve_image(root, cwd, image, path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = plan_named_images(&references, &tags, system)?;
+    publish_images(root, &plan).map(Published::Images)
+}
+
+/// `registry/name:tag` naming a `rig.toml` registry: push the flake there.
+/// `None` when the ref names no such registry.
+fn push_to_registry(
     root: &Path,
     cwd: &Path,
     reference: &str,
     path: Option<&str>,
-    system: Option<rig_nix::system::NixSystem>,
-) -> Result<Published, RigError> {
+) -> Result<Option<String>, RigError> {
     let config_path = find_kit_config(root).unwrap_or_else(|| root.join("rig.toml"));
     let cfg = load_kit_config(&config_path)?;
-
-    // `registry/name@tag` naming a `rig.toml` registry: filesystem flake push.
-    if let Ok(parsed) = parse_layer_ref(reference) {
-        if cfg.registries.contains_key(&parsed.registry) {
-            let source = find_push_source(cwd, path, &parsed.name, root, Some(ImageKind::Layer))?;
-            let dest = push_layer(&source.dir, reference, &cfg)?;
-            return Ok(Published {
-                line: dest.to_string_lossy().into_owned(),
-                image: reference.to_string(),
-            });
-        }
+    let Ok(parsed) = parse_layer_ref(reference) else {
+        return Ok(None);
+    };
+    if !cfg.registries.contains_key(&parsed.registry) {
+        return Ok(None);
     }
+    let source = find_push_source(cwd, path, &parsed.name, root, Some(ImageKind::Layer))?;
+    let dest = push_layer(&source.dir, reference, &cfg)?;
+    Ok(Some(dest.to_string_lossy().into_owned()))
+}
 
-    // An image repository ref: S3 publish, discovering the source tree.
+/// The image a ref, a bare workspace name or a source path stands for.
+fn resolve_image(
+    root: &Path,
+    cwd: &Path,
+    reference: &str,
+    path: Option<&str>,
+) -> Result<ImageRef, RigError> {
     if is_image_repo_ref(reference) {
-        let image_ref = resolve_push_image(reference, path, cwd, root)?;
-        let result = publish_image(
-            root,
-            &format_image_ref(&image_ref),
-            PublishOpts { tags: None, system },
-            &SyncedCache::default(),
-        )?;
-        return Ok(Published {
-            line: format_publish_line(&result),
-            image: result.image,
-        });
+        return resolve_push_image(reference, path, cwd, root);
     }
-
-    // A filesystem path or a bare workspace name: resolve the source tree, then
-    // fall through to the S3 publish against the default repository.
     let (source_path, image_name) = match path {
         Some(path) => (Some(path.to_string()), reference.to_string()),
         None if looks_like_path(reference) => {
@@ -128,22 +170,12 @@ fn publish_one(
         None => (None, reference.to_string()),
     };
     let source = find_push_source(cwd, source_path.as_deref(), &image_name, root, None)?;
-    let image_ref = ImageRef {
+    Ok(ImageRef {
         repo: DEFAULT_REPOSITORY.to_string(),
         kind: source.kind,
         name: source.name,
         tag: "latest".to_string(),
         digest: None,
-    };
-    let result = publish_image(
-        root,
-        &format_image_ref(&image_ref),
-        PublishOpts { tags: None, system },
-        &SyncedCache::default(),
-    )?;
-    Ok(Published {
-        line: format_publish_line(&result),
-        image: result.image,
     })
 }
 

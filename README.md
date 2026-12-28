@@ -105,7 +105,8 @@ Bare `name:tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG
 ```bash
 # secrets: copy .env.example → .env (or keyring) via secretspec (AWS_*, …)
 rig publish s3://my-bucket/agents/deepwriter:0.1.0
-rig publish https://repo.slopkit.dev/agents/deepwriter:latest ./agents/deepwriter
+rig publish https://repo.slopkit.dev/agents/deepwriter:latest --path ./agents/deepwriter
+rig publish s3://my-bucket/agents/deepwriter s3://my-bucket/agents/devops --tag latest --tag 0.1.0
 rig publish --all s3://my-bucket --tag latest
 # website = image: https://repo.slopkit.dev/agents/deepwriter/tags/latest
 
