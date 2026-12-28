@@ -175,9 +175,15 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
   local cache: that directory keeps every image built on the machine, and walking it re-PUT
   thousands of unrelated narinfos per publish.
 - A narinfo or `nix-cache-info` is PUT only when the remote object is missing or its size
-  differs, so an unchanged republish uploads nothing and a stale narinfo is still replaced.
+  differs, so an unchanged republish uploads nothing and a stale narinfo is still replaced,
+  unless a card already names its closure (below).
 - One run memoizes the keys it ensured, so a layer published before the agents that compose
   it is not probed again.
+- A card is written after its closure is uploaded, so the store path in a card is the checksum
+  both sides share. The closures named by the cards publish reads anyway (the tags it is asked
+  for) are never probed; only what a new image adds to them is. An object someone deleted from
+  `cache/` by hand is therefore not repaired while a card still names it: remove the image with
+  `rig repo remove` and publish it again.
 - Publish writes exactly the requested tags: no implicit `:latest`, no added SHA tags.
 
 ## `repo.slopkit.dev`

@@ -86,6 +86,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `rig publish` asks the store far less. A card on the store names its image's store path and is written after the upload, so nothing in that image's closure is checked again: publishing agency's 11 roles went from about 1,200 checks to 52. What is left is checked and uploaded eight files at a time.
 - **Breaking:** `rig publish` takes its source directory as `--path DIR`, not as a second argument, because it now takes several images.
 - `layers.node` puts Node 26 on PATH instead of nixpkgs' default (24). The memory `ask` service, the T3 session view and the cinetic kit run on 26 too, the version Flue already used.
 - `rig box setup` and `services.rig-box` set up the runtime only. T3 Code is an add-on: `rig box setup --with t3-env` (its options are now `--set hostname=…`, `--set connect-for=…` and `--set version=…` in place of `--hostname`, `--connect-for` and `--t3-version`), and `nixosModules.rig-box-t3-env` in place of `nixosModules.rig-box` on NixOS. A box that has T3 keeps it when setup runs again without `--with`. A NixOS box that wants T3 has to change its import.

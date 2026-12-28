@@ -751,6 +751,21 @@ impl PublishRun<'_> {
         Ok(())
     }
 
+    /// The closures the read cards name are in the remote cache already. What a
+    /// new image shares with them is not probed again.
+    fn trust_published(&self, tags: &TagPlan) {
+        let cards = tags.unchanged.iter().map(|(_, card)| card);
+        for card in cards.chain(tags.previous.values()) {
+            let Some(closure) = try_closure_for_system(card, self.system) else {
+                continue;
+            };
+            let paths = [closure.store_path, closure.materialize_store_path];
+            for path in paths.into_iter().flatten() {
+                self.synced.trust(&path);
+            }
+        }
+    }
+
     fn versions(&self, kind: ImageKind, name: &str) -> Result<Vec<CardVersion>, RigError> {
         Ok(self
             .store
@@ -786,6 +801,7 @@ impl PublishRun<'_> {
                     && same_published_store(Some(card), &store_path, self.system, None)
             },
         )?;
+        self.trust_published(&tags);
         self.keep_unchanged(ImageKind::Layer, name, &store_path, &tags)?;
         if tags.write.is_empty() {
             let size_bytes = tags
@@ -912,6 +928,7 @@ impl PublishRun<'_> {
                 )
             },
         )?;
+        self.trust_published(&tags);
         self.keep_unchanged(ImageKind::Agent, name, &store_path, &tags)?;
         let layers_uploaded: u64 = layers.iter().map(|published| published.uploaded).sum();
         if tags.write.is_empty() {
