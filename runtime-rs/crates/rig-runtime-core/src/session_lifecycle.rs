@@ -316,6 +316,7 @@ impl SessionRegistry {
                 fresh.status = SessionStatus::Archived;
                 fresh.archived_at = Some(now.to_string());
                 self.db.upsert(&fresh)?;
+                self.bridge.release(id);
                 return Ok(true);
             }
             _ => return Ok(false),
@@ -334,6 +335,7 @@ impl SessionRegistry {
         fresh.status = SessionStatus::Archived;
         fresh.archived_at = Some(now.to_string());
         self.db.upsert(&fresh)?;
+        self.bridge.release(id);
         Ok(true)
     }
 
@@ -1343,6 +1345,33 @@ mod tests {
         assert_eq!(record.status, SessionStatus::Archived);
         assert_eq!(record.archived_at.as_deref(), Some("now"));
         assert!(!registry.archive_session("s1", "later").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_attached_client_follows_a_session_through_archive_and_resume() {
+        let (dir, mut registry) = registry();
+        own_bridge(&mut registry);
+        let store = registry.db.clone();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(&home).unwrap();
+        running_session(&registry, "s1");
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        for status in [SessionStatus::Idle, SessionStatus::Stopped] {
+            let mut record = store.get("s1").unwrap().unwrap();
+            record.status = status;
+            store.upsert(&record).unwrap();
+            let bridge = registry.bridge();
+            bridge.push_update("s1", message());
+            let (mut client, before) = bridge.subscribe_with_snapshot("s1");
+
+            assert!(registry.archive_session("s1", "now").await.unwrap());
+            assert!(bridge.drain_updates("s1").is_empty());
+            registry.resume("s1").await.unwrap();
+            bridge.push_update("s1", message());
+
+            assert_eq!(client.try_recv().unwrap()["content"]["text"], "ok");
+            assert_eq!(bridge.transcript("s1").len(), before.len() + 1);
+        }
     }
 
     #[tokio::test]

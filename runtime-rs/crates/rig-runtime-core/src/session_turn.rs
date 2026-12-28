@@ -66,18 +66,20 @@ where
     F: FnOnce(UpdateCallback) -> Fut,
     Fut: std::future::Future<Output = HarnessRunResult>,
 {
-    enqueue_session_turn_recording(session, work, bridge, turn_id, true, run).await
+    enqueue_session_turn_recording(session, work, bridge, turn_id, true, true, run).await
 }
 
 /// [`enqueue_session_turn`], recording the prompt only when `record_prompt`:
 /// a re-delivered turn whose first run already recorded it passes `false`, so
-/// the transcript holds the prompt once.
+/// the transcript holds the prompt once. `buffer_updates` says whether the
+/// caller hands the turn's updates out with [`AcpBridge::drain_updates`].
 pub async fn enqueue_session_turn_recording<F, Fut>(
     session: &SessionRecord,
     work: Option<&SessionWork>,
     bridge: &AcpBridge,
     turn_id: Option<&str>,
     record_prompt: bool,
+    buffer_updates: bool,
     run: F,
 ) -> HarnessRunResult
 where
@@ -99,6 +101,9 @@ where
         let turn_id = turn_id.clone();
         async move {
             let cancelled = bridge.begin_turn(&session_id, &turn_id);
+            if !buffer_updates {
+                bridge.stop_buffering(&session_id);
+            }
             if record_prompt {
                 begin_session_turn(&bridge, &session_id, &prompt);
             }
@@ -373,6 +378,9 @@ pub(crate) async fn run_and_settle(
         &bridge,
         turn_id.as_deref(),
         record_prompt,
+        // A webhook, a create or a replay has nobody waiting for the updates,
+        // and a streaming prompt reads them from its subscription.
+        false,
         |on_update| async move {
             // Flip to `running` only once the FIFO admits this turn, and back to
             // `idle` when it finishes, so the web/API status reflects whether
@@ -853,6 +861,99 @@ mod registry_turn_tests {
                 .all(|update| update.update.get("costUsd").is_none()),
             "a cost record is never a transcript update"
         );
+    }
+
+    #[tokio::test]
+    async fn a_webhook_turn_buffers_nothing_and_a_prompt_behind_it_gets_its_full_answer() {
+        let says = |text: &str| {
+            serde_json::json!({
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+            })
+        };
+        let settled =
+            serde_json::json!({"ok": true, "stopReason": "end_turn", "output": "done", "code": 0});
+        let (port, _bodies) = scripted_work_service(vec![
+            vec![says("from the webhook"), settled.clone()],
+            vec![says("from the webhook"), settled.clone()],
+            vec![says("full "), says("answer"), settled],
+        ]);
+        let (dir, mut registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        own_bridge(&mut registry);
+        let bridge = registry.bridge().clone();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("harness.json"), r#"{"mode": "service"}"#).unwrap();
+        std::fs::write(
+            home.join("services.json"),
+            serde_json::json!({"services": {"flue": {
+                "command": ["flue-agent-server"],
+                "work": {"kind": "http", "url": format!("http://127.0.0.1:{port}/v1/prompt")}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut session = live_session(&registry, "fake", SessionStatus::Idle);
+        session.fs = Some(
+            serde_json::from_value(serde_json::json!({
+                "homeDir": home.to_string_lossy(),
+                "workdirHostPath": dir.path().to_string_lossy(),
+                "rootStorePath": "/nix/store/none",
+            }))
+            .unwrap(),
+        );
+        registry.db.upsert(&session).unwrap();
+        let webhook = SessionWork {
+            prompt: Some("webhook".into()),
+            context: None,
+        };
+        let mut turns = bridge.turn_events();
+
+        fake.start.release.notify_one();
+        registry
+            .enqueue_turn(session.clone(), webhook.clone())
+            .await
+            .unwrap();
+        assert_eq!(turns.recv().await.unwrap().stop_reason, None);
+        let ended = turns.recv().await.unwrap();
+        assert_eq!(ended.stop_reason.as_deref(), Some("end_turn"));
+        assert!(bridge.drain_updates(&session.id).is_empty());
+
+        fake.start.release.notify_one();
+        registry
+            .enqueue_turn(session.clone(), webhook)
+            .await
+            .unwrap();
+        let running = turns.recv().await.unwrap();
+        assert_eq!(bridge.active_turn(&session.id), Some(running.turn_id));
+        // The way `POST /v1/sessions/:id/acp` runs a prompt.
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": {"prompt": "hi"}
+        });
+        let response =
+            crate::acp::handle_acp_request(&bridge, &session, &request, |prompt, context| {
+                let (session, bridge) = (session.clone(), bridge.clone());
+                async move {
+                    let work = SessionWork {
+                        prompt: Some(prompt),
+                        context,
+                    };
+                    enqueue_session_turn(&session, Some(&work), &bridge, None, |on_update| async {
+                        run_session_harness(&session, Some(&work), Some(on_update), None)
+                            .await
+                            .unwrap()
+                    })
+                    .await
+                }
+            })
+            .await;
+        let texts: Vec<&str> = response["result"]["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|update| update["content"]["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["hi", "full ", "answer"], "{response}");
     }
 
     #[tokio::test]
