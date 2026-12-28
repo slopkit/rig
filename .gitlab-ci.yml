@@ -316,6 +316,8 @@ rust-toolchain-drift:
 # component. When that handoff broke, every push tagged the image with the commit
 # SHA and the gate could never skip, so each pipeline restarted the runtime. The
 # check needs no cluster and no nix; a stub `kubectl` stands in for production.
+# The release upload's test (which package versions it writes) runs here too: it
+# takes under a second, so it gets no job of its own.
 deploy-gate:
   stage: package
   tags:
@@ -323,6 +325,7 @@ deploy-gate:
   needs: []
   script:
     - bash scripts/test-deploy-gate.sh
+    - bash scripts/test-publish-cli.sh
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
