@@ -8,10 +8,10 @@ mr_iid: 282
 The session namespace and identity rules live in one module,
 [`session_ns.rs`](../../../runtime-rs/crates/rig-runtime-core/src/session_ns.rs),
 at 2,488 lines: 1,965 production lines and a 522-line test module holding 14
-tests. The file changed 15 times between 2026-10-20 and 2026-12-29, all 15
-after 2026-11-20. Those changes cover uid allocation, descriptor-only ownership
-walks, holder namespaces, the root sandbox helper, environment wiping, and
-network namespace entry.
+tests. The file changed 15 times between 2026-11-20 and 2026-12-29. Those
+changes cover uid allocation, descriptor-only ownership walks, holder
+namespaces, the root sandbox helper, environment wiping, and network namespace
+entry.
 
 The module already marks three blocks with banners at lines 636, 965 and 1433,
 but it still puts unrelated security rules in one file:
@@ -41,8 +41,9 @@ named in
 of the central security boundaries, and a security review has to read all 1,965
 production lines to check one rule.
 
-The earlier route, ACP transport, session registry, publish and SSH server
-splits left this as the largest security module with no internal boundary.
+Earlier splits of ACP transport, the session registry, publish and the SSH
+server left `session_ns.rs` as the largest module in `rig-runtime-core` with no
+internal boundary.
 
 ## Solution
 
