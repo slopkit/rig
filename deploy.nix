@@ -142,7 +142,7 @@ in
             ];
             # Pile's token (code.slopkit.dev). Its Agency roles substitute
             # from the same cache.
-            pile = "jwt:980e827a98f940e0999b4e452d3f4683";
+            pile = "jwt:4a9a7a4c0850438e9b15cafa6f3db52d";
             scoped = repo: rule: map (tenant: "${tenant}|${repo}=${rule}") tenants;
           in
           builtins.concatStringsSep ";" (
