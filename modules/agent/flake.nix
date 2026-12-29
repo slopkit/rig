@@ -640,6 +640,9 @@
               jq -e '.providers.anthropic | has("package") or has("kind") | not' "$modelsMat/opencode.json" >/dev/null
               jq -e '.providers.anthropic | .env == ["ANTHROPIC_API_KEY"] and .settings == {"cache":{"ttl":"5m"}}' "$modelsMat/opencode.json" >/dev/null
               jq -e '.providers.deepseek.settings == {"baseURL":"https://api.deepseek.com/v1"}' "$modelsMat/opencode.json" >/dev/null
+              # Without a price OpenCode reports every turn as free.
+              jq -e '.providers.deepseek.models["deepseek-v4-flash"] == {"name":"DeepSeek V4 Flash","cost":{"input":0.15,"output":0.6,"cache":{"read":0.003,"write":0}},"limit":{"context":1000000}}' "$modelsMat/opencode.json" >/dev/null
+              jq -e '.providers.anthropic.models | length > 0 and all(has("limit") or has("cost") | not)' "$modelsMat/opencode.json" >/dev/null
               grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
