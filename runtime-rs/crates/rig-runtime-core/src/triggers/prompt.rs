@@ -129,7 +129,7 @@ pub fn trigger_env_key_allowed(key: &str) -> bool {
 /// The image an agent ref names, as session names and triggers compare it:
 /// `repo.slopkit.dev/agency-developer:latest` and `agency-developer` are one.
 fn agent_base(agent: &str) -> String {
-    image_name_base(agent).unwrap_or_else(|_| agent.to_string())
+    default_session_name(agent)
 }
 
 /// A trigger's identity: `<agent>:<provider>:<route>` (the agent's image

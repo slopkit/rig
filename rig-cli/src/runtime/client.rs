@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::core::error::RigError;
+use crate::core::url::encode_path_segment as encode;
 use crate::runtime::endpoint::RuntimeEndpoint;
 use crate::runtime::session::RuntimeSession;
 use rig_core::session_wire::{AttachInfo, CreateSessionRequest};
@@ -873,10 +874,6 @@ pub fn include_query(include: Option<&str>) -> String {
         Some(value) if !value.is_empty() => format!("?include={value}"),
         _ => String::new(),
     }
-}
-
-fn encode(value: &str) -> String {
-    crate::core::url::encode_path_segment(value)
 }
 
 fn connect_error(e: reqwest::Error) -> RigError {
