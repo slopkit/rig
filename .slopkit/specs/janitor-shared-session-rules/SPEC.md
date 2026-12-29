@@ -98,7 +98,10 @@ reserved root edits one rule and both programs move together.
 - Risks to hold constant: no new dependency and no lockfile change; the
   runtime's refusal messages stay byte-for-byte; a path with an unnormalized
   segment keeps its current result on both sides; the CLI's default workdir
-  stays `/home/agent/workdir` when the cwd is refused.
+  stays `/home/agent/workdir` when the cwd is refused. The callers already
+  disagree on `/home/agent/workdir`: the runtime accepts it as the default
+  layout while the CLI refuses every path under `/home/agent`. Change neither
+  answer here.
 
 ## Testing Decisions
 
@@ -112,7 +115,9 @@ reserved root edits one rule and both programs move together.
 - Guest-workdir admission is observed through the CLI predicate tests and the
   runtime workdir refusal tests. Add a parity assertion over the shared
   reserved list and a case for a path under `/home/agent`, so adding a root to
-  the list updates the shared rule without a second test edit.
+  the list updates the shared rule without a second test edit. Pin the one
+  path where the callers disagree, `/home/agent/workdir`, with the runtime
+  accepting it and the CLI refusing it.
 - Tests that need a working bubblewrap host keep their current skip behavior.
   The proof of the change is that runtime callers still compile with the old
   import paths, every existing test name still runs, and the new shared tests
