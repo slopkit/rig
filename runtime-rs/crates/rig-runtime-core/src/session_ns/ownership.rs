@@ -8,10 +8,8 @@ use rig_core::core::error::RigError;
 use crate::log::runtime_log;
 use crate::session_fs::SessionFs;
 
-use super::{
-    data_dir_of, mapped_owner, runtime_is_root, session_identity, shared_workdir, Identity,
-    OWNER_MARKER,
-};
+use super::identity::{data_dir_of, mapped_owner, shared_workdir};
+use super::{runtime_is_root, session_identity, Identity, OWNER_MARKER};
 
 /// How deep the ownership walk goes; deeper entries keep their owner.
 const MAX_WALK_DEPTH: usize = 256;
