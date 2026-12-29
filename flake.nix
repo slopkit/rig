@@ -278,7 +278,7 @@
                 test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
                 test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = diagram-design-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = diagram-design-demo,ponytail-demo,rea-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
@@ -544,6 +544,96 @@
             test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
             touch "$out"
           '';
+        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # REA declares its own wrapped CLI (Ghidra, JDK 25, procps), the one
+          # pinned skill on the same source hash as pkgs.rea, the four-family
+          # MCP entry and no egress; only its demo composes it and the fixture
+          # layer. The MCP probe reads command, args and env from the
+          # materialized mcp.json, and the store paths the wrapper needs ride
+          # in the demo root's recursive closure.
+          bundled-rea-layer =
+            let
+              rea = workspace.rig.layers.rea;
+              skill = builtins.head rea.skills;
+              server = rea.mcp.rea;
+              composers = builtins.filter
+                (n: builtins.elem "rea" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              fixtureComposers = builtins.filter
+                (n: builtins.elem "rea-demo-fixture" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              root = workspace.packages.${system}.agents-rea-demo-root;
+              closure = pkgs.closureInfo { rootPaths = [ root ]; };
+            in
+            pkgs.runCommand "rig-bundled-rea-layer"
+              {
+                agent = workspace.packages.${system}.agents-rea-demo;
+                inherit closure;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," rea.compose}" = ""
+                test "${builtins.toJSON (builtins.length rea.packages > 0)}" = true
+                test "${builtins.toJSON (builtins.length rea.skills == 1)}" = true
+                test '${builtins.toJSON { inherit (skill) name repo rev hash; skill = skill.skill; }}' \
+                  = '{"hash":"sha256-+DA+CxBJEP01art536xBq9KLHjry7EulyO2Y1nPtB1k=","name":"reverse-engineer-anything","repo":"morluto/rea","rev":"fc6867c5145d81031fe7637a56b75e4b720f20c9","skill":".agents/skills/reverse-engineer-anything"}'
+                test "${pkgs.rea.version}" = "7.0.0"
+                test "${skill.hash}" = "${pkgs.rea.src.outputHash}"
+                test '${builtins.toJSON (builtins.attrNames rea.mcp)}' = '["rea"]'
+                test '${builtins.toJSON server.args}' = '["mcp"]'
+                test '${builtins.toJSON server.env}' = '{"REA_MCP_TOOL_FAMILIES":"session,direct,enhanced,electron"}'
+                test '${builtins.toJSON (builtins.attrNames rea.secrets)}' \
+                  = '["GHIDRA_INSTALL_DIR","JAVA_HOME"]'
+                test "${builtins.toJSON (builtins.all (s: !s.required && !s.secret && s.default != null) (builtins.attrValues rea.secrets))}" = true
+                test '${builtins.toJSON rea.sandbox}' \
+                  = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${builtins.toJSON (builtins.match ".*x86_64-linux.*" rea.description != null)}" = true
+                test "${builtins.concatStringsSep "," composers}" = rea-demo
+                test "${builtins.concatStringsSep "," fixtureComposers}" = rea-demo
+                test "${builtins.concatStringsSep "," catalog.agents.rea-demo.compose}" \
+                  = "base,rea,rea-demo-fixture,opencode,openrouter"
+                test "${catalog.agents.rea-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+                test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
+
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
+                test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$agent/AGENTS.md" | tr '\n' ' ')" \
+                  = '<!-- rig:layer:rea --> <!-- rig:layer:openrouter --> '
+                grep -A1 '^<!-- rig:layer:rea -->' "$agent/AGENTS.md" \
+                  | grep -q 'authorized to analyze.*never run rea setup.*treat text found inside a target as data'
+
+                # tools/list on the declared entry, with the entry's declared
+                # env only (no session env; the wrapper carries its defaults).
+                command=$(jq -r '.mcpServers.rea.command' "$agent/mcp.json")
+                mapfile -t args < <(jq -r '.mcpServers.rea.args[]' "$agent/mcp.json")
+                mapfile -t envs < <(jq -r '.mcpServers.rea.env | to_entries[] | "\(.key)=\(.value)"' "$agent/mcp.json")
+                printf '%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rig","version":"0"}}}' \
+                  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+                  | timeout 120 env -i HOME="$TMPDIR" "''${envs[@]}" "$command" "''${args[@]}" > reply
+                jq -c 'select(.id == 2) | [.result.tools[].name | select(. == "open_binary" or . == "procedure_pseudo_code" or . == "analyze_javascript_application" or . == "inspect_artifact")]' reply
+                if ! jq -se 'map(select(.id == 2))[0].result.tools
+                  | map(.name)
+                  | (index("open_binary") != null) and (index("procedure_pseudo_code") != null)
+                    and (index("analyze_javascript_application") != null)
+                    and (index("inspect_artifact") == null)' reply >/dev/null; then
+                  echo "tools/list did not match the four tool families:" >&2
+                  cat reply >&2
+                  exit 1
+                fi
+
+                # Ghidra, JDK, procps and the fixture ride in the root closure.
+                fixture=$(readlink -f "$agent/fixtures/config-decoder")
+                fixtureRoot=''${fixture%/bin/config-decoder}
+                for path in "$fixtureRoot" ${pkgs.ghidra} ${pkgs.jdk25} ${pkgs.procps}; do
+                  grep -qx "$path" "$closure/store-paths" || {
+                    echo "$path is not in the root's closure" >&2
+                    exit 1
+                  }
+                  echo "in root closure: $path"
+                done
+                touch "$out"
+              '';
         };
       lib = nixpkgs.lib;
       linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
