@@ -27,10 +27,8 @@ fn lock_for(home: &Path) -> Arc<std::sync::Mutex<()>> {
 
 /// Read the persisted context, defaulting to `{}` when absent or malformed.
 pub fn read_session_context(home: &Path) -> Value {
-    match crate::beneath::read_home_text(home, CONTEXT_FILE) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or(Value::Object(serde_json::Map::new())),
-        Err(_) => Value::Object(serde_json::Map::new()),
-    }
+    crate::beneath::read_home_json(home, CONTEXT_FILE)
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
 }
 
 /// Deep-merge `overrides` into the persisted context and atomically rewrite
