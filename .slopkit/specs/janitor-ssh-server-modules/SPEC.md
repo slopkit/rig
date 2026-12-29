@@ -1,6 +1,3 @@
----
-mr_iid: 280
----
 # SSH server lives in modules by concern
 
 ## Problem Statement
