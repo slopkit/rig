@@ -47,9 +47,16 @@ server entry and login lifetime, session addressing and forwarding, and channel
 execution. A maintainer changing revocation or login checks opens one module.
 A maintainer changing home addressing or forward policy opens one module that
 holds the policy and its tests. A maintainer changing PTY or pipe behavior
-opens the execution module with the channel jobs. The module's published
+opens the execution module with the channel jobs. The module's crate-visible
 surface, every SSH authentication and forwarding rule, every command outcome,
 and every test name stay as they are.
+
+## Delivery shape
+
+- Size: tiny
+- Shape: single-task
+- Rationale: one mechanical split of one module with no behavior change, one
+  crate and one reviewable diff; an epic would have exactly one task.
 
 ## User Stories
 
@@ -76,7 +83,7 @@ and every test name stay as they are.
   `direct-tcpip`), and channel execution (pending channels, terminal and env
   requests, exec and shell jobs, pipes and PTY pumps). The `russh::server::Handler`
   implementation stays a thin dispatch over those modules. The crate root keeps
-  the published surface (`serve`, `advertised`, `recheck_logins`, `Options`,
+  the crate-visible surface (`serve`, `advertised`, `recheck_logins`, `Options`,
   `API_SUBSYSTEM`) at the same module path.
 - One connection state remains the only owner of the channel map, minted-token
   list, ended watch and login guard. A job receives a snapshot of the state it
@@ -124,7 +131,7 @@ and every test name stay as they are.
 - Changing the `russh` dependency, the runner identity or the host-key format.
 - Moving code to another crate, or changing any module outside the SSH server.
 - Splitting one file per `Handler` method, or renaming tests, handlers or
-  published items.
+  crate-visible items.
 - The session registry, homes, token store and session network modules beyond
   the calls the SSH server already makes.
 
