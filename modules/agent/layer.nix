@@ -118,7 +118,7 @@
     services = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule (import ./service.nix { inherit lib; }));
       default = { };
-      description = "Session services this layer contributes. Collected like mcp. Same-name services merge: env is unioned (later keys win); command/ready/work take the later non-null value.";
+      description = "Session services this layer contributes. Collected like mcp. Same-name services merge: env is unioned (later keys win); command/ready/work/turns take the later non-null value.";
     };
 
     skillLinks = lib.mkOption {

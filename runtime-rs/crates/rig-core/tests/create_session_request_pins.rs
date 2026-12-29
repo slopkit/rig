@@ -17,6 +17,7 @@ fn cli_shaped_request_serializes_to_todays_json_without_image() {
         work: Some(SessionWork {
             prompt: Some("do it".into()),
             context: None,
+            author: None,
         }),
         workdir: None,
         guest_workdir: Some("/home/dev/project".into()),

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Lint (clippy, rustfmt) and test the rig-cli and runtime-rs crates with the
-# pinned Rust toolchain. The release binaries are built by the build-* scripts;
-# this only compiles for lints and tests.
+# Lint (clippy, rustfmt) and test the rig-cli and runtime-rs crates, and the one
+# the pile layer brings, with the pinned Rust toolchain. The release binaries are
+# built by the build-* scripts; this only compiles for lints and tests.
 #
 # The toolchain and its rev-pinned flakes come from scripts/lib/rust-toolchain.sh
 # (scripts/check-rust-toolchain.sh keeps them honest). Needs `mbx` on PATH
@@ -61,7 +61,7 @@ source "$root/scripts/lib/rust-toolchain.sh"
   # Every lint verdict lands before either test build, so a rig-cli lint
   # failure cannot hide whether runtime-rs compiles (job 74974). `mbx` wraps
   # clippy and test with the same cache the release builds use.
-  for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
+  for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml layers/pile/session/Cargo.toml; do
     echo "lint: $manifest"
     mbx clippy --manifest-path "$manifest" --all-targets -- -D warnings
     cargo fmt --manifest-path "$manifest" --all -- --check
@@ -72,7 +72,7 @@ source "$root/scripts/lib/rust-toolchain.sh"
   # test binaries out of the cache there. What a test build compiles is still
   # published, and proc macros were cached by the lint step above.
   if [ "${MBX_REMOTE_MODE:-}" = read-write ]; then export MBX_CACHE_LINKS=0; fi
-  for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
+  for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml layers/pile/session/Cargo.toml; do
     echo "test: $manifest"
     mbx test --manifest-path "$manifest"
   done

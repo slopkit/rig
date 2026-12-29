@@ -1585,6 +1585,7 @@ mod tests {
         let work = SessionWork {
             prompt: Some("hello".into()),
             context: Some(serde_json::json!({"conversationId": "c1", "projectId": 7})),
+            author: None,
         };
         let argv = build_harness_argv(
             &["run".into()],

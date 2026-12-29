@@ -1277,6 +1277,7 @@ mod tests {
         let work = SessionWork {
             prompt: Some("hello".into()),
             context: None,
+            author: None,
         };
         let err = registry
             .enqueue_turn(record, work)
@@ -1337,7 +1338,7 @@ mod tests {
     async fn a_delete_during_a_turn_keeps_its_text_only_with_the_transcript() {
         for retention in [Duration::from_secs(3600), Duration::ZERO] {
             let (_dir, mut registry, _fake) = fake_registry(retention, "fake", Fake::default());
-            own_bridge(&mut registry);
+            registry.own_bridge();
             let bridge = registry.bridge().clone();
             let id = live_session(&registry, "fake", SessionStatus::Running).id;
             bridge.begin_turn(&id, "t1");
@@ -1352,7 +1353,7 @@ mod tests {
     #[tokio::test]
     async fn a_shutdown_stores_the_text_of_a_running_turn() {
         let (_dir, mut registry) = registry();
-        own_bridge(&mut registry);
+        registry.own_bridge();
         registry.bridge().begin_turn("s1", "t1");
         registry.bridge().push_update("s1", message());
         registry
@@ -1367,7 +1368,7 @@ mod tests {
     #[tokio::test]
     async fn every_reader_of_a_stored_transcript_sees_a_running_turns_text() {
         let (dir, mut registry) = registry();
-        own_bridge(&mut registry);
+        registry.own_bridge();
         let bridge = registry.bridge().clone();
         let mut session = running_session(&registry, "s1");
         let session_dir = dir.path().join("sessions/s1");
@@ -1423,7 +1424,7 @@ mod tests {
     #[tokio::test]
     async fn an_attached_client_follows_a_session_through_archive_and_resume() {
         let (dir, mut registry) = registry();
-        own_bridge(&mut registry);
+        registry.own_bridge();
         let store = registry.db.clone();
         let home = dir.path().join("sessions/s1/home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1780,6 +1781,7 @@ mod tests {
         old.work = Some(SessionWork {
             prompt: Some("first prompt".into()),
             context: None,
+            author: None,
         });
         old.recycled_at = Some("2026-10-05T00:00:00.000Z".into());
         old.lifecycle = Some(SessionLifecycle {

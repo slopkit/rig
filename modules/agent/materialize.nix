@@ -242,6 +242,7 @@ let
           privileged = lib.elem "service:${name}" (agent.secretGuard.privileged or [ ]);
         }
         // lib.optionalAttrs (s.ready != null) { ready = s.ready; }
+        // lib.optionalAttrs ((s.turns or null) != null) { inherit (s) turns; }
         // lib.optionalAttrs (s.work != null) {
           work =
             if s.work.kind == "http" then

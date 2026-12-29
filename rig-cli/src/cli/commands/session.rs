@@ -254,6 +254,7 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         work: args.prompt.map(|prompt| SessionWork {
             prompt: Some(prompt.to_string()),
             context: None,
+            author: None,
         }),
         workdir: None,
         guest_workdir: None,

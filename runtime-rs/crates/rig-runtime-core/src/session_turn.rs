@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_rfc3339_millis;
-use rig_core::session_wire::SessionWork;
+use rig_core::session_wire::{PromptAuthor, SessionWork};
 use serde_json::Value;
 
 use crate::acp::{begin_session_turn, complete_session_turn, AcpBridge};
@@ -18,6 +18,7 @@ use crate::log::runtime_log;
 use crate::session::{SessionRecord, SessionStatus};
 use crate::sessions::SessionRegistry;
 use crate::store::SessionStore;
+use crate::turn_watch;
 use rig_core::session_wire::PendingTurn;
 
 /// Build a callback that records a harness update into the ACP bridge.
@@ -31,6 +32,17 @@ pub fn bridge_update_callback(bridge: &AcpBridge, session_id: &str) -> UpdateCal
     let session_id = session_id.to_string();
     Arc::new(move |update: &Value| {
         bridge.push_update(&session_id, update.clone());
+    })
+}
+
+/// [`bridge_update_callback`], telling the services that watch the turn first:
+/// recording an update writes to the database.
+fn watched_updates(bridge: &AcpBridge, session_id: &str, turn_id: &str) -> UpdateCallback {
+    let record = bridge_update_callback(bridge, session_id);
+    let (session_id, turn_id) = (session_id.to_string(), turn_id.to_string());
+    Arc::new(move |update: &Value| {
+        turn_watch::update(&session_id, &turn_id, update);
+        record(update);
     })
 }
 
@@ -88,6 +100,7 @@ where
 {
     let session_id = session.id.clone();
     let prompt = work.and_then(|w| w.prompt.clone()).unwrap_or_default();
+    let author = work.and_then(|w| w.author.clone());
     let bridge = bridge.clone();
     // A turn nobody names (a create's initial work, a replay) still gets an id,
     // so a client that follows the session can tell its turns apart.
@@ -99,15 +112,17 @@ where
         let bridge = bridge.clone();
         let session_id = session_id.clone();
         let turn_id = turn_id.clone();
+        let author = author.clone();
         async move {
             let cancelled = bridge.begin_turn(&session_id, &turn_id);
             if !buffer_updates {
                 bridge.stop_buffering(&session_id);
             }
             if record_prompt {
-                begin_session_turn(&bridge, &session_id, &prompt);
+                begin_session_turn(&bridge, &session_id, &prompt, author.as_ref());
             }
-            let on_update = bridge_update_callback(&bridge, &session_id);
+            turn_watch::turn_started(&session_id, &turn_id);
+            let on_update = watched_updates(&bridge, &session_id, &turn_id);
             let result = tokio::select! {
                 result = run(on_update) => {
                     let result = fill_empty_error_output(result);
@@ -131,6 +146,9 @@ where
                     }
                 }
             };
+            // The last tool call is over, and a service may still look at what it
+            // did. Whoever acts on the end of the turn finds that done.
+            turn_watch::turn_ended(&session_id, &turn_id, &result.stop_reason).await;
             bridge.end_turn(&session_id, &result.stop_reason);
             result
         }
@@ -150,21 +168,24 @@ impl SessionRegistry {
         session: SessionRecord,
         prompt: String,
     ) -> crate::harness_runner::HarnessRunResult {
-        self.run_turn_and_wait_with_turn(session, prompt, None)
+        self.run_turn_and_wait_with_turn(session, prompt, None, None)
             .await
     }
 
     /// As [`Self::run_turn_and_wait`], but stamps `turn_id` into
-    /// `_meta.turnId` on every update the turn emits.
+    /// `_meta.turnId` on every update the turn emits, and says in the
+    /// transcript who wrote the prompt.
     pub async fn run_turn_and_wait_with_turn(
         &self,
         session: SessionRecord,
         prompt: String,
+        author: Option<PromptAuthor>,
         turn_id: Option<&str>,
     ) -> crate::harness_runner::HarnessRunResult {
         let work = SessionWork {
             prompt: Some(prompt),
             context: None,
+            author,
         };
         if let Err(err) = self.refuse_when_draining(&session, "prompt") {
             return HarnessRunResult::failed(err.message, true);
@@ -702,6 +723,7 @@ mod registry_turn_tests {
         let work = SessionWork {
             prompt: Some("do the thing".into()),
             context: None,
+            author: None,
         };
         session.pending_turn = Some(PendingTurn {
             key: "turn-1".into(),
@@ -958,7 +980,7 @@ mod registry_turn_tests {
         ]);
         let (dir, mut registry, fake) =
             fake_registry(Duration::from_secs(3600), "fake", Fake::default());
-        own_bridge(&mut registry);
+        registry.own_bridge();
         let bridge = registry.bridge().clone();
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -985,6 +1007,7 @@ mod registry_turn_tests {
         let webhook = SessionWork {
             prompt: Some("webhook".into()),
             context: None,
+            author: None,
         };
         let mut turns = bridge.turn_events();
 
@@ -1016,6 +1039,7 @@ mod registry_turn_tests {
                     let work = SessionWork {
                         prompt: Some(prompt),
                         context,
+                        author: None,
                     };
                     enqueue_session_turn(&session, Some(&work), &bridge, None, |on_update| async {
                         run_session_harness(&session, Some(&work), Some(on_update), None)
@@ -1182,6 +1206,7 @@ mod tests {
                 let work = SessionWork {
                     prompt: Some("hi".into()),
                     context: None,
+                    author: None,
                 };
                 enqueue_session_turn(
                     &session,
@@ -1270,6 +1295,7 @@ mod tests {
                 let work = SessionWork {
                     prompt: Some(turn.to_string()),
                     context: None,
+                    author: None,
                 };
                 enqueue_session_turn(
                     &session,
@@ -1329,6 +1355,7 @@ mod tests {
         let work = SessionWork {
             prompt: Some("go".into()),
             context: None,
+            author: None,
         };
         let id = session.id.clone();
         let mut events = bridge.turn_events();
@@ -1361,5 +1388,84 @@ mod tests {
             }
         });
         assert_eq!(next.await.stop_reason, "end_turn");
+    }
+
+    /// A service that watches turns hears of a call before anybody hears that
+    /// the turn ended, and the turn ends only when it settled. The same when the
+    /// turn is cancelled in the middle of a call.
+    #[tokio::test]
+    async fn a_turn_ends_after_the_services_that_watch_it_settled() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        let id = format!("s-watch-{}", uuid::Uuid::new_v4());
+        let session = SessionRecord::new(id.clone(), None, "echo".into(), "nix".into(), "t".into());
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (output, input) = tokio::io::split(ours);
+        let turns = crate::turn_watch::TurnWatch { settle_ms: 60_000 };
+        let logs = SessionLogStore::new(1024);
+        crate::turn_watch::register(&id, "watch", &turns, input, output, logs);
+        let service = {
+            let (bridge, id) = (bridge.clone(), id.clone());
+            tokio::spawn(async move {
+                let (hears, mut says) = tokio::io::split(theirs);
+                let mut hears = BufReader::new(hears).lines();
+                let mut heard = Vec::new();
+                while let Some(line) = hears.next_line().await.unwrap() {
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    let turn = event["turnId"].as_str().unwrap().to_string();
+                    heard.push(format!("{} {turn}", event["event"].as_str().unwrap()));
+                    if event["event"] == "toolCall" && turn == "t2" {
+                        assert!(bridge.cancel_turn(&id, &turn));
+                    }
+                    if event["event"] == "turnEnded" {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        assert_eq!(bridge.active_turn(&id).as_deref(), Some(turn.as_str()));
+                        says.write_all(format!("{{\"settled\":\"{turn}\"}}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+                heard
+            })
+        };
+        let work = SessionWork {
+            prompt: Some("go".into()),
+            ..Default::default()
+        };
+        for (turn, stop) in [("t1", "end_turn"), ("t2", "cancelled")] {
+            let result = enqueue_session_turn(
+                &session,
+                Some(&work),
+                &bridge,
+                Some(turn),
+                |tell| async move {
+                    tell(&json!({
+                        "sessionUpdate": "tool_call", "toolCallId": "c", "status": "in_progress",
+                    }));
+                    if turn == "t2" {
+                        std::future::pending::<()>().await;
+                    }
+                    HarnessRunResult {
+                        stop_reason: "end_turn".into(),
+                        streamed_updates: true,
+                        ..Default::default()
+                    }
+                },
+            );
+            assert_eq!(result.await.stop_reason, stop);
+            assert!(bridge.active_turn(&id).is_none());
+        }
+        crate::turn_watch::unregister(&id);
+        assert_eq!(
+            service.await.unwrap(),
+            [
+                "turnStarted t1",
+                "toolCall t1",
+                "turnEnded t1",
+                "turnStarted t2",
+                "toolCall t2",
+                "turnEnded t2",
+            ]
+        );
     }
 }

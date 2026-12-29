@@ -508,6 +508,7 @@ mod tests {
                 work: SessionWork {
                     prompt: Some("hello".into()),
                     context: Some(serde_json::json!({"conversationId": "c1"})),
+                    author: None,
                 },
                 receipt: Some(serde_json::json!({"submissionId": "sub_ik_1"})),
                 started: true,
