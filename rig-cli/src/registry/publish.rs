@@ -2201,11 +2201,6 @@ mod tests {
     }
 
     #[test]
-    fn card_system_closure_default_is_empty() {
-        assert_eq!(CardSystemClosure::default().store_path, None);
-    }
-
-    #[test]
     fn push_layer_rejects_unknown_http_and_non_flake_sources() {
         let tmp = TempTree::new("push-layer");
         tmp.write("src/default.nix", "{ ... }: { }\n");

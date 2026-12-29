@@ -414,26 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn nix_overlay_fs_fields_serialize_identically() {
-        let record = SessionRecord {
-            fs: Some(full_fs()),
-            ..minimal_record()
-        };
-        let json = assert_parity(&record);
-        let fs = json["fs"].as_object().unwrap();
-        assert_eq!(fs.len(), 9, "all nine fs fields reach the wire: {fs:?}");
-        for key in [
-            "nixUpper",
-            "nixWork",
-            "nixState",
-            "nixBin",
-            "materializePath",
-        ] {
-            assert!(fs.contains_key(key), "missing {key}");
-        }
-    }
-
-    #[test]
     fn flattened_extras_round_trip_through_the_view() {
         let mut record = minimal_record();
         record

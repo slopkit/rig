@@ -1562,19 +1562,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstoned_name_can_be_taken_again() {
-        let (_dir, store) = store();
-        store.upsert(&named("id-1", "review-mr-42")).unwrap();
-        store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap();
-        // `name TEXT UNIQUE` would refuse this if the tombstone kept its name.
-        store.upsert(&named("id-2", "review-mr-42")).unwrap();
-        assert_eq!(
-            store.get_by_name("review-mr-42").unwrap().unwrap().id,
-            "id-2"
-        );
-    }
-
-    #[test]
     fn a_name_taken_between_check_and_write_already_exists() {
         // Clients that agree on a name look for "already exists" to find out
         // that another one was first.

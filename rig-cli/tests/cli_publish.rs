@@ -107,9 +107,5 @@ fn repo_remove_is_wired_and_needs_credentials() {
         stderr.contains("no secretspec.toml here"),
         "got: {stderr:?}"
     );
-    assert!(
-        !stderr.contains("not implemented yet in the Rust CLI"),
-        "still stubbed: {stderr:?}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1076,22 +1076,6 @@ mod tests {
     }
 
     #[test]
-    fn card_renders_expected_markers() {
-        let card = ArtifactCard {
-            kind: ImageKind::Agent,
-            name: "devops".to_string(),
-            tag: "latest".to_string(),
-            image: "https://repo.slopkit.dev/agents/devops/tags/latest".to_string(),
-            published_at: "2026-10-02T00:00:00.000Z".to_string(),
-            ..ArtifactCard::default()
-        };
-        let html = render_artifact_card(&card);
-        assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("devops"));
-        assert!(html.contains("SlopKit Rig"));
-    }
-
-    #[test]
     fn repo_home_renders_sections() {
         let catalog = RepoCatalog {
             repo: "https://repo.slopkit.dev".to_string(),

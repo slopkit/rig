@@ -358,10 +358,4 @@ mod tests {
             vec!["/bin/sh", "-c", "sh -c 'uname -m'"]
         );
     }
-
-    #[test]
-    fn a_url_runtime_wins_over_saved_names() {
-        let value = "https://rig-runtime.example";
-        assert!(value.contains("://"));
-    }
 }

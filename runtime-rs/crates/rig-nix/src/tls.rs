@@ -392,13 +392,6 @@ mod tests {
             bundle,
             b"-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\naGk=\n-----END CERTIFICATE-----\n".to_vec()
         );
-        assert_eq!(
-            bundle
-                .windows(b"-----BEGIN CERTIFICATE-----".len())
-                .filter(|window| *window == b"-----BEGIN CERTIFICATE-----")
-                .count(),
-            2
-        );
     }
 
     #[test]
