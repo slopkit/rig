@@ -21,7 +21,7 @@ use rig_core::registry::pull::{
 };
 use rig_core::registry::store_trust::{is_trusted_pull, TRUSTED_REGISTRIES_ENV};
 use rig_nix::build::build_out_path;
-use rig_nix::eval::eval_catalog;
+use rig_nix::eval::{eval_agent_names, eval_catalog, eval_one_agent, AgentMeta, Catalog};
 use rig_nix::system::host_nix_system;
 
 use crate::backends::{ensure_suspendable, Backend, Capabilities, Fetch};
@@ -96,6 +96,38 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     } else {
         AgentSource::Image(format!("{trimmed}:latest"))
     }
+}
+
+/// The workspace agent `name`, by its directory name, in any case. `alone`
+/// evaluates one agent. When it does not answer, `names` tells whether the
+/// agent is absent or written in another case. Whatever those leave open, a
+/// broken agent above all, the whole `catalog` decides, and its error is the
+/// one to show.
+fn catalog_agent(
+    name: &str,
+    alone: impl Fn(&str) -> Result<AgentMeta, rig_nix::Error>,
+    names: impl FnOnce() -> Result<BTreeMap<String, String>, rig_nix::Error>,
+    catalog: impl FnOnce() -> Result<Catalog, rig_nix::Error>,
+) -> Result<AgentMeta, RigError> {
+    if let Ok(agent) = alone(name) {
+        return Ok(agent);
+    }
+    let missing = || RigError::new(format!("agent '{name}' is not in the workspace catalog"));
+    if let Some(names) = names().ok().filter(|names| !names.contains_key(name)) {
+        let key = names.keys().find(|key| key.eq_ignore_ascii_case(name));
+        if let Ok(agent) = alone(key.ok_or_else(missing)?) {
+            return Ok(agent);
+        }
+    }
+    let mut agents = catalog()?.agents;
+    if let Some(agent) = agents.remove(name) {
+        return Ok(agent);
+    }
+    agents
+        .into_iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, agent)| agent)
+        .ok_or_else(missing)
 }
 
 /// A root runtime evaluates and builds a catalog as root, with no sandbox and
@@ -319,20 +351,12 @@ impl NixBackend {
     }
 
     fn resolve_catalog_outputs(&self, name: &str) -> Result<ResolvedOutputs, RigError> {
-        let catalog = eval_catalog(&self.workspace_root)?;
-        let resolved = catalog
-            .agents
-            .get(name)
-            .or_else(|| {
-                catalog
-                    .agents
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| value)
-            })
-            .ok_or_else(|| {
-                RigError::new(format!("agent '{name}' is not in the workspace catalog"))
-            })?;
+        let resolved = catalog_agent(
+            name,
+            |key| eval_one_agent(&self.workspace_root, key),
+            || eval_agent_names(&self.workspace_root),
+            || eval_catalog(&self.workspace_root),
+        )?;
         let resolved_name = if resolved.name.is_empty() {
             name.to_string()
         } else {
@@ -799,6 +823,239 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn a_catalog_agent_is_evaluated_alone_and_a_broken_one_has_the_catalogs_error() {
+        let agent = || AgentMeta {
+            name: "echo".to_string(),
+            ..Default::default()
+        };
+        let alone = |key: &str| match key {
+            "Echo" => Ok(agent()),
+            _ => Err(rig_nix::Error::new("not there or broken")),
+        };
+        let names = || {
+            Ok(["Echo", "Broken"]
+                .map(|key| (key.to_string(), key.to_string()))
+                .into())
+        };
+        let unasked = || panic!("asked for the whole catalog");
+        let found = catalog_agent("Echo", alone, || panic!("asked for every name"), unasked);
+        assert_eq!(found.unwrap().name, "echo");
+        let other_case = catalog_agent("echo", alone, names, unasked);
+        assert_eq!(other_case.unwrap().name, "echo");
+        let missing = catalog_agent("nope", alone, names, unasked);
+        assert_eq!(
+            missing.unwrap_err().message,
+            "agent 'nope' is not in the workspace catalog"
+        );
+        for broken in ["Broken", "broken"] {
+            let whole = || Err(rig_nix::Error::new("what nix says"));
+            let err = catalog_agent(broken, alone, names, whole).unwrap_err();
+            assert_eq!(err.message, "what nix says");
+        }
+        // No names to go by: the whole catalog answers, as it always did.
+        let whole = || {
+            Ok(Catalog {
+                agents: [("Echo".to_string(), agent())].into(),
+                ..Default::default()
+            })
+        };
+        let no_names = || Err(rig_nix::Error::new("no names"));
+        let broken = |_: &str| Err(rig_nix::Error::new("no"));
+        assert_eq!(
+            catalog_agent("ECHO", broken, no_names, whole).unwrap().name,
+            "echo"
+        );
+    }
+
+    /// The quick lookups against the whole evaluation, with a real nix: over
+    /// this repository's own agents, and over small flakes that are broken or
+    /// odd in one place each. The same names, fields and error texts.
+    #[test]
+    #[ignore = "needs nix, and evaluates this repository's whole catalog"]
+    fn quick_lookups_answer_what_the_whole_catalog_answers() {
+        use rig_core::session::agent::{resolve_agent_name, resolve_session_agent};
+        use rig_nix::eval::{eval_agent_summaries, eval_layer_summaries};
+        let good = |name: &str| {
+            format!(
+                r#"{{ name = "{name}"; description = "d"; compose = [ "base" ]; publish = false; }}"#
+            )
+        };
+        let layer = r#"{ name = "base"; description = "b"; compose = [ ]; publish = true; }"#;
+        let flake = |agents: &str, layers: &str| {
+            format!("{{ outputs = _: {{ rig.catalog = {{ agents = {{ {agents} }}; layers = {{ {layers} }}; }}; }}; }}")
+        };
+        let base = format!("base = {layer};");
+        let one = format!("a = {};", good("a"));
+        let flakes = [
+            (
+                "healthy",
+                flake(&format!("{one} B = {};", good("B")), &base),
+            ),
+            (
+                "renamed",
+                flake(&format!("{one} dir = {};", good("other")), &base),
+            ),
+            (
+                "swapped",
+                flake(&format!("a = {}; b = {};", good("b"), good("a")), &base),
+            ),
+            ("empty", flake("", "")),
+            (
+                "odd-name",
+                flake(&format!(r#"{one} "x%y z" = {};"#, good("x%y z")), &base),
+            ),
+            (
+                "throws",
+                flake(&format!(r#"{one} bad = throw "bad agent";"#), &base),
+            ),
+            (
+                "field-throws",
+                flake(
+                    &format!(
+                        r#"{one} bad = {} // {{ skills = throw "bad skill"; }};"#,
+                        good("bad")
+                    ),
+                    &base,
+                ),
+            ),
+            (
+                "name-throws",
+                flake(
+                    &format!(
+                        r#"{one} bad = {} // {{ name = throw "bad name"; }};"#,
+                        good("bad")
+                    ),
+                    &base,
+                ),
+            ),
+            (
+                "null-field",
+                flake(
+                    &format!("{one} bad = {} // {{ compose = null; }};", good("bad")),
+                    &base,
+                ),
+            ),
+            (
+                "bare",
+                flake(r#"a = { name = "a"; };"#, r#"base = { name = "base"; };"#),
+            ),
+            ("layer-throws", flake(&one, r#"base = throw "bad layer";"#)),
+            ("undefined", flake("a = nowhere;", &base)),
+            ("no-catalog", "{ outputs = _: { }; }".to_string()),
+            (
+                "no-agents",
+                "{ outputs = _: { rig.catalog.layers = { }; }; }".to_string(),
+            ),
+            ("syntax", "{ outputs = _: {".to_string()),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")];
+        for (name, text) in &flakes {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("flake.nix"), text).unwrap();
+            roots.push(root);
+        }
+        let mut compared = 0;
+        for root in &roots {
+            let whole = eval_catalog(root);
+            let at = root.file_name().unwrap_or_default().to_string_lossy();
+            let error = |err: &rig_nix::Error| err.message.clone();
+            let mut inputs: Vec<String> =
+                ["a", "A", "b", "bad", "other", "dir", "x%y z", "%61", "nope"]
+                    .map(str::to_string)
+                    .into();
+            if let Ok(catalog) = &whole {
+                inputs.extend(catalog.agents.keys().cloned());
+                // Where a kind is missing the listing takes the whole catalog.
+                let agents = match eval_agent_summaries(root) {
+                    Err(_) if catalog.agents.is_empty() => Default::default(),
+                    agents => agents.unwrap(),
+                };
+                let layers = eval_layer_summaries(root).unwrap();
+                assert!(agents.keys().eq(catalog.agents.keys()), "{at}");
+                assert!(layers.keys().eq(catalog.layers.keys()), "{at}");
+                for (key, agent) in &catalog.agents {
+                    let quick = &agents[key];
+                    assert_eq!(
+                        (&quick.compose, quick.publish),
+                        (&agent.compose, agent.publish),
+                        "{at}"
+                    );
+                }
+                for (key, layer) in &catalog.layers {
+                    let quick = &layers[key];
+                    assert_eq!(
+                        (&quick.description, &quick.compose, quick.publish),
+                        (&layer.description, &layer.compose, layer.publish),
+                        "{at}"
+                    );
+                }
+            }
+            for input in &inputs {
+                let itself = eval_one_agent(root, input).is_ok();
+                let cli = resolve_session_agent(root, dir.path(), input)
+                    .map(|found| found.agent)
+                    .map_err(|err| err.message);
+                let runtime = catalog_agent(
+                    input,
+                    |key| eval_one_agent(root, key),
+                    || eval_agent_names(root),
+                    || eval_catalog(root),
+                )
+                .map(|agent| (agent.name, agent.avatar))
+                .map_err(|err| err.message);
+                match &whole {
+                    Ok(catalog) => {
+                        let names: Vec<String> = catalog
+                            .agents
+                            .values()
+                            .map(|agent| agent.name.clone())
+                            .collect();
+                        let old = resolve_agent_name(input, &names).map_err(|err| err.message);
+                        assert_eq!(cli, old, "{at}: {input}");
+                        let old = catalog
+                            .agents
+                            .get(input)
+                            .or_else(|| {
+                                let mut agents = catalog.agents.iter();
+                                agents
+                                    .find(|(key, _)| key.eq_ignore_ascii_case(input))
+                                    .map(|(_, agent)| agent)
+                            })
+                            .map(|agent| (agent.name.clone(), agent.avatar.clone()))
+                            .ok_or(format!("agent '{input}' is not in the workspace catalog"));
+                        assert_eq!(runtime, old, "{at}: {input}");
+                    }
+                    // Another agent's fault: this one may answer, or be named
+                    // as absent when every name could be read.
+                    Err(_) if itself || input.eq_ignore_ascii_case("a") => {}
+                    Err(err) => {
+                        let absent = eval_agent_names(root).is_ok_and(|names| {
+                            !names.keys().any(|key| key.eq_ignore_ascii_case(input))
+                        });
+                        if absent {
+                            assert!(
+                                cli.unwrap_err().starts_with("unknown agent"),
+                                "{at}: {input}"
+                            );
+                            assert!(
+                                runtime.unwrap_err().contains("is not in the workspace"),
+                                "{at}"
+                            );
+                        } else {
+                            assert_eq!(cli.unwrap_err(), error(err), "{at}: {input}");
+                            assert_eq!(runtime.unwrap_err(), error(err), "{at}: {input}");
+                        }
+                    }
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared > 100, "{compared}");
     }
 
     #[test]
