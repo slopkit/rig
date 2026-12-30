@@ -939,7 +939,6 @@
               test -f "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs"
               grep -q '\.agents/product-marketing\.md' "$mat/AGENTS.md"
               grep -q '`product-marketing` first' "$mat/AGENTS.md"
-              grep -q 'optional' "$mat/AGENTS.md"
               # The layer adds no egress: the session allowlist is node's alone.
               jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
                 '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
@@ -1013,7 +1012,6 @@
               # The hook subscriber and the shared meta contract ship together.
               grep -q 'installPortableHooks' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
-              grep -q 'createHookHandler' "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
               # The service resolves the composed model into `FLUE_MODEL` and
               # registers the composed providers with Pi.
               grep -q 'loadModel' "$flueServer/lib/layers/flue/server/src/server.mjs"

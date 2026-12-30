@@ -122,7 +122,7 @@ impl RemoteSync {
 
 impl SyncControl for RemoteSync {
     fn session_started(&self, session: &str, local_path: &str, remote_path: &str) {
-        let prepared = AutobahnSync::prepare(session, None, &self.runtime, local_path, remote_path);
+        let prepared = AutobahnSync::prepare(session, &self.runtime, local_path, remote_path);
         match prepared {
             Ok(sync) => {
                 if let Err(err) = sync.start() {
@@ -154,7 +154,6 @@ impl AutobahnSync {
     /// `session_started` is a no-op: the group already names both paths.
     pub fn prepare(
         session: &str,
-        session_name: Option<&str>,
         runtime: &str,
         local_path: &str,
         remote_path: &str,
@@ -163,7 +162,7 @@ impl AutobahnSync {
         let dir = Path::new(&home).join(".autobahn");
         std::fs::create_dir_all(&dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
-        let group = group_name(session, session_name);
+        let group = group_name(session, None);
         let host = format!("rig-{session}");
 
         let rig = std::env::current_exe()

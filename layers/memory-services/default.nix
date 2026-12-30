@@ -72,12 +72,10 @@ in
   secrets = {
     MEM_ASK_TOKEN = {
       description = "Rig JWT for `ask`: session:create and acp, limited to the memory-ask agent, its bag holding the agent's model key";
-      required = false;
       secret = true;
     };
     MEM_ASK_RUNTIME_URL = {
       description = "Rig runtime `ask` creates memory-ask sessions on (default RIG_RUNTIME_URL)";
-      required = false;
     };
   };
 

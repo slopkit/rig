@@ -74,7 +74,6 @@ pub struct TriggerProvider {
     pub id: String,
     pub auth: ProviderAuth,
     pub routes: Vec<ProviderRoute>,
-    /// Declaration order is preserved by the JSON object ordering.
     #[serde(default)]
     pub kinds: BTreeMap<String, ProviderKind>,
 }

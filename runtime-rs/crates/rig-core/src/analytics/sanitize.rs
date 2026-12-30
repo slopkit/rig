@@ -126,9 +126,6 @@ pub fn sanitize_repository(reference: &str) -> Option<&'static str> {
 /// Classify a runtime without retaining its host, path, query, or token.
 pub fn sanitize_runtime_url(url: Option<&str>) -> Option<&'static str> {
     let url = url?;
-    if url.trim().is_empty() {
-        return None;
-    }
     let parsed = url::Url::parse(url).ok()?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;

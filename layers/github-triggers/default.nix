@@ -27,22 +27,18 @@
         pull_request = {
           match.headers."x-github-event" = "pull_request";
           dedup.header = "x-github-delivery";
-          dedup.payload = null;
         };
         push = {
           match.headers."x-github-event" = "push";
           dedup.header = "x-github-delivery";
-          dedup.payload = null;
         };
         issues = {
           match.headers."x-github-event" = "issues";
           dedup.header = "x-github-delivery";
-          dedup.payload = null;
         };
         issue_comment = {
           match.headers."x-github-event" = "issue_comment";
           dedup.header = "x-github-delivery";
-          dedup.payload = null;
         };
       };
     };

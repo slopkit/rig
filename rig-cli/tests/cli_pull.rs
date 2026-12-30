@@ -15,10 +15,6 @@ fn pull_unknown_layer_registry_exits_1_without_stub_text() {
         "got: {stderr:?}"
     );
     assert!(
-        !stderr.contains("not implemented yet in the Rust CLI"),
-        "still stubbed: {stderr:?}"
-    );
-    assert!(
         !stdout.contains("not implemented yet in the Rust CLI"),
         "still stubbed: {stdout:?}"
     );

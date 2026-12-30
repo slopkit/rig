@@ -70,7 +70,6 @@ async fn session_context_route(State(state): State<AppState>, Path(id): Path<Str
 /// repository must not bloat every session load.
 #[derive(Deserialize, Default)]
 struct FilesQuery {
-    #[serde(default)]
     root: Option<String>,
 }
 

@@ -3,9 +3,7 @@
 //! The runtime lists what a repository publishes without holding any S3
 //! credentials, so this path is anonymous HTTPS only: an `s3://` repo with no
 //! public URL degrades to an empty catalog like any unreachable repo, and the
-//! caller falls back to its local list. `rig-cli` keeps its authenticated
-//! loader; both share [`parse_catalog`] and [`fetch_public_text`] so they agree
-//! on parse rules and error text.
+//! caller falls back to its local list.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,7 +60,7 @@ pub async fn fetch_public_text(
     Ok(Some(text))
 }
 
-/// Parse catalog bytes. Shared with `rig publish`'s authenticated loader.
+/// Parse catalog bytes.
 pub fn parse_catalog(repo: &str, raw: &str) -> Result<RepoCatalog, RigError> {
     serde_json::from_str(raw)
         .map_err(|e| RigError::new(format!("invalid catalog.json for {repo}: {e}")))
@@ -155,10 +153,6 @@ impl CatalogCache {
             entries: Mutex::new(HashMap::new()),
             ttl,
         }
-    }
-
-    pub fn ttl(&self) -> Duration {
-        self.ttl
     }
 
     /// The cached agent list for `repo` when the entry is still inside the TTL.

@@ -52,20 +52,16 @@ in
   secrets = {
     HUNT_SDK = {
       description = "The @slopkit/hunt Step SDK: link it into node_modules when the product does not install it";
-      required = false;
       default = huntSdk;
     };
     HUNT_TOKEN = {
       description = "Hosted Hunt service token (upload runs and Scenario Videos, fetch Baseline images)";
-      required = false;
     };
     DECOY_URL = {
       description = "Decoy control API of the Controlled Environment, for Stubs";
-      required = false;
     };
     HUNT_JETLAG_URLS = {
       description = "Comma-separated Jetlag API URLs, for Clock Shifts";
-      required = false;
     };
   };
 

@@ -29,7 +29,6 @@
       };
       GITLAB_HOST = {
         description = "GitLab host (e.g. gitlab.com)";
-        required = false;
         default = "gitlab.com";
       };
     };

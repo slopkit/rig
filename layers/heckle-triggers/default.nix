@@ -12,7 +12,6 @@ _: {
     id = "heckle";
     auth = {
       env = "HECKLE_WEBHOOK_SECRET";
-      header = null;
       hmac = {
         header = "x-heckle-signature";
         algorithm = "sha256";

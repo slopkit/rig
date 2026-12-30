@@ -27,7 +27,7 @@ use crate::workdir_authority::{home_mapping, MappedWorkdir};
 
 use super::admission::{
     adopt_acp_creator, allowed_session, authorized_session, caller_bag, caller_of, creator_of,
-    reaches, reseal, token_scope, SharedScope, META_SESSION_TOKEN,
+    reseal, token_scope, SharedScope, META_SESSION_TOKEN,
 };
 use super::notifications::{
     expired_notice, relay_session_updates, run_prompt_turn, send_ext, send_git_state_later,
@@ -107,12 +107,6 @@ struct ConnectionContext {
     scope: SharedScope,
     live_sessions: LiveSessions,
     cancels: TurnRegistry,
-}
-
-impl ConnectionContext {
-    fn reaches(&self, token: &Token, record: &SessionRecord) -> bool {
-        reaches(token, record)
-    }
 }
 
 pub(super) fn build_agent(
@@ -610,7 +604,7 @@ pub(super) fn build_agent(
                     .filter(|record| {
                         caller
                             .as_ref()
-                            .is_none_or(|token| list_context.reaches(token, record))
+                            .is_none_or(|token| token.reaches_session(record))
                     })
                     .collect();
                 let usage = list_context
@@ -936,7 +930,6 @@ mod tests {
     use futures_util::StreamExt as _;
     use rig_runtime_core::store::SessionStore;
     use rig_runtime_core::tokens::ADMIN_OWNER;
-    use serde_json::json;
     use std::sync::Mutex;
 
     fn new_request(cwd: &str) -> NewSessionRequest {

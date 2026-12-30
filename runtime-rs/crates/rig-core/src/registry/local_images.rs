@@ -1,9 +1,8 @@
 //! Local pulled-image index in `$RIG_DATA_DIR/rigdb.sqlite`.
 //!
-//! Port of `rig/src/lib/local-images.ts`. The schema is byte-for-byte the same
-//! as the TypeScript `openRigDb`: an `images` table plus a `units` table,
-//! foreign keys on, idempotent `CREATE TABLE IF NOT EXISTS`, and the
-//! `units_store_path` index. Do not invent columns.
+//! The schema: an `images` table plus a `units` table, foreign keys on,
+//! idempotent `CREATE TABLE IF NOT EXISTS`, and the `units_store_path` index.
+//! Do not invent columns.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

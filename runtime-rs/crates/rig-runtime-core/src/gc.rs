@@ -400,16 +400,15 @@ impl SessionRegistry {
                     r.recycled_at
                         .as_deref()
                         .and_then(crate::lifecycle::parse_time)
-                        .map(|t| {
-                            let age = now.duration_since(
+                        .is_some_and(|t| {
+                            now.duration_since(
                                 std::time::SystemTime::UNIX_EPOCH
                                     + std::time::Duration::from_millis(
                                         t.timestamp_millis().max(0) as u64
                                     ),
-                            );
-                            age.map(|a| a >= retention).unwrap_or(false)
+                            )
+                            .is_ok_and(|age| age >= retention)
                         })
-                        .unwrap_or(false)
                 })
                 .map(|r| r.id.clone())
                 .collect();
@@ -1231,7 +1230,6 @@ mod disk_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{SessionRecord, SessionStatus};
     use crate::session_fs::SessionFs;
     use crate::sessions::{LifecycleDefaults, SessionRegistry};
     use crate::store::SessionStore;
@@ -1343,8 +1341,9 @@ mod tests {
         assert_eq!(report.workdirs, 1);
     }
 
-    #[test]
-    fn gc_pass_retains_a_referenced_store_basename() {
+    /// A registry whose one session refers to `abc123`, beside a store path
+    /// nothing refers to.
+    fn store_with_an_orphan() -> (tempfile::TempDir, Arc<SessionRegistry>, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         let reg = registry(dir.path());
@@ -1361,6 +1360,11 @@ mod tests {
                 Some(fs_for("", "/nix/store/abc123")),
             ))
             .unwrap();
+        (dir, reg, kept, orphan)
+    }
+    #[test]
+    fn gc_pass_retains_a_referenced_store_basename() {
+        let (_dir, reg, kept, orphan) = store_with_an_orphan();
 
         // Fake closure: a root's closure is the root itself.
         let report = reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
@@ -1497,22 +1501,7 @@ mod tests {
 
     #[test]
     fn gc_pass_skips_store_gc_when_closure_is_unavailable() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::open(dir.path()).unwrap();
-        let reg = registry(dir.path());
-        let store_dir = dir.path().join("store/nix/store");
-        let kept = store_dir.join("abc123");
-        let orphan = store_dir.join("orphanhash");
-        std::fs::create_dir_all(&kept).unwrap();
-        std::fs::create_dir_all(&orphan).unwrap();
-        store
-            .upsert(&record(
-                "s1",
-                SessionStatus::Stopped,
-                None,
-                Some(fs_for("", "/nix/store/abc123")),
-            ))
-            .unwrap();
+        let (_dir, reg, kept, orphan) = store_with_an_orphan();
 
         let report = reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |_| None);
 

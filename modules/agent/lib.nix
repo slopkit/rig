@@ -256,12 +256,7 @@ let
   # `id`. Fail if two enabled providers emit the same route path for one agent.
   collectTriggerProviders = layersExport: compose:
     let
-      ordered = lib.concatMap
-        (n:
-          let p = layersExport.${n}.triggerProvider;
-          in if p == null then [ ] else [ p ]
-        )
-        compose;
+      ordered = lib.filter (p: p != null) (map (n: layersExport.${n}.triggerProvider) compose);
       byId = lib.foldl' (acc: p: acc // { ${p.id} = p; }) { } ordered;
       all = lib.attrValues byId;
       allPaths = lib.concatMap (p: map (r: r.path) p.routes) all;

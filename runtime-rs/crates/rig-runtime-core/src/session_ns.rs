@@ -568,9 +568,8 @@ fn allocate_identity(
     let _guard = uid_map_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = data.join(UID_MAP);
     let mut map = read_uid_map(&path)?;
-    let in_range = |uid: u32| uid >= range.base && uid - range.base < range.count;
     if let Some(&uid) = map.get(&key) {
-        if in_range(uid) {
+        if range.contains(uid) {
             return Ok(Identity { uid, gid: uid });
         }
         map.remove(&key);
@@ -978,9 +977,7 @@ struct Holder {
 impl Holder {
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
-            && ns_inode(self.ns.pid, "user") == Some(self.ns.user_ino)
-            && ns_inode(self.ns.pid, "pid") == Some(self.ns.pid_ino)
-            && ns_inode(self.ns.pid, "ipc") == Some(self.ns.ipc_ino)
+            && init_alive(&self.ns)
             && (self.ns.net_ino == 0 || ns_inode(self.ns.pid, "net") == Some(self.ns.net_ino))
     }
 
@@ -1344,11 +1341,7 @@ pub fn session_namespace(
 /// The network namespace of `session_id`'s live holder, if it has one of its
 /// own. The runtime connects into it ([`crate::session_net::connect`]).
 pub fn session_net(session_id: &str) -> Option<NetRef> {
-    holders()
-        .lock()
-        .expect("session holders")
-        .get_mut(session_id)
-        .and_then(|holder| holder.alive().then(|| holder.ns.net_only()).flatten())
+    session_net_owner(session_id).map(|(net, _)| net)
 }
 
 /// [`session_net`], with the user the session's holder runs as: the owner of

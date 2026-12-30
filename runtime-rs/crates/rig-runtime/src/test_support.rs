@@ -163,20 +163,8 @@ pub(crate) fn seed_session(state: &AppState) -> String {
 
 pub(crate) fn seed_session_as(state: &AppState, agent: &str, name: Option<&str>) -> String {
     let mut spec = SessionSpec {
-        id: uuid::Uuid::new_v4().to_string(),
         name: name.map(str::to_string),
-        agent: agent.to_string(),
-        backend: "nix".to_string(),
-        work: None,
-        workdir: None,
-        guest_workdir: None,
-        env: Default::default(),
-        workspace: None,
-        pull: Default::default(),
-        home_seed: None,
-        bag: None,
-        creator_token: None,
-        trigger_key: None,
+        ..spec_named(agent)
     };
     state.registry.begin_create(&mut spec).expect("create").id
 }
@@ -189,22 +177,7 @@ pub(crate) fn seed_session_with_fs(
     home: &std::path::Path,
     workdir: &std::path::Path,
 ) -> String {
-    let mut spec = SessionSpec {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: None,
-        agent: "echo".to_string(),
-        backend: "nix".to_string(),
-        work: None,
-        workdir: None,
-        guest_workdir: None,
-        env: Default::default(),
-        workspace: None,
-        pull: Default::default(),
-        home_seed: None,
-        bag: None,
-        creator_token: None,
-        trigger_key: None,
-    };
+    let mut spec = spec_named("echo");
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
     let mut record = store.get(&id).expect("get").expect("record");
@@ -496,20 +469,9 @@ pub(crate) fn seed_owned(
     status: SessionStatus,
 ) -> String {
     let mut spec = SessionSpec {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: None,
-        agent: "echo".to_string(),
-        backend: "nix".to_string(),
-        work: None,
-        workdir: None,
-        guest_workdir: None,
-        env: Default::default(),
-        workspace: None,
-        pull: Default::default(),
-        home_seed: None,
         bag,
         creator_token,
-        trigger_key: None,
+        ..spec_named("echo")
     };
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");

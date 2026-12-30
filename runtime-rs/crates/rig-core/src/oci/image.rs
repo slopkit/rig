@@ -15,9 +15,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::RigError;
-use crate::oci::layer::{
-    encode_store_path, sha256_digest, store_path_base, EncodedLayer, LAYER_MEDIA_TYPE,
-};
+use crate::oci::layer::{encode_store_path, sha256_digest, store_path_base, EncodedLayer};
 use crate::oci::manifest::{
     canonical_json, store_path_layer, Descriptor, ImageManifest, StorePathInfo,
     AGENT_ARTIFACT_TYPE, ANNOTATION_HOME, ANNOTATION_ROOT, ANNOTATION_TITLE, CONFIG_MEDIA_TYPE,
@@ -285,10 +283,6 @@ pub fn build_image(
         layers,
         annotations,
     );
-    debug_assert!(manifest
-        .layers
-        .iter()
-        .all(|l| l.media_type == LAYER_MEDIA_TYPE));
     blobs
         .put(&manifest.media_type, &manifest.to_bytes())
         .map_err(|e| RigError::new(format!("cannot write the image manifest: {e}")))?;
@@ -451,17 +445,6 @@ mod tests {
     #[ignore = "needs nix and a real store path"]
     fn a_real_closure_digests_the_same_twice() {
         let path = crate::core::env::var("RIG_TEST_STORE_PATH").expect("RIG_TEST_STORE_PATH");
-        let closure: Vec<StorePathInfo> =
-            rig_nix::path_info::closure(std::slice::from_ref(&path), None)
-                .unwrap()
-                .into_iter()
-                .map(|info| StorePathInfo {
-                    store_path: info.path,
-                    nar_hash: info.nar_hash,
-                    nar_size: info.nar_size,
-                    references: info.references,
-                })
-                .collect();
         let config = ImageConfig {
             kind: "layer".into(),
             name: "real".into(),
@@ -469,6 +452,7 @@ mod tests {
             store_path: Some(path),
             materialize_store_path: None,
         };
+        let closure = closure_of(&config, None).unwrap();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();

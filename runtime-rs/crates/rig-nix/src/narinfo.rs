@@ -61,7 +61,6 @@ pub fn parse_narinfo(text: &str) -> NarinfoEntry {
     let references: Vec<String> = narinfo_value(text, "References:")
         .unwrap_or_default()
         .split_whitespace()
-        .filter(|reference| !reference.is_empty())
         .map(|reference| reference.chars().take(32).collect())
         .collect();
     NarinfoEntry {

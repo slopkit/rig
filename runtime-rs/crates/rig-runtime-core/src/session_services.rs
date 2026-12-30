@@ -271,16 +271,19 @@ pub fn allocate_ephemeral_port(host: &str) -> Result<u16, RigError> {
         .port())
 }
 
+/// The host of `host:port`, the loopback without one.
+fn host_of(address: &str) -> &str {
+    address
+        .rsplit_once(':')
+        .map_or("127.0.0.1", |(host, _)| host)
+}
 /// Move the service's `ready` and `work` to `port`. Env is `rebind_services`'s:
 /// it rewrites every service's references in one pass.
 fn rebind_service(service: &SessionService, port: u16) -> SessionService {
     let Some(declared) = service_address(service) else {
         return service.clone();
     };
-    let host = declared
-        .rsplit_once(':')
-        .map(|(host, _)| host.to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let host = host_of(&declared);
     let bound = format!("{host}:{port}");
     if bound == declared {
         return service.clone();
@@ -326,11 +329,8 @@ pub fn rebind_services(
                 "services.json: {other} and {name} both listen on {address}"
             )));
         }
-        let host = address
-            .rsplit_once(':')
-            .map(|(host, _)| host.to_string())
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        addresses.push((address, format!("{host}:{port}")));
+        let rebound = format!("{}:{port}", host_of(&address));
+        addresses.push((address, rebound));
     }
     // Longest first, so `127.0.0.1:7341` never wins over `127.0.0.1:73410`.
     addresses.sort_by_key(|(declared, _)| std::cmp::Reverse(declared.len()));
@@ -406,12 +406,8 @@ fn with_port(raw_url: &str, port: u16) -> String {
     }
 }
 
-pub async fn wait_tcp_ready(host_port: &str, timeout_ms: u64) -> Result<(), RigError> {
-    wait_tcp_ready_in(None, host_port, timeout_ms).await
-}
-
-/// [`wait_tcp_ready`] inside `session_id`'s network, where its services
-/// listen.
+/// Wait until `host_port` answers inside `session_id`'s network, where its
+/// services listen.
 pub async fn wait_tcp_ready_in(
     session_id: Option<&str>,
     host_port: &str,
@@ -513,11 +509,8 @@ async fn start_services_now(
             )));
         }
         if let Some(address) = service_address(service) {
-            let host = address
-                .rsplit_once(':')
-                .map(|(host, _)| host.to_string())
-                .unwrap_or_else(|| "127.0.0.1".to_string());
-            ports.insert(name.clone(), allocate_ephemeral_port(&host)?);
+            let host = host_of(&address);
+            ports.insert(name.clone(), allocate_ephemeral_port(host)?);
         }
     }
     let bound = rebind_services(&declared, &ports)?;

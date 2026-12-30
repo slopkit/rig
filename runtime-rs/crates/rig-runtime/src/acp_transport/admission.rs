@@ -358,7 +358,7 @@ pub(super) fn authorized_session(
     let record = resolved.ok_or_else(unknown)?;
     // A JWT reaches the sessions it created, and another one answers exactly
     // like a session that does not exist, so a token cannot probe names.
-    if !caller_of(shared).is_none_or(|token| reaches(&token, &record)) {
+    if !caller_of(shared).is_none_or(|token| token.reaches_session(&record)) {
         return Err(unknown());
     }
     Ok(record)
@@ -380,12 +380,6 @@ pub(super) fn creator_of(shared: &SharedScope) -> Option<String> {
         AcpScope::Caller(token) => token.creator_id(),
         AcpScope::FirstMessage | AcpScope::Session(_) => None,
     }
-}
-
-/// Whether a caller may reach `record`: the sessions it created
-/// ([`Token::reaches_session`], the rule every surface shares).
-pub(super) fn reaches(token: &Token, record: &SessionRecord) -> bool {
-    token.reaches_session(record)
 }
 
 /// Record this connection's token as the creator of the session it just made.

@@ -381,7 +381,6 @@ impl S3Client {
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<reqwest::Response, RigError> {
-        let mut last_error: Option<reqwest::Error> = None;
         for attempt in 1..=S3_MAX_ATTEMPTS {
             let prepared = self.prepare(method.as_str(), key, query, payload_hash, extra)?;
             let mut request = self.http.request(method.clone(), &prepared.url);
@@ -415,16 +414,11 @@ impl S3Client {
                     }
                     let delay = retry_delay(attempt);
                     log_retry(method.as_str(), key, &error.to_string(), attempt, delay);
-                    last_error = Some(error);
                     tokio::time::sleep(delay).await;
                 }
             }
         }
-        Err(transport_error(
-            method.as_str(),
-            key,
-            last_error.expect("at least one attempt"),
-        ))
+        unreachable!("the last attempt returns")
     }
 
     /// Upload `bytes`, always setting `x-amz-acl: public-read`.

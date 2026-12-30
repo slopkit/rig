@@ -22,7 +22,6 @@ const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
 
 #[derive(Debug, Clone)]
 pub struct SecretGuardConfig {
-    pub enabled: bool,
     pub protect: Vec<String>,
     pub privileged: Vec<String>,
 }
@@ -85,7 +84,6 @@ pub fn read_secret_guard_config(home_dir: &Path) -> Result<Option<SecretGuardCon
         Some(_) => string_array(&parsed, "privileged")?,
     };
     Ok(Some(SecretGuardConfig {
-        enabled: true,
         protect,
         privileged,
     }))

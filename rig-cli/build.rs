@@ -58,9 +58,8 @@ fn main() {
         .or_else(|| git(&root, &["rev-parse", "HEAD"]))
         .unwrap_or_else(|| "dirty".to_string());
 
-    // The runtime contract version is the repo version (root `VERSION`); the
-    // reference implementation now lives in `runtime-rs`.
-    let runtime_version = version.clone();
+    // The runtime contract version is the repo version (root `VERSION`).
+    println!("cargo:rustc-env=RIG_RUNTIME_VERSION={version}");
 
     // Baked at build time so a CI/MR build of the CLI pulls the matching
     // runtime artifact (set by the MR pipeline); empty for local builds, which
@@ -71,6 +70,5 @@ fn main() {
     println!("cargo:rustc-env=RIG_RELEASE_VERSION={version}");
     println!("cargo:rustc-env=RIG_BUILD_DATE={date}");
     println!("cargo:rustc-env=RIG_BUILD_SHA={sha}");
-    println!("cargo:rustc-env=RIG_RUNTIME_VERSION={runtime_version}");
     println!("cargo:rustc-env=RIG_RUNTIME_DOWNLOAD_URL={runtime_download_url}");
 }

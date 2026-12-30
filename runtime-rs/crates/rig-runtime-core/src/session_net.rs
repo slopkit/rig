@@ -803,12 +803,6 @@ pub fn ruleset(allow: &[Opened], deny: &[Cidr], attached: &[Cidr]) -> String {
     rules.join("\n")
 }
 
-/// Where the sessions' `/etc/resolv.conf` lives: one nameserver, the
-/// session's own resolver on its loopback ([`crate::session_dns`]).
-fn session_resolv_path() -> Option<PathBuf> {
-    crate::session_ns::data_dir().map(|dir| dir.join("session-resolv.conf"))
-}
-
 /// The `/etc/resolv.conf` sessions get on a root runtime, written on first
 /// use. `None` elsewhere: a runtime that is not root shares its network and
 /// its resolver.
@@ -816,7 +810,7 @@ pub fn session_resolv_file() -> Option<PathBuf> {
     if !enabled() {
         return None;
     }
-    let path = session_resolv_path()?;
+    let path = crate::session_ns::data_dir()?.join("session-resolv.conf");
     let text = format!(
         "nameserver {}\noptions edns0\n",
         crate::session_dns::STUB_ADDR
@@ -987,10 +981,7 @@ pub fn doh_addresses(body: &serde_json::Value) -> Vec<std::net::Ipv4Addr> {
     if body.get("Status").and_then(|s| s.as_u64()) != Some(0) {
         return Vec::new();
     }
-    let blocked: Vec<Cidr> = BLOCKED_V4
-        .iter()
-        .filter_map(|c| Cidr::parse(c).ok())
-        .collect();
+    let blocked = cidrs(&BLOCKED_V4);
     let mut out: Vec<std::net::Ipv4Addr> = body
         .get("Answer")
         .and_then(|a| a.as_array())

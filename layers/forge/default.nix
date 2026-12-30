@@ -11,19 +11,15 @@
     secrets = {
       GH_TOKEN = {
         description = "GitHub token for gh (repo, workflow scopes)";
-        required = false;
       };
       GITHUB_TOKEN = {
         description = "GitHub token fallback read by gh";
-        required = false;
       };
       GITLAB_TOKEN = {
         description = "GitLab personal access token for glab (api scope)";
-        required = false;
       };
       GITLAB_HOST = {
         description = "GitLab host for glab (default gitlab.com)";
-        required = false;
         default = "gitlab.com";
       };
     };

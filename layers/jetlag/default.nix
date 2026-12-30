@@ -23,11 +23,9 @@ in
   secrets = {
     JETLAG_URL = {
       description = "Jetlag API of a Controlled Environment (jetlag --server URL); without it Jetlag acts in-process";
-      required = false;
     };
     JETLAG_TOKEN = {
       description = "Token for a Jetlag API that is not loopback-only";
-      required = false;
     };
   };
 

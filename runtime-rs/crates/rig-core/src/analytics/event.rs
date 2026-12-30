@@ -735,18 +735,18 @@ pub fn session_turn_completed(
 }
 
 pub fn session_suspended(input: &SessionSuspendedInput) -> Result<AnalyticsEvent, RigError> {
-    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
-    let mut properties = Map::new();
-    agent_props(&mut properties, &name, &tag, &input.backend);
-    properties.insert(
-        "runtimeVersion".into(),
-        Value::from(sanitize_version(Some(&input.runtime_version))),
-    );
-    properties.insert(metric::SESSION_SUSPEND_COUNT.into(), Value::from(1));
-    create_event(&input.anonymous_id, "session.suspended", properties)
+    session_count(input, "session.suspended", metric::SESSION_SUSPEND_COUNT)
 }
 
 pub fn session_resumed(input: &SessionSuspendedInput) -> Result<AnalyticsEvent, RigError> {
+    session_count(input, "session.resumed", metric::SESSION_RESUME_COUNT)
+}
+
+fn session_count(
+    input: &SessionSuspendedInput,
+    event: &str,
+    count: &str,
+) -> Result<AnalyticsEvent, RigError> {
     let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
     let mut properties = Map::new();
     agent_props(&mut properties, &name, &tag, &input.backend);
@@ -754,8 +754,8 @@ pub fn session_resumed(input: &SessionSuspendedInput) -> Result<AnalyticsEvent, 
         "runtimeVersion".into(),
         Value::from(sanitize_version(Some(&input.runtime_version))),
     );
-    properties.insert(metric::SESSION_RESUME_COUNT.into(), Value::from(1));
-    create_event(&input.anonymous_id, "session.resumed", properties)
+    properties.insert(count.into(), Value::from(1));
+    create_event(&input.anonymous_id, event, properties)
 }
 
 pub fn trigger_handled(input: &TriggerHandledInput) -> Result<AnalyticsEvent, RigError> {

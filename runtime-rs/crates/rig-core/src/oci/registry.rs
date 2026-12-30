@@ -552,7 +552,6 @@ fn pull_into(
             ImageKind::Agent
         },
         name: config.name.clone(),
-        tag: reference.inventory_tag(),
         ..Default::default()
     });
     card.image = reference.display();

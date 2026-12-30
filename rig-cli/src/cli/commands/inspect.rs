@@ -25,14 +25,12 @@ use super::looks_like_path;
 
 use crate::core::card::ArtifactCard;
 use crate::core::error::RigError;
-use crate::core::image_ref::{is_image_repo_ref, is_session_image_ref, ImageKind};
+use crate::core::image_ref::{is_session_image_ref, ImageKind};
 use crate::core::output::Output;
 use crate::core::paths::{normalize_lexical, Paths};
 use crate::core::root::is_kit_root;
 use crate::registry::local_images::{list_local_inspect_images, open_rig_db, LocalInspectImage};
-use rig_nix::eval::{
-    eval_agent, eval_layer, eval_local_path, AgentMeta, Catalog, LayerMeta, LocalInspect,
-};
+use rig_nix::eval::{eval_agent, eval_layer, eval_local_path, AgentMeta, LayerMeta, LocalInspect};
 
 /// One resolved inspect target, mirroring the TypeScript `InspectTarget`.
 #[derive(Debug, Clone)]
@@ -71,19 +69,15 @@ fn inspect(root: &Path, name: &str, cwd: &Path, out: &Output) -> Result<(), RigE
     let paths = Paths::from_env();
     let db = open_rig_db(paths.data_dir())?;
     let pulled = list_local_inspect_images(&db)?;
-    // `inspectTarget` always resolves against an empty catalog: local names are
-    // handled by the workspace branch below, not by `resolveInspectTarget`.
-    let catalog = Catalog::default();
-
     // Image refs are never local paths or catalog names. Resolve them from the
     // pulled index before evaluating RIG_ROOT, which may be unavailable.
-    if is_pulled_inspect_ref(name) {
-        let target = resolve_inspect_target(name, cwd, &catalog, &pulled)?;
+    if is_session_image_ref(name) {
+        let target = resolve_inspect_target(name, cwd, &pulled)?;
         return print_pulled(&target, out);
     }
 
     if looks_like_path(name) {
-        let target = resolve_inspect_target(name, cwd, &catalog, &pulled)?;
+        let target = resolve_inspect_target(name, cwd, &pulled)?;
         let path = target.path.clone().unwrap_or_default();
         match target.kind {
             ImageKind::Layer => match eval_local_path(root, &path, "layer", &target.name)? {
@@ -119,7 +113,7 @@ fn inspect(root: &Path, name: &str, cwd: &Path, out: &Output) -> Result<(), RigE
         }
     }
 
-    let target = resolve_inspect_target(name, cwd, &catalog, &pulled)?;
+    let target = resolve_inspect_target(name, cwd, &pulled)?;
     print_pulled(&target, out)
 }
 
@@ -173,26 +167,16 @@ fn print_agent(agent: &AgentMeta, path: Option<&str>, out: &Output) {
     }
 }
 
-/// True when `rig inspect` should resolve this target from the pulled inventory
-/// instead of the workspace: an image repo ref or a bare `name@tag`.
-fn is_pulled_inspect_ref(raw: &str) -> bool {
-    is_session_image_ref(raw)
-}
-
 /// Resolve a target, mirroring the TypeScript `resolveInspectTarget`.
 fn resolve_inspect_target(
     raw: &str,
     cwd: &Path,
-    catalog: &Catalog,
     pulled: &[LocalInspectImage],
 ) -> Result<InspectTarget, RigError> {
     let input = raw.trim();
 
     if looks_like_path(input) {
         let resolved = normalize_lexical(&cwd.join(input));
-        if !resolved.exists() {
-            return Err(RigError::new(format!("no layer or agent at {input}")));
-        }
         let path = if resolved.is_dir() {
             resolved.join("default.nix")
         } else {
@@ -218,10 +202,6 @@ fn resolve_inspect_target(
             .unwrap_or_default();
         let kind = if parent == "agents" {
             ImageKind::Agent
-        } else if parent == "layers" {
-            ImageKind::Layer
-        } else if catalog.agents.contains_key(&name) {
-            ImageKind::Agent
         } else {
             ImageKind::Layer
         };
@@ -234,31 +214,10 @@ fn resolve_inspect_target(
         });
     }
 
-    if let Some(layer) = catalog.layers.get(input) {
-        return Ok(InspectTarget {
-            kind: ImageKind::Layer,
-            name: input.to_string(),
-            tag: None,
-            path: Some(layer.dir.clone()),
-            pulled: None,
-        });
-    }
-    if catalog.agents.contains_key(input) {
-        return Ok(InspectTarget {
-            kind: ImageKind::Agent,
-            name: input.to_string(),
-            tag: None,
-            path: None,
-            pulled: None,
-        });
-    }
-
-    let image_ref = is_image_repo_ref(input);
     let found = pulled.iter().find(|item| {
         item.image == input
             || format!("{}:{}", item.name, item.tag) == input
             || (item.name == input && item.tag == "latest")
-            || (image_ref && item.image == input)
     });
     if let Some(item) = found {
         let kind = if item.kind == "layer" {
@@ -402,7 +361,7 @@ fn render_layer(layer: &LayerMeta) -> String {
     lines.join("\n")
 }
 
-fn join_or(items: &[String], separator: &str, empty: &str) -> String {
+pub(super) fn join_or(items: &[String], separator: &str, empty: &str) -> String {
     if items.is_empty() {
         empty.to_string()
     } else {
@@ -413,15 +372,6 @@ fn join_or(items: &[String], separator: &str, empty: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    fn empty_catalog() -> Catalog {
-        Catalog {
-            layers: BTreeMap::new(),
-            agents: BTreeMap::new(),
-        }
-    }
-
     fn pulled_agent(name: &str, tag: &str) -> LocalInspectImage {
         LocalInspectImage {
             id: 1,
@@ -436,13 +386,13 @@ mod tests {
 
     #[test]
     fn classifies_pulled_refs_and_paths() {
-        assert!(is_pulled_inspect_ref("deepwriter:latest"));
-        assert!(is_pulled_inspect_ref(
+        assert!(is_session_image_ref("deepwriter:latest"));
+        assert!(is_session_image_ref(
             "https://repo.slopkit.dev/agents/x/tags/latest"
         ));
-        assert!(is_pulled_inspect_ref("repo.slopkit.dev/agents/x"));
-        assert!(!is_pulled_inspect_ref("deepwriter"));
-        assert!(!is_pulled_inspect_ref("layers/base"));
+        assert!(is_session_image_ref("repo.slopkit.dev/agents/x"));
+        assert!(!is_session_image_ref("deepwriter"));
+        assert!(!is_session_image_ref("layers/base"));
 
         assert!(looks_like_path("./x"));
         assert!(looks_like_path("../layers/base"));
@@ -456,17 +406,14 @@ mod tests {
 
     #[test]
     fn unknown_name_errors_with_the_raw_ref() {
-        let err =
-            resolve_inspect_target(" nope ", Path::new("."), &empty_catalog(), &[]).unwrap_err();
+        let err = resolve_inspect_target(" nope ", Path::new("."), &[]).unwrap_err();
         assert_eq!(err.message, "unknown layer or agent ' nope '");
     }
 
     #[test]
     fn pulled_name_at_latest_matches_a_bare_name() {
         let pulled = vec![pulled_agent("deepwriter", "latest")];
-        let target =
-            resolve_inspect_target("deepwriter", Path::new("."), &empty_catalog(), &pulled)
-                .unwrap();
+        let target = resolve_inspect_target("deepwriter", Path::new("."), &pulled).unwrap();
         assert!(target.pulled.is_some());
         assert_eq!(target.kind, ImageKind::Agent);
         assert_eq!(target.name, "deepwriter");
@@ -475,7 +422,6 @@ mod tests {
         let tagged = resolve_inspect_target(
             "deepwriter:v1",
             Path::new("."),
-            &empty_catalog(),
             &[pulled_agent("deepwriter", "v1")],
         )
         .unwrap();
@@ -487,7 +433,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rig-inspect-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let err = resolve_inspect_target("./ghost", &dir, &empty_catalog(), &[]).unwrap_err();
+        let err = resolve_inspect_target("./ghost", &dir, &[]).unwrap_err();
         assert_eq!(err.message, "no layer or agent at ./ghost");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -499,7 +445,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("agents/foo")).unwrap();
         std::fs::write(dir.join("agents/foo/default.nix"), "{}").unwrap();
 
-        let target = resolve_inspect_target("agents/foo", &dir, &empty_catalog(), &[]).unwrap();
+        let target = resolve_inspect_target("agents/foo", &dir, &[]).unwrap();
         assert_eq!(target.kind, ImageKind::Agent);
         assert_eq!(target.name, "foo");
         assert!(target.path.unwrap().ends_with("agents/foo/default.nix"));

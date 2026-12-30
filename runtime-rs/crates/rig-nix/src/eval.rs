@@ -316,14 +316,6 @@ fn nix_eval_key(root: &Path, installable: &str, ctx: &EvalContext) -> String {
     )
 }
 
-/// Drop every memoized `nix eval` result. Exposed for tests and long-lived
-/// callers that know the workspace changed.
-pub fn clear_nix_eval_cache() {
-    if let Ok(mut cache) = nix_eval_cache().lock() {
-        cache.clear();
-    }
-}
-
 /// Run `nix eval --json <installable>` in `root` and return the parsed JSON.
 ///
 /// A hit on the process-global cache returns without spawning `nix`.
@@ -1017,7 +1009,7 @@ mod tests {
     #[test]
     fn identical_calls_hit_the_cache() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap();
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
         let root = std::env::temp_dir().join(format!(
             "rig-eval-cache-{}-{}",
             std::process::id(),
@@ -1040,13 +1032,13 @@ mod tests {
         let value = nix_eval_json(&root, installable, ctx).unwrap();
         assert_eq!(value["cached"], true);
         assert!(nix_eval_cache().lock().unwrap().contains_key(&key));
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
     }
 
     #[test]
     fn eval_layer_reports_a_deserialization_failure_distinctly() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap();
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
         let root = std::env::temp_dir().join(format!(
             "rig-eval-deser-{}-{}",
             std::process::id(),
@@ -1075,7 +1067,7 @@ mod tests {
         );
         assert!(err.message.contains(installable), "got: {}", err.message);
         assert!(!err.message.contains("is not in this workspace"));
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
     }
 
     #[test]

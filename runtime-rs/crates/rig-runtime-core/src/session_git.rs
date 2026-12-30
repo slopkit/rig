@@ -312,26 +312,24 @@ mod tests {
         assert_eq!(entries[2].path, "new.txt");
     }
 
-    fn git_available() -> bool {
-        super::sandboxed_git_available()
+    fn git_in(path: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
     }
 
     #[test]
     fn status_and_diff_roundtrip_in_a_temp_repo() {
-        if !git_available() {
+        if !sandboxed_git_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(status.status.success(), "git {args:?}");
-        };
+        let git = |args: &[&str]| git_in(path, args);
         git(&["init", "-q"]);
         git(&["config", "commit.gpgsign", "false"]);
         git(&["config", "user.email", "t@example.com"]);
@@ -356,20 +354,12 @@ mod tests {
 
     #[test]
     fn workdir_files_lists_tracked_and_untracked_but_not_ignored() {
-        if !git_available() {
+        if !sandboxed_git_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(status.status.success(), "git {args:?}");
-        };
+        let git = |args: &[&str]| git_in(path, args);
         git(&["init", "-q"]);
         std::fs::write(path.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(path.join("tracked.txt"), "one\n").unwrap();
@@ -387,7 +377,7 @@ mod tests {
 
     #[test]
     fn names_git_would_quote_come_back_as_they_are() {
-        if !git_available() {
+        if !sandboxed_git_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -412,23 +402,14 @@ mod tests {
 
     #[test]
     fn configured_programs_never_run_outside_the_sandbox() {
-        if !git_available() || crate::bwrap::resolve_bwrap().is_err() {
+        if !sandboxed_git_available() || crate::bwrap::resolve_bwrap().is_err() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let marker = outside.path().join("ran");
         let path = dir.path();
-        let git = |args: &[&str]| {
-            assert!(Command::new("git")
-                .arg("-C")
-                .arg(path)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
+        let git = |args: &[&str]| git_in(path, args);
         git(&["init", "-q"]);
         std::fs::write(path.join("a.txt"), "one\n").unwrap();
         std::fs::write(path.join(".gitattributes"), "*.txt filter=evil diff=evil\n").unwrap();

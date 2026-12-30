@@ -681,7 +681,7 @@ impl TokenBags {
             delegate_of: None,
         };
         let token = self.keys.issue(&claims)?;
-        let record = TokenRecord {
+        let mut record = TokenRecord {
             hash: durable_id(&token),
             parent: minter.jti.clone(),
             label,
@@ -697,7 +697,6 @@ impl TokenBags {
             manages,
             delegate_of: None,
         };
-        let mut record = record;
         {
             let mut state = self.lock();
             // SSH keys bound to a live replaced token log in as its
@@ -1005,9 +1004,7 @@ impl TokenBags {
         self.persist_revoked(&revoked)?;
         state.revoked = revoked;
         for id in &gone {
-            let Some(record) = state.records.get_mut(id) else {
-                continue;
-            };
+            let record = state.records.get_mut(id).expect("listed above");
             if record.secrets.is_empty()
                 && record.ssh_keys.is_empty()
                 && record.ssh_bag_key.is_none()

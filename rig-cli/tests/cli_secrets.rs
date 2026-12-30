@@ -65,16 +65,17 @@ DEMO_GITLAB = { description = "gitlab", required = true }
         format!("#!/usr/bin/env bash\nexec cat '{}'\n", json_path.display()),
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&nix).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&nix, perms).unwrap();
-    }
+    make_executable(&nix);
     (dir, nix)
 }
 
+fn make_executable(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
 #[test]
 fn check_prints_found_and_missing_with_required_suffix() {
     let (dir, nix) = workspace("rows");
@@ -100,13 +101,7 @@ fn check_unknown_agent_errors() {
         "#!/usr/bin/env bash\necho 'no such attr' >&2\nexit 1\n",
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&nix).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&nix, perms).unwrap();
-    }
+    make_executable(&nix);
 
     let assert = common::rig_in(&dir)
         .env("NIX", &nix)

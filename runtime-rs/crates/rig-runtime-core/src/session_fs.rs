@@ -783,7 +783,6 @@ fn tree_bytes(dir: &Path, cap: u64) -> u64 {
     total
 }
 
-/// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
 /// Create session `session_id`'s nix overlay (`sessions/<id>/nix/{upper,work,state}`)
 /// before the session exists, its database seeded from the shared store's, so
 /// a fork can install its store paths there rather than into the shared
@@ -812,6 +811,7 @@ pub fn seed_session_store(
     Ok((shared.join("nix/store"), upper, state))
 }
 
+/// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
 fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {

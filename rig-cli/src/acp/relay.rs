@@ -50,8 +50,6 @@ pub struct RelayOptions<'a> {
 
 struct Relay {
     options: RelayOptionsOwned,
-    /// Runtime request id to the id the client sees.
-    to_client: HashMap<String, String>,
     /// Client-visible id back to the runtime's own id, keeping its JSON type.
     to_runtime: HashMap<String, Value>,
     next_relay_id: u64,
@@ -71,8 +69,6 @@ struct Relay {
     /// Session id → the editor cwd it was opened for, so the paths a runtime
     /// reports later can start file sync.
     session_cwd: HashMap<String, String>,
-    /// Whether the pinned transcript was requested already.
-    pinned_replayed: bool,
 }
 
 struct RelayOptionsOwned {
@@ -91,7 +87,6 @@ impl Relay {
                 sync: options.sync.clone(),
                 version: options.version.to_string(),
             },
-            to_client: HashMap::new(),
             to_runtime: HashMap::new(),
             next_relay_id: 1,
             internal_requests: HashMap::new(),
@@ -100,7 +95,6 @@ impl Relay {
             pinned_id: None,
             pending_new: HashMap::new(),
             session_cwd: HashMap::new(),
-            pinned_replayed: false,
         }
     }
 
@@ -109,7 +103,6 @@ impl Relay {
     /// The proxy speaks v1 whatever the editor asks for. T3 Code prefers the v2
     /// preview and negotiates down when the agent answers v1.
     fn initialize_response(&self, request: &Value) -> Value {
-        let protocol = json!(1);
         let mut agent_name = AGENT_NAME.to_string();
         if let Some(agent) = &self.options.agent {
             agent_name = format!("{AGENT_NAME} {agent}");
@@ -129,7 +122,7 @@ impl Relay {
             "jsonrpc": "2.0",
             "id": request.get("id").cloned().unwrap_or(Value::Null),
             "result": {
-                "protocolVersion": protocol,
+                "protocolVersion": 1,
                 "agentCapabilities": capabilities,
                 "agentInfo": {
                     "name": agent_name,
@@ -153,7 +146,6 @@ impl Relay {
         if method.is_none() {
             let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
             if let Some(original) = self.to_runtime.remove(id) {
-                self.to_client.remove(&original.to_string());
                 let mut rewritten = frame.clone();
                 rewritten["id"] = original;
                 return Some(rewritten);
@@ -282,11 +274,7 @@ impl Relay {
 
     /// A frame from the runtime, ready for the editor.
     fn inbound(&mut self, mut frame: Value) -> Option<Value> {
-        let method = frame
-            .get("method")
-            .and_then(|method| method.as_str())
-            .map(str::to_string);
-        if method.is_none() {
+        if frame.get("method").and_then(Value::as_str).is_none() {
             return Some(frame);
         }
         if frame.get("id").is_none() {
@@ -294,10 +282,8 @@ impl Relay {
             return Some(frame);
         }
         let original = frame["id"].clone();
-        let original_key = original.to_string();
         let relayed = format!("{RELAY_ID_PREFIX}{}", self.next_relay_id);
         self.next_relay_id += 1;
-        self.to_client.insert(original_key, relayed.clone());
         self.to_runtime.insert(relayed.clone(), original);
         frame["id"] = Value::String(relayed);
         Some(frame)
@@ -309,7 +295,6 @@ impl Relay {
         let id = format!("{RELAY_ID_PREFIX}internal-{}", self.next_internal_id);
         self.next_internal_id += 1;
         self.internal_requests.insert(id.clone(), ());
-        self.pinned_replayed = true;
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -441,10 +426,8 @@ where
                                 }
                                 _ => {}
                             }
-                            if let Some(session) = relay.pinned_id.clone() {
-                                let request = relay.pinned_replay_request(&session);
-                                send(&outbound, &request).await?;
-                            }
+                            let request = relay.pinned_replay_request(&session);
+                            send(&outbound, &request).await?;
                         }
                         Err(err) => {
                             // A pinned session that cannot be opened must fail
@@ -1245,8 +1228,6 @@ mod tests {
 
     #[test]
     fn relays_an_editor_session_through_the_runtime() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1378,7 +1359,6 @@ mod tests {
     type ClientOutput = tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>;
 
     async fn send_frame(input: &mut ClientInput, frame: Value) {
-        use tokio::io::AsyncWriteExt;
         input
             .write_all(format!("{frame}\n").as_bytes())
             .await

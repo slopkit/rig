@@ -31,23 +31,18 @@ let
     server: mcp:
     let
       procName = "mcp-${server}";
-      scopeArgs =
-        if mcp.secretsScope != null then
-          [
-            "run"
-            "--scope"
-            mcp.secretsScope
-            "--reason"
-            "agentfile MCP ${server}"
-            "--"
-          ]
-        else
-          [
-            "run"
-            "--reason"
-            "agentfile MCP ${server}"
-            "--"
-          ];
+      scopeArgs = [
+        "run"
+      ]
+      ++ lib.optionals (mcp.secretsScope != null) [
+        "--scope"
+        mcp.secretsScope
+      ]
+      ++ [
+        "--reason"
+        "agentfile MCP ${server}"
+        "--"
+      ];
       envExports = lib.concatStringsSep " " (
         lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}") mcp.env
       );

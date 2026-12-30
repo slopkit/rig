@@ -162,21 +162,6 @@ pub fn parse_path_info_hashes(json: &str) -> Result<Vec<(String, String)>, Error
     Ok(out)
 }
 
-/// Content type for a file in the binary cache.
-pub fn content_type_for_cache_file(path: &Path) -> &'static str {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    if name.ends_with(".narinfo") || name == "nix-cache-info" {
-        "text/plain"
-    } else if name.ends_with(".nar.xz") || name.ends_with(".nar") {
-        "application/x-nix-nar"
-    } else {
-        "application/octet-stream"
-    }
-}
-
 /// True when `storePath` (and its referenced closure) is present in the file cache.
 pub fn file_cache_has_store_path(cache_dir: &Path, store_path: &str) -> bool {
     let hash = store_path_hash(store_path);
@@ -449,30 +434,6 @@ mod tests {
                 ]));
                 expected
             }
-        );
-    }
-
-    #[test]
-    fn content_types_match_ts() {
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.narinfo")),
-            "text/plain"
-        );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("nix-cache-info")),
-            "text/plain"
-        );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.nar.xz")),
-            "application/x-nix-nar"
-        );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.nar")),
-            "application/x-nix-nar"
-        );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.log")),
-            "application/octet-stream"
         );
     }
 

@@ -14,34 +14,28 @@
       auth = {
         env = "GITLAB_WEBHOOK_TOKEN";
         header = "x-gitlab-token";
-        hmac = null;
       };
       routes = [{ path = "webhooks/gitlab/:trigger"; }];
       kinds = {
         merge_request = {
           match.headers."x-gitlab-event" = "Merge Request Hook";
           dedup.header = "x-gitlab-event-uuid";
-          dedup.payload = null;
         };
         push = {
           match.headers."x-gitlab-event" = "Push Hook";
           dedup.header = "x-gitlab-event-uuid";
-          dedup.payload = null;
         };
         issue = {
           match.headers."x-gitlab-event" = "Issue Hook";
           dedup.header = "x-gitlab-event-uuid";
-          dedup.payload = null;
         };
         note = {
           match.headers."x-gitlab-event" = "Note Hook";
           dedup.header = "x-gitlab-event-uuid";
-          dedup.payload = null;
         };
         pipeline = {
           match.headers."x-gitlab-event" = "Pipeline Hook";
           dedup.header = "x-gitlab-event-uuid";
-          dedup.payload = null;
         };
       };
     };

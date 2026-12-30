@@ -3,8 +3,6 @@
 //!
 //! Credentials themselves live in [`crate::tokens`]; the generated avatar mark
 //! lives in [`rig_core::core::avatar`].
-//!
-//! Ported from `runtime/src/web/*.ts`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -309,7 +307,6 @@ pub fn agent_avatar_src(name: &str, avatar_url: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use std::sync::Arc;
 
     use rig_core::core::card::ArtifactCard;

@@ -175,9 +175,9 @@ export function spawnHook(command, meta) {
  * Install the portable hooks on an `observe` function. Returns the unsubscribe
  * function `observe` returned, or a no-op when there is nothing to install.
  */
-export function installPortableHooks(observe, options = {}) {
-  const hooks = options.hooks ?? loadHooks(options.home);
+export function installPortableHooks(observe) {
+  const hooks = loadHooks();
   if (hooks.length === 0) return () => {};
-  const handler = createHookHandler({ hooks, run: options.run ?? spawnHook });
+  const handler = createHookHandler({ hooks, run: spawnHook });
   return observe(handler);
 }

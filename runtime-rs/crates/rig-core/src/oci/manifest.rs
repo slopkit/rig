@@ -234,10 +234,6 @@ impl ImageIndex {
         canonical_json(self)
     }
 
-    pub fn digest(&self) -> String {
-        sha256_digest(&self.to_bytes())
-    }
-
     /// The manifest for a Nix system.
     pub fn for_system(&self, system: &str) -> Option<&Descriptor> {
         self.manifests.iter().find(|descriptor| {
@@ -347,7 +343,6 @@ mod tests {
         assert_eq!(index.manifests[0].platform.as_ref().unwrap().os, "darwin");
         assert!(index.for_system("x86_64-linux").is_some());
         assert!(index.for_system("aarch64-linux").is_none());
-        assert_eq!(index.digest(), sha256_digest(&index.to_bytes()));
     }
 
     #[test]

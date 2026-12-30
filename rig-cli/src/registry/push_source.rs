@@ -43,10 +43,7 @@ fn kind_from_workspace_path(kit_root: &Path, dir: &Path) -> Option<ImageKind> {
     let rel = dir.strip_prefix(absolute(kit_root)).ok()?;
     let mut parts = rel.components();
     let first = parts.next()?.as_os_str().to_str()?;
-    let second = parts.next()?;
-    if second.as_os_str().is_empty() {
-        return None;
-    }
+    parts.next()?;
     match first {
         "agents" => Some(ImageKind::Agent),
         "layers" => Some(ImageKind::Layer),

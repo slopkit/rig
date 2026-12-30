@@ -1,9 +1,6 @@
 //! One token model for every credential the runtime issues.
 //!
-//! The runtime used to compare a global bearer as a raw string, keep scoped
-//! session tokens in a map, and hand out one-time login tickets through a third
-//! pair of methods. Every new credential added a fourth path. This module keeps
-//! one kind of token with scopes, one place that mints them, and one place that
+//! One kind of token with scopes, one place that mints them, and one place that
 //! validates them.
 //!
 //! A token is either bound to a session (`session_id`) or it is not. Scopes say
@@ -218,15 +215,6 @@ impl Token {
 
     pub fn allows_any(&self, scopes: &[&str]) -> bool {
         scopes.iter().any(|scope| self.allows(scope))
-    }
-
-    /// Whether this token may act on `session_id`. An unbound token may; a bound
-    /// one must match exactly.
-    pub fn admits(&self, session_id: &str) -> bool {
-        match self.session_id.as_deref() {
-            Some(bound) => bound == session_id,
-            None => true,
-        }
     }
 
     pub fn is_expired(&self, now_ms: i64) -> bool {
@@ -909,7 +897,6 @@ impl TokenStore {
     }
 }
 
-/// A durable token as it is stored: everything but the secret.
 /// `algorithm base64`, without the comment, or `None` for anything else.
 pub fn normalize_ssh_key(line: &str) -> Option<String> {
     let mut parts = line.split_whitespace();
@@ -1189,7 +1176,6 @@ mod tests {
         assert!(token.allows(scope::ACP));
         assert!(token.allows(scope::SESSION_CREATE));
         assert!(token.allows("a-scope-that-does-not-exist-yet"));
-        assert!(token.admits("any-session"));
         assert!(!token.is_expired(i64::MAX));
         assert_eq!(store.len(), 0, "the global secret is not stored");
     }
@@ -1216,8 +1202,6 @@ mod tests {
         assert!(!token.allows(scope::GIT));
         assert!(!token.allows(scope::ALL));
         assert!(!token.allows(scope::UPLOAD));
-        assert!(token.admits("s1"));
-        assert!(!token.admits("s2"));
     }
 
     #[test]
