@@ -8,7 +8,7 @@ use base64::Engine;
 
 use crate::Error;
 
-const NIX32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub(crate) const NIX32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
 /// Parse any SHA-256 spelling into its 32 bytes.
 pub fn parse_sha256(raw: &str) -> Result<[u8; 32], Error> {

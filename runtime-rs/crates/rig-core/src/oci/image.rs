@@ -52,6 +52,11 @@ impl ImageConfig {
         }
     }
 
+    /// Refuse a config that names anything but store paths as its roots.
+    pub fn check(&self) -> Result<(), RigError> {
+        Ok(rig_nix::store_path::check_all(&self.roots())?)
+    }
+
     /// The store paths the image is built from: its closure roots.
     pub fn roots(&self) -> Vec<String> {
         self.store_path

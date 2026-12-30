@@ -145,6 +145,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `rig agent remove` deleted the whole local store when the image had a layer without packages that no other pulled image shares. It removes only the image's own paths now.
 - `rig publish` writes a layer again when only its text or settings changed (a skill, an `AGENTS.md` line, a model, an egress rule). It compared the store path of the layer's packages alone, so `latest` kept the old source, and a layer without packages was never published a second time. It now also compares the hash of the layer's source with `flake.narHash` on the published card ([images](docs/architecture/images-and-registries.md#publish-skips-work-it-has-already-done)).
 - A workspace that takes `base` from rig names rig's copy as that layer's source. It named its own `layers/base`, which does not exist, so publishing an agent from such a workspace failed as soon as `base` had to be published or compared.
 - OpenCode counts what a turn costs. `layers/opencode` passes a model's price and context window to OpenCode, and `layers/deepseek` declares DeepSeek's list prices; every turn was reported as costing 0, so a caller's spending limit never took effect. OpenCode has one price per model: DeepSeek's peak hours (twice the price) count at the base price.
@@ -205,6 +206,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Security
 
+- A pull, an import, an upload (`POST /v1/images`) and an OCI pull refuse an image whose card, config or layers name something other than a plain store path, or a cache that is not a plain `http(s)` address. Such a value reached the `nix` command line unchecked, so an image could make nix evaluate code its publisher chose.
 - An SSH home login (`t3`) could enter a session that is not the caller's home: the administrator's home name is the hash of a constant, so any token with `session:create` could take it, and the administrator would then log in to that session. Session names of the form `<login>-<12 hex>` are now refused everywhere but in a home login (a session named after an agent with such a name gets a suffix), and a login enters or forwards to a session only when it is the token's own home.
 - Revoking a token ends its open SSH connections at once, with their shells, forwards and `rig-api` channels. Before, a connection kept the grant it started with until the client left. A client that ignores the disconnect is cut off after a few seconds. A connection also ends when its token expires or is replaced; the client then logs in again.
 - A harness can no longer fill the runtime's memory with one endless line: a message over 32 MiB is dropped and logged.
