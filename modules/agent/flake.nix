@@ -55,6 +55,19 @@
               layer = import ./tests/added-layer/default.nix;
             };
           };
+          # A workspace that takes `base` from another workspace, as every
+          # repository beside rig does.
+          consumerWorkspace = (import ./workspace.nix {
+            inherit lib pkgs;
+          }) {
+            self = ./tests/skill-workspace;
+            rig = workspace;
+            inherit nixpkgs;
+            added = {
+              outPath = ./tests/added-layer;
+              layer = import ./tests/added-layer/default.nix;
+            };
+          };
           empty = engine.eval { layerModules = { base = fixture.base; }; mode = "layers"; };
           local = engine.eval {
             layerModules = { base = fixture.base; notes = fixture.notes; };
@@ -579,6 +592,8 @@
             test "${workspace.rig.catalog.layers.notes.name}" = notes
             test "${workspace.rig.layers.notes.description}" = notes
             test "${remoteWorkspace.layers.remote.description}" = notes
+            # `rig publish` hashes this directory, so it must be one that exists.
+            test "${consumerWorkspace.rig.catalog.layers.base.dir}" = "${toString ./tests/workspace/layers/base}"
             touch "$out"
           '';
           skills-only-added-layer = pkgs.runCommand "rig-skills-only-added-layer"
