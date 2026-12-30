@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- One client for each language for programs that talk to a runtime: the Rust crate `rig-client` (a Git dependency; sessions, session tokens, uploads, transcripts and, with its feature `acp`, `/v1/acp`), and in `@slopkit/runtime-client` new `get`, `transcript` and `acp` ([ACP](docs/architecture/acp.md)).
 - A session service can be told about turns: `services.<name>.turns = { settleMs = 5000; }`. It hears of each turn's start, tool calls and end as JSON lines on stdin, and a turn is reported as ended once the service settled it or `settleMs` passed ([sessions](docs/architecture/sessions.md)).
 - Added `layers/pile`: work in a Pile Thread. Git and the Thread's MCP tools use the token in `PILE_TOKEN_FILE` as it is at each request, and a service sends a snapshot of the checkouts around every tool call.
 - Added the `pile-demo` agent: OpenCode with `shell`, `pile` and `openrouter`, on OpenRouter's free GLM 5.3.

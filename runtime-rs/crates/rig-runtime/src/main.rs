@@ -23,6 +23,8 @@ use serde_json::json;
 
 mod acp_transport;
 mod auth;
+#[cfg(test)]
+mod client_tests;
 mod cut_stream;
 mod home_service;
 mod homes;
