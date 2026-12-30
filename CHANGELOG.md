@@ -145,6 +145,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `rig` checks a downloaded runtime against its `.sha256` before it writes the file. A download whose checksum differs leaves nothing in the cache.
+- `POST /v1/tokens` refuses a negative `ttlMs` or `expiresAt` with 400, as it refuses any other expiry in the past. 0 still means no expiry.
+- `rig acp --ticket` keeps a saved runner's pinned DID when the runner does not answer `/.well-known/rig`.
+- `rig acp --ticket --editor zed` stops with an error when Zed's `settings.json` exists and cannot be read, and leaves the file as it is.
+- A `config.toml` that cannot be read or parsed turns telemetry off. A missing one still means on.
+- A streamed turn that ends in an error adds only the error to the transcript. Its updates were written a second time.
+- Session git status, the list of untracked files and the file list give names with accents, quotes and ` -> ` as they are, not as git quotes them.
+- A trigger whose prompt file cannot be read answers 500 and says so in the session's trigger log. It queued an empty turn.
+- A webhook for an agent whose `triggers.json` is damaged answers 500 before the event is recorded, so a retry after the repair is delivered.
+- A damaged `workdir-owners.json` is an error that names the file, and the file stays as it is. The next claim replaced it, which locked the other owners out of their workdirs. Until it is repaired or removed, no session with a persistent workdir (the default one included) can be created.
 - `rig publish` writes a layer again when only its text or settings changed (a skill, an `AGENTS.md` line, a model, an egress rule). It compared the store path of the layer's packages alone, so `latest` kept the old source, and a layer without packages was never published a second time. It now also compares the hash of the layer's source with `flake.narHash` on the published card ([images](docs/architecture/images-and-registries.md#publish-skips-work-it-has-already-done)).
 - A workspace that takes `base` from rig names rig's copy as that layer's source. It named its own `layers/base`, which does not exist, so publishing an agent from such a workspace failed as soon as `base` had to be published or compared.
 - OpenCode counts what a turn costs. `layers/opencode` passes a model's price and context window to OpenCode, and `layers/deepseek` declares DeepSeek's list prices; every turn was reported as costing 0, so a caller's spending limit never took effect. OpenCode has one price per model: DeepSeek's peak hours (twice the price) count at the base price.
