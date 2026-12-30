@@ -178,7 +178,7 @@ fn configure_editor(
             let home = std::env::var("HOME")
                 .map_err(|_| crate::core::error::RigError::new("HOME is not set"))?;
             let path = std::path::Path::new(&home).join(".config/zed/settings.json");
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let existing = crate::core::fs::read_text_or_empty(&path)?;
             let label = match agent {
                 Some(agent) => format!("rig {agent}"),
                 None => "rig".to_string(),
