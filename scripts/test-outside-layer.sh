@@ -80,8 +80,12 @@ same "the session root" "$agent_root" "$(in_consumer agent-root "$layer")"
 in_consumer layer-root "$layer" >/dev/null
 
 echo "the same project, with the layer as rig publish archives it"
-dir="$(nix eval --raw --no-write-lock-file "git+file://$work/consumer#catalog.dir" \
-  --override-input rig "$rig" --override-input parrot "$layer")"
+consumer=("git+file://$work/consumer" --no-write-lock-file
+  --override-input rig "$rig" --override-input parrot "$layer")
+dir="$(nix eval --raw "${consumer[0]}#catalog.dir" "${consumer[@]:1}")"
+# Nix from 2.35 names a flake source without copying it to the store. `rig
+# publish` copies it with this command too.
+nix flake archive "${consumer[@]}"
 cp -r "$dir" "$work/archive"
 same "the agent" "$agent" "$(in_consumer agent "path:$work/archive")"
 
