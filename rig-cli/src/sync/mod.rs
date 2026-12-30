@@ -14,6 +14,8 @@
 //! syncs the two roots once before a turn and once after each, so the agent
 //! starts from the files on disk and its edits are here when the turn ends.
 
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -201,13 +203,38 @@ impl AutobahnSync {
 }
 
 fn spawn_watch(shim: &Path, local: &str, replica: &str) -> std::io::Result<std::process::Child> {
-    Command::new("autobahn")
+    let mut child = Command::new("autobahn")
         .args(watch_args(local, replica))
         .env("AUTOBAHN_SSH", shim)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn()?;
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || forward_stderr(stderr, std::io::stderr()));
+    }
+    Ok(child)
+}
+
+/// Read `autobahn`'s stderr until it closes, and say each distinct line once:
+/// the editor logs ours, and a conflict that stays is reported again on every
+/// cycle. Nobody may leave the pipe unread, or `autobahn` blocks on it once it
+/// is full and syncs nothing more.
+fn forward_stderr(stderr: impl Read, mut out: impl Write) {
+    let mut seen = HashSet::new();
+    for line in BufReader::new(stderr).split(b'\n') {
+        let Ok(line) = line else { break };
+        let line = String::from_utf8_lossy(&line).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if seen.len() >= 256 {
+            seen.clear();
+        }
+        if seen.insert(line.clone()) {
+            let _ = writeln!(out, "rig acp: autobahn: {line}");
+        }
+    }
 }
 
 /// `autobahn sync --watch` ends when its connection to the session drops, where
@@ -222,9 +249,13 @@ fn keep_watching(watch: &Mutex<Watch>, shim: &Path, local: &str, replica: &str) 
             if watch.stopped {
                 return;
             }
-            let running = watch.child.as_mut().map(|child| child.try_wait());
-            if matches!(running, Some(Ok(None))) {
-                continue;
+            match watch.child.as_mut().map(|child| child.try_wait()) {
+                Some(Ok(None)) => continue,
+                Some(Ok(Some(status))) => {
+                    eprintln!("rig acp: autobahn ended ({status}); starting it again");
+                    watch.child = None;
+                }
+                _ => {}
             }
         }
         if since.elapsed() > RESTART_PAUSE_MAX {
@@ -238,7 +269,7 @@ fn keep_watching(watch: &Mutex<Watch>, shim: &Path, local: &str, replica: &str) 
         }
         match spawn_watch(shim, local, replica) {
             Ok(child) => (watch.child, since) = (Some(child), Instant::now()),
-            Err(_) => return,
+            Err(err) => eprintln!("rig acp: cannot start autobahn again: {err}"),
         }
     }
 }
@@ -591,6 +622,62 @@ mod tests {
         assert_eq!(sync.inner.lock().unwrap().len(), 1);
         sync.stopped();
         assert!(sync.inner.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn autobahn_keeps_syncing_while_it_reports_a_conflict_on_every_cycle() {
+        // A conflict left unresolved is reported on stderr every cycle. Enough
+        // of those fill a pipe nobody reads, and `autobahn` blocks on it.
+        let fake = Fake::new(
+            "i=0\nwhile [ $i -lt 4000 ]; do echo 'conflict at \"c.txt\" (left unresolved)' >&2; i=$((i+1)); done\necho synced > '@BASE@/after'\nexec sleep 60",
+        );
+        let sync = RemoteSync::new("https://r.example");
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(
+            fake.wait_for_lines("after", 1),
+            "autobahn blocked on stderr"
+        );
+        sync.stopped();
+    }
+
+    #[test]
+    fn a_line_autobahn_repeats_is_forwarded_once() {
+        let input: &[u8] = b"conflict at \"c.txt\" (left unresolved)\n\n\
+            conflict at \"d.txt\" (left unresolved)\n\
+            conflict at \"c.txt\" (left unresolved)\n\xff odd\n";
+        let mut out = Vec::new();
+        forward_stderr(input, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "rig acp: autobahn: conflict at \"c.txt\" (left unresolved)\n\
+             rig acp: autobahn: conflict at \"d.txt\" (left unresolved)\n\
+             rig acp: autobahn: \u{fffd} odd\n"
+        );
+    }
+
+    #[test]
+    fn autobahn_is_started_again_after_it_could_not_be_started() {
+        // `autobahn` ends at once. While the file is open for writing it cannot
+        // be run ("text file busy"), which is the one start failure that no
+        // other `autobahn` on PATH can answer for.
+        let fake = Fake::new(
+            "echo run >> '@BASE@/runs'\nif [ \"$(wc -l < '@BASE@/runs')\" -gt 1 ]; then exec sleep 60; fi",
+        );
+        let sync = RemoteSync::new("https://r.example");
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(fake.wait_for_lines("runs", 1));
+        let busy = std::fs::OpenOptions::new()
+            .append(true)
+            .open(fake.path("bin/autobahn"))
+            .unwrap();
+        // The first new start, after one second, fails; the next is after two.
+        std::thread::sleep(RESTART_PAUSE + Duration::from_millis(800));
+        drop(busy);
+        assert!(
+            fake.wait_for_lines("runs", 2),
+            "gave up after a failed start"
+        );
+        sync.stopped();
     }
 
     const SAMPLE: &str = r#"[defaults]
