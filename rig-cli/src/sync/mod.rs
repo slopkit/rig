@@ -8,9 +8,10 @@
 //! runtime's exec channel, so no SSH server exists anywhere.
 //!
 //! An editor session ([`AutobahnSync`]) runs `autobahn sync --watch` for its one
-//! pair of roots and touches no configuration: the user's own
-//! `~/.autobahn/config.toml` is never read or written, and the session is not
-//! one of the groups `autobahn status` lists. A terminal run ([`RunSync`])
+//! pair of roots and never writes the user's own `~/.autobahn/config.toml`. It
+//! reads one thing there, the `[defaults]` ignore list, so what the user keeps
+//! out of every sync stays out of this one. The session is not one of the groups
+//! `autobahn status` lists. A terminal run ([`RunSync`])
 //! syncs the two roots once before a turn and once after each, so the agent
 //! starts from the files on disk and its edits are here when the turn ends.
 
@@ -132,8 +133,8 @@ struct Watch {
 /// The running synchronization, once Autobahn was started.
 pub struct AutobahnSync {
     shim: PathBuf,
-    local: String,
-    replica: String,
+    /// The arguments of `autobahn`, the same for every start.
+    args: Vec<String>,
     watch: Arc<Mutex<Watch>>,
 }
 
@@ -151,6 +152,7 @@ impl AutobahnSync {
         let dir = Path::new(&home).join(".autobahn");
         std::fs::create_dir_all(&dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+        let ignores = user_ignores(&dir.join("config.toml"))?;
         let group = group_name(session, session_name);
 
         let rig = std::env::current_exe()
@@ -162,8 +164,11 @@ impl AutobahnSync {
 
         Ok(Self {
             shim,
-            local: local_path.to_string(),
-            replica: format!("{}:{remote_path}", session_host(session)),
+            args: watch_args(
+                local_path,
+                &format!("{}:{remote_path}", session_host(session)),
+                &ignores,
+            ),
             watch: Arc::default(),
         })
     }
@@ -172,12 +177,12 @@ impl AutobahnSync {
     /// ends on its own. Missing binary is not an error: the session works
     /// without sync, and the message says how to get it.
     pub fn start(&self) -> Result<(), RigError> {
-        match spawn_watch(&self.shim, &self.local, &self.replica) {
+        match spawn_watch(&self.shim, &self.args) {
             Ok(child) => {
                 self.watch.lock().expect("autobahn child").child = Some(child);
                 let (watch, shim) = (Arc::clone(&self.watch), self.shim.clone());
-                let (local, replica) = (self.local.clone(), self.replica.clone());
-                std::thread::spawn(move || keep_watching(&watch, &shim, &local, &replica));
+                let args = self.args.clone();
+                std::thread::spawn(move || keep_watching(&watch, &shim, &args));
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RigError::new(
@@ -202,9 +207,38 @@ impl AutobahnSync {
     }
 }
 
-fn spawn_watch(shim: &Path, local: &str, replica: &str) -> std::io::Result<std::process::Child> {
+/// The patterns the user keeps out of every sync: `ignores` under `[defaults]`
+/// in Autobahn's config. `autobahn sync` with two roots does not read that file,
+/// so rig passes them on. The file is only read. When it is there and cannot be
+/// understood this is an error, and the caller syncs nothing: a file the user
+/// excluded must not reach the session because of a typo.
+fn user_ignores(config: &Path) -> Result<Vec<String>, RigError> {
+    let unreadable = |why: String| {
+        RigError::new(format!(
+            "cannot read the ignore list in {}: {why}",
+            config.display()
+        ))
+    };
+    let text = match std::fs::read_to_string(config) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(unreadable(err.to_string())),
+    };
+    let config: toml::Table = text
+        .parse()
+        .map_err(|e: toml::de::Error| unreadable(e.message().to_string()))?;
+    match config.get("defaults").and_then(|d| d.get("ignores")) {
+        None => Ok(Vec::new()),
+        Some(ignores) => ignores
+            .clone()
+            .try_into()
+            .map_err(|_| unreadable("`ignores` is not a list of patterns".into())),
+    }
+}
+
+fn spawn_watch(shim: &Path, args: &[String]) -> std::io::Result<std::process::Child> {
     let mut child = Command::new("autobahn")
-        .args(watch_args(local, replica))
+        .args(args)
         .env("AUTOBAHN_SSH", shim)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -240,7 +274,7 @@ fn forward_stderr(stderr: impl Read, mut out: impl Write) {
 /// `autobahn sync --watch` ends when its connection to the session drops, where
 /// `autobahn watch` reconnected by itself: start it again, after a growing
 /// pause, until `shutdown`.
-fn keep_watching(watch: &Mutex<Watch>, shim: &Path, local: &str, replica: &str) {
+fn keep_watching(watch: &Mutex<Watch>, shim: &Path, args: &[String]) {
     let (mut pause, mut since) = (RESTART_PAUSE, Instant::now());
     loop {
         std::thread::sleep(Duration::from_millis(250));
@@ -267,7 +301,7 @@ fn keep_watching(watch: &Mutex<Watch>, shim: &Path, local: &str, replica: &str) 
         if watch.stopped {
             return;
         }
-        match spawn_watch(shim, local, replica) {
+        match spawn_watch(shim, args) {
             Ok(child) => (watch.child, since) = (Some(child), Instant::now()),
             Err(err) => eprintln!("rig acp: cannot start autobahn again: {err}"),
         }
@@ -390,10 +424,14 @@ pub fn once_args(local: &str, replica: &str) -> Vec<String> {
 }
 
 /// `autobahn sync --watch`: the same pair kept in step until it is stopped.
-/// Naming the roots makes Autobahn ignore every configuration file.
-pub fn watch_args(local: &str, replica: &str) -> Vec<String> {
+/// Naming the roots makes Autobahn ignore every configuration file, so the
+/// user's ignore list is passed on. `--ignore=` in one word, because a pattern
+/// may start with a dash.
+pub fn watch_args(local: &str, replica: &str, ignores: &[String]) -> Vec<String> {
     let mut args = once_args(local, replica);
-    args.insert(1, "--watch".into());
+    let options = std::iter::once("--watch".to_string())
+        .chain(ignores.iter().map(|pattern| format!("--ignore={pattern}")));
+    args.splice(1..1, options);
     args
 }
 
@@ -404,7 +442,7 @@ mod tests {
     #[test]
     fn a_session_watches_one_pair_and_names_the_made_up_host() {
         assert_eq!(
-            watch_args("/home/me/app", "rig-abc:/data/workdirs/t3-app-1"),
+            watch_args("/home/me/app", "rig-abc:/data/workdirs/t3-app-1", &[]),
             [
                 "sync",
                 "--watch",
@@ -569,13 +607,36 @@ mod tests {
     }
 
     #[test]
-    fn a_config_autobahn_could_not_read_is_neither_read_nor_replaced() {
-        // Not UTF-8: reading it as text fails.
-        let config: &[u8] = b"\xff\xfe[groups.work]\nprimary = \"~/w\"\n";
+    fn what_the_user_keeps_out_of_every_sync_stays_out_of_the_session() {
+        let config =
+            b"[defaults]\nignores = [\".env\", \"-odd\"]\n[groups.work]\nignores = [\"dist\"]\n";
         let session = run_session(Some(config));
-        assert_eq!(session.config_while_running.as_deref(), Some(config));
-        assert_eq!(session.config_after_stop.as_deref(), Some(config));
-        assert_eq!(session.args.first().map(String::as_str), Some("sync"));
+        assert_eq!(
+            session.args[..4],
+            ["sync", "--watch", "--ignore=.env", "--ignore=-odd"]
+        );
+        assert!(!session.args.iter().any(|arg| arg.contains("dist")));
+        assert_eq!(session.config_after_stop.as_deref(), Some(&config[..]));
+    }
+
+    #[test]
+    fn nothing_is_synced_when_the_ignore_list_cannot_be_read() {
+        // Not UTF-8, not TOML, not a list of patterns.
+        for config in [
+            &b"\xff\xfe[groups.work]\nprimary = \"~/w\"\n"[..],
+            b"[defaults\nignores = [\".env\"]\n",
+            b"[defaults]\nignores = \".env\"\n",
+        ] {
+            let fake = Fake::new("echo run >> '@BASE@/runs'");
+            let path = fake.path("home/.autobahn/config.toml");
+            std::fs::write(&path, config).unwrap();
+            let sync = RemoteSync::new("https://r.example");
+            sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+            assert!(sync.inner.lock().unwrap().is_empty());
+            assert!(!fake.path("runs").exists());
+            assert!(!fake.path("home/.autobahn/rig-s1-ssh").exists());
+            assert_eq!(std::fs::read(&path).unwrap(), config);
+        }
     }
 
     #[test]
