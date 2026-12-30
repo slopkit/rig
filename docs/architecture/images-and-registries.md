@@ -166,8 +166,12 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
   each call pays for the evaluation again.
 - `rig publish` reuses `$XDG_CACHE_HOME/rig/nix-cache` and skips `nix copy` when the closure
   is already there. It skips the cache upload and the new card when the remote `card.json`
-  for the tag being published already carries this `storePath` (package-less: when that card
-  exists).
+  for the tag being published already carries this image. An agent is the same when its root
+  and home store paths are: the home holds the text and settings of every composed layer. A
+  layer is the same when its `storePath` is (package-less: none) **and** `flake.narHash` is the
+  hash of the source this publish would ship, because skills, `AGENTS.md` lines, models and
+  egress rules are in no package. That hash is `nix hash path` of the layer directory: the
+  same source gives the same hash on every machine and system.
 - An unchanged image still gets its page re-rendered from its stored card, so a page follows
   the current renderer: the tag being published and the tag the home page links to, once per
   run. For the linked tag only the HTML page is written, never its `card.json`. Pages of older
