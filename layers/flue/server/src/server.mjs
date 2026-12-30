@@ -6,7 +6,7 @@
 // from `services.json` and delivers work to it — there is no `flue run` per
 // prompt, and the app root stays under `/lib` regardless of the session cwd.
 import http from "node:http";
-import { register } from "node:module";
+import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { init, observe, setProvider } from "@flue/runtime";
 import { resolveModel } from "@flue/runtime/internal";
@@ -22,6 +22,7 @@ import {
   spentUsdFrom,
 } from "./cost.mjs";
 import { describeError } from "./describe-error.mjs";
+import { createHooks } from "./hooks.mjs";
 import { createSubmissionChunkFilter } from "./submission-chunks.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 import { loadProviderConfigs, registerProviders } from "./providers.mjs";
@@ -57,9 +58,8 @@ if (configuredModel && !process.env.FLUE_MODEL) {
   process.env.FLUE_MODEL = configuredModel;
 }
 
-register("./hooks.mjs", {
-  parentURL: import.meta.url,
-  data: {
+registerHooks(
+  createHooks({
     supportModuleUrl: new URL("./flue-modules.mjs", import.meta.url).href,
     fallbackParentUrls: (
       process.env.FLUE_AGENT_MODULE_ROOTS ?? DEFAULT_AGENT_MODULE_ROOTS
@@ -67,8 +67,8 @@ register("./hooks.mjs", {
       .split(":")
       .filter(Boolean)
       .map((root) => pathToFileURL(`${root}/__flue_resolve__.mjs`).href),
-  },
-});
+  }),
+);
 
 const agentModule = await importModule(agentModulePath);
 const agents = collectAgents(agentModule);

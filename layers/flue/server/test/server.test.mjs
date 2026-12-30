@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { register } from "node:module";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -26,14 +26,17 @@ const listen = `127.0.0.1:${process.env.FLUE_TEST_PORT ?? "3584"}`;
 
 const agentModulePath = writeFixture();
 
-register(pathToFileURL(join(srcDir, "hooks.mjs")).href, {
-  data: {
+const { createHooks } = await import(
+  pathToFileURL(join(srcDir, "hooks.mjs")).href
+);
+registerHooks(
+  createHooks({
     supportModuleUrl: pathToFileURL(join(srcDir, "flue-modules.mjs")).href,
     fallbackParentUrls: [
       pathToFileURL(join(agentModules, "__flue_resolve__.mjs")).href,
     ],
-  },
-});
+  }),
+);
 
 test("loads a TypeScript agent module under node_modules", async () => {
   const module = await import(pathToFileURL(agentModulePath).href);

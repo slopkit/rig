@@ -40,7 +40,7 @@ use crate::registry::card_build::{
 use crate::registry::card_html::render_artifact_card;
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
 use crate::registry::catalog_store::CatalogStore;
-use crate::registry::layer_source::{archive_resolved_layer, copy_dir_all};
+use crate::registry::layer_source::{copy_dir_all, LayerSource};
 use crate::registry::pull::{
     cache_url, flake_metadata, object_prefix, parse_layer_ref, write_flake_ref, FlakeRefRecord,
     KitConfig,
@@ -265,6 +265,23 @@ pub fn same_published_store(
         return existing.materialize_store_path.as_deref().unwrap_or("") == materialize;
     }
     true
+}
+
+/// True when the remote card already has this layer: the same source and, for a
+/// layer with packages, the same closure. The closure alone says nothing about
+/// a skill, an `AGENTS.md` line, a model or an egress rule. A card without a
+/// source predates source archives: republish it.
+fn same_published_layer(
+    remote: &ArtifactCard,
+    store_path: &str,
+    nar_hash: &str,
+    system: NixSystem,
+) -> bool {
+    remote
+        .flake
+        .as_ref()
+        .is_some_and(|flake| flake.nar_hash == nar_hash)
+        && same_published_store(Some(remote), store_path, system, None)
 }
 
 fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {
@@ -786,6 +803,7 @@ impl PublishRun<'_> {
         } else {
             self.built_path(&layer_attr(name))?
         };
+        let source = LayerSource::resolve(self.root, layer)?;
 
         let tags = plan_tags(
             &self.plan.tags,
@@ -796,10 +814,7 @@ impl PublishRun<'_> {
                     &self.plan.reference(ImageKind::Layer, name, tag),
                 )
             },
-            |card| {
-                card.flake.is_some()
-                    && same_published_store(Some(card), &store_path, self.system, None)
-            },
+            |card| same_published_layer(card, &store_path, &source.nar_hash, self.system),
         )?;
         self.trust_published(&tags);
         self.keep_unchanged(ImageKind::Layer, name, &store_path, &tags)?;
@@ -816,7 +831,7 @@ impl PublishRun<'_> {
             });
         }
 
-        let archive = archive_resolved_layer(self.root, layer)?;
+        let archive = source.archive()?;
         let mut size_bytes = 0u64;
         let mut uploaded = 0u64;
         let mut digest = None;
@@ -861,7 +876,7 @@ impl PublishRun<'_> {
                 versions: versions.clone(),
                 flake: Some(CardFlake {
                     url: public_object_url(repo, &archive_key),
-                    nar_hash: archive.nar_hash.clone(),
+                    nar_hash: source.nar_hash.clone(),
                 }),
             });
             let stamped = stamp_published_card(
@@ -1982,6 +1997,81 @@ mod tests {
         }
     }
 
+    /// Publish the layer `demo` from `root` as `latest`, with nothing built: a
+    /// layer without packages has only its source.
+    fn publish_demo(s3: &StubS3, root: &Path, system: NixSystem) -> ArtifactCard {
+        let plan = PublishPlan {
+            repo: "https://repo.slopkit.dev".to_string(),
+            images: vec![(ImageKind::Layer, "demo".to_string())],
+            tags: strings(&["latest"]),
+            probe: TagProbe::Primary,
+            system: Some(system),
+        };
+        let layer = rig_nix::eval::LayerMeta {
+            name: "demo".to_string(),
+            dir: root.join("layers/demo").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let run = PublishRun {
+            root,
+            client: &s3.client,
+            plan: &plan,
+            system,
+            store: CatalogStore::new(&s3.client, &plan.repo),
+            nix_catalog: Catalog {
+                layers: BTreeMap::from([("demo".to_string(), layer)]),
+                ..Catalog::default()
+            },
+            built: BTreeMap::new(),
+            synced: SyncedCache::default(),
+        };
+        run.publish_layer("demo").unwrap();
+        serde_json::from_str(&s3.get("layers/demo/tags/latest/card.json").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_layer_is_published_again_when_only_its_text_changed() {
+        if rig_nix::bin::resolve_nix().is_err() {
+            eprintln!("skipping a_layer_is_published_again_when_only_its_text_changed: no nix");
+            return;
+        }
+        let s3 = StubS3::start();
+        let tree = TempTree::new("publish-text");
+        tree.write(
+            "layers/demo/flake.nix",
+            "{ outputs = { self, ... }: { layer = import ./default.nix; }; }\n",
+        );
+        tree.write(
+            "layers/demo/default.nix",
+            "{ lib, layers, ... }: { files.\"AGENTS.md\".source = ./AGENTS.md; }\n",
+        );
+        tree.write("layers/demo/AGENTS.md", "the old line\n");
+        let archive = || {
+            s3.objects()
+                .get("/repo/layers/demo/tags/latest/flake.tar.gz")
+                .cloned()
+                .unwrap()
+        };
+
+        let first = publish_demo(&s3, tree.path(), NixSystem::X86_64Linux);
+        let first_archive = archive();
+
+        // Same source: the tag stays, whichever system publishes.
+        for system in [NixSystem::X86_64Linux, NixSystem::Aarch64Darwin] {
+            assert_eq!(publish_demo(&s3, tree.path(), system), first);
+        }
+        assert_eq!(archive(), first_archive);
+
+        tree.write("layers/demo/AGENTS.md", "the new line\n");
+        let second = publish_demo(&s3, tree.path(), NixSystem::X86_64Linux);
+        assert_ne!(second.flake, first.flake);
+        assert_ne!(archive(), first_archive);
+        assert_eq!(
+            publish_demo(&s3, tree.path(), NixSystem::X86_64Linux),
+            second
+        );
+    }
+
     #[test]
     fn next_card_versions_rewrites_requested_tags_before_older_ones() {
         let previous = vec![card_version("v1", 1, 9), card_version("v2", 2, 4)];
@@ -2106,6 +2196,32 @@ mod tests {
             NixSystem::X86_64Linux,
             None
         ));
+    }
+
+    #[test]
+    fn a_published_layer_is_the_same_source_and_the_same_closure() {
+        let system = NixSystem::X86_64Linux;
+        let store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-layer";
+        let card = |flake: Option<&str>| ArtifactCard {
+            flake: flake.map(|nar_hash| CardFlake {
+                url: String::new(),
+                nar_hash: nar_hash.to_string(),
+            }),
+            ..stamp_published_card(
+                ArtifactCard::default(),
+                system,
+                layer_closure(store, 1, Some("sha256:aa".to_string())),
+                None,
+            )
+        };
+        let same = |card: &ArtifactCard, store: &str, nar_hash: &str| {
+            same_published_layer(card, store, nar_hash, system)
+        };
+        let published = card(Some("sha256-one"));
+        assert!(same(&published, store, "sha256-one"));
+        assert!(!same(&published, store, "sha256-two"));
+        assert!(!same(&published, "/nix/store/other", "sha256-one"));
+        assert!(!same(&card(None), store, "sha256-one"));
     }
 
     #[test]

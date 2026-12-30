@@ -25,7 +25,6 @@ use rig_nix::process::failure_detail;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LayerFlakeArchive {
     pub bytes: Vec<u8>,
-    pub nar_hash: String,
     pub file_name: String,
 }
 
@@ -89,7 +88,9 @@ fn layer_eval_argv(nix: &Path, source_dir: &Path) -> Vec<String> {
 /// The exact `nix hash path <local path>` argv.
 ///
 /// A local-only command: it hashes a directory on this host and never touches a
-/// flake, so it asks for `nix-command` alone.
+/// flake, so it asks for `nix-command` alone. A NAR records names, contents,
+/// link targets and the executable bit: no time, owner, other mode bit, path or
+/// system, so one source has one hash everywhere.
 fn hash_path_argv(nix: &Path, source: &Path) -> Vec<String> {
     let mut argv = command::local_prefix(nix);
     argv.push("hash".to_string());
@@ -158,16 +159,24 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), RigError> {
     Ok(())
 }
 
-fn run_nix_json(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
-    let output = command::run(argv, &command::cache_dir(), None)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(RigError::new(format!("{label}: {}", stderr.trim())));
+/// The `narHash` a card locks a layer's source with, and by which the next
+/// publish sees whether that source changed.
+fn hash_layer_source(source_dir: &Path, name: &str) -> Result<String, RigError> {
+    let nix = resolve_nix()?;
+    let source = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+    let output = command::run(&hash_path_argv(&nix, &source), &command::cache_dir(), None)
+        .map_err(|e| RigError::new(format!("could not hash layer '{name}': {e}")))?;
+    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || !printed.starts_with("sha256-") {
+        return Err(RigError::new(format!(
+            "could not hash layer '{name}': {}",
+            failure_detail(&output)
+        )));
     }
-    Ok(output.stdout)
+    Ok(printed)
 }
 
-/// Deterministic gzip archive of a layer flake plus its content lock.
+/// Deterministic gzip archive of a layer flake.
 fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchive, RigError> {
     validate_layer_flake(source_dir, name)?;
     let staging = unique_staging("layer");
@@ -198,32 +207,8 @@ fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchiv
         }
         let bytes = std::fs::read(&archive)
             .map_err(|e| RigError::new(format!("cannot read archive: {e}")))?;
-        let nix = resolve_nix()?;
-        let source = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
-        let argv = prefetch::argv(&nix, &format!("path:{}", source.display()));
-        let prefetched = run_nix_json(&argv, &format!("could not lock layer '{name}'"))
-            .ok()
-            .and_then(|stdout| prefetch::parse(&stdout).ok())
-            .and_then(|value| value.hash());
-        let nar_hash = match prefetched {
-            Some(hash) => hash,
-            None => {
-                let argv = hash_path_argv(&nix, &source);
-                let hashed = command::run(&argv, &command::cache_dir(), None)
-                    .map_err(|e| RigError::new(format!("could not hash layer '{name}': {e}")))?;
-                let printed = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
-                if hashed.status.success() && printed.starts_with("sha256-") {
-                    printed
-                } else {
-                    return Err(RigError::new(format!(
-                        "could not lock layer '{name}': Nix returned no narHash"
-                    )));
-                }
-            }
-        };
         Ok(LayerFlakeArchive {
             bytes,
-            nar_hash,
             file_name: "flake.tar.gz".to_string(),
         })
     })();
@@ -231,10 +216,19 @@ fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchiv
     result
 }
 
+/// A layer's source tree, removed again when publish wrote it itself.
 #[derive(Debug)]
 struct ResolvedLayerSource {
     dir: PathBuf,
     ephemeral: bool,
+}
+
+impl Drop for ResolvedLayerSource {
+    fn drop(&mut self) {
+        if self.ephemeral {
+            remove_publish_staging(&self.dir);
+        }
+    }
 }
 
 fn existing_layer_source(root: &Path, layer: &LayerMeta) -> Option<PathBuf> {
@@ -619,19 +613,33 @@ fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerS
     })
 }
 
-pub(crate) fn archive_resolved_layer(
-    root: &Path,
-    layer: &LayerMeta,
-) -> Result<LayerFlakeArchive, RigError> {
-    if store_sources_missing(layer, Path::exists) {
-        copy_flake_sources_to_store(root)?;
+/// The source one publish ships for a layer.
+#[derive(Debug)]
+pub(crate) struct LayerSource {
+    name: String,
+    source: ResolvedLayerSource,
+    pub nar_hash: String,
+}
+
+impl LayerSource {
+    /// Find and hash the layer's source. Cheap enough to ask for every layer of
+    /// a publish: the checks and the archive wait for [`Self::archive`].
+    pub(crate) fn resolve(root: &Path, layer: &LayerMeta) -> Result<Self, RigError> {
+        if store_sources_missing(layer, Path::exists) {
+            copy_flake_sources_to_store(root)?;
+        }
+        let source = resolve_layer_source(root, layer)?;
+        let nar_hash = hash_layer_source(&source.dir, &layer.name)?;
+        Ok(Self {
+            name: layer.name.clone(),
+            source,
+            nar_hash,
+        })
     }
-    let source = resolve_layer_source(root, layer)?;
-    let result = archive_layer_flake(&source.dir, &layer.name);
-    if source.ephemeral {
-        remove_publish_staging(&source.dir);
+
+    pub(crate) fn archive(&self) -> Result<LayerFlakeArchive, RigError> {
+        archive_layer_flake(&self.source.dir, &self.name)
     }
-    result
 }
 
 #[cfg(test)]
@@ -894,8 +902,9 @@ mod tests {
         assert_eq!(spec["files"], serde_json::json!({}));
 
         // The synthesized tree is publish staging: it does not outlive the run.
-        remove_publish_staging(&resolved.dir);
-        assert!(!resolved.dir.exists());
+        let dir = resolved.dir.clone();
+        drop(resolved);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -953,9 +962,41 @@ mod tests {
         let second = archive_layer_flake(tmp.path(), "demo").unwrap();
 
         // A republish of an unchanged tree must not move the cache bytes.
-        assert_eq!(first.nar_hash, second.nar_hash);
         assert_eq!(first.bytes, second.bytes);
         assert_eq!(first.file_name, "flake.tar.gz");
-        assert!(first.nar_hash.starts_with("sha256-"));
+    }
+
+    /// Two publishers of one layer must read the same hash, or each would take
+    /// the other's card for a changed layer. The expected value is written down,
+    /// so every machine that runs this test is compared with every other one.
+    #[test]
+    fn a_layer_source_hashes_the_same_wherever_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if resolve_nix().is_err() {
+            eprintln!("skipping a_layer_source_hashes_the_same_wherever_it_is: no nix on PATH");
+            return;
+        }
+        const EXPECTED: &str = "sha256-yDYMIH/dKvNuYsKNm/S12kcFz2mK0GjO7iWiRHzmXfA=";
+        for (tag, file, script, dir) in [
+            ("checkout", 0o644, 0o755, 0o755),
+            ("umask-077", 0o600, 0o700, 0o700),
+            ("store", 0o444, 0o555, 0o555),
+        ] {
+            let tmp = TempTree::new(&format!("hash-{tag}"));
+            tmp.write("flake.nix", "{ }\n");
+            tmp.write("files/run.sh", "#!/bin/sh\n");
+            let set = |rel: &str, mode: u32| {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(tmp.path().join(rel), permissions).unwrap();
+            };
+            set("flake.nix", file);
+            set("files/run.sh", script);
+            set("files", dir);
+
+            let hash = hash_layer_source(tmp.path(), "demo");
+            chmod_tree_writable(tmp.path());
+            assert_eq!(hash.unwrap(), EXPECTED, "{tag}");
+        }
     }
 }
