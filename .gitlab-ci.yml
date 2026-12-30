@@ -273,6 +273,25 @@ publish-cli:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
+# Orange, never red: a page of https://rig.slopkit.dev names an older Rig than
+# the version just published; the log lists the pages. It stops nothing: update
+# slopkit/rig-website, then run the job again. The script is slopkit/cram's, the
+# one behind `cram:website-version` in the products that release through it.
+website:version:
+  tags:
+    - nix
+  stage: release
+  needs:
+    - set-version
+    - publish-cli
+  allow_failure: true
+  script:
+    - git clone --quiet --depth 1 "https://${CI_SERVER_HOST}/slopkit/cram.git" .cram-src
+    - nix shell --inputs-from ./.cram-src nixpkgs#perl -c bash .cram-src/templates/release/scripts/website-version.sh rig "$RIG_RELEASE_VERSION" https://rig.slopkit.dev
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *rig_code_changes
+
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
 # jobs; this job only compiles for tests/lints.
