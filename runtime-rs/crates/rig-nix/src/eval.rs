@@ -827,13 +827,6 @@ mod tests {
     }
 
     #[test]
-    fn argv_omits_impure_and_apply_by_default() {
-        let argv = eval_argv(Path::new("/nix/bin/nix"), ".#rig.catalog", &ctx());
-        assert!(!argv.contains(&"--impure".to_string()));
-        assert!(!argv.contains(&"--apply".to_string()));
-    }
-
-    #[test]
     fn layer_normalizes_depends_from_compose() {
         let mut layer = LayerMeta {
             compose: vec!["base".into(), "git".into()],

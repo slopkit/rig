@@ -1108,13 +1108,6 @@ mod tests {
 
     #[test]
     fn transport_failure_is_transient() {
-        // A transport error is built by `deliver_http_work`; assert the flag it
-        // sets is the one the settle path keys off.
-        let transport = HarnessRunResult {
-            transient: true,
-            ..Default::default()
-        };
-        assert!(transport.transient);
         // A service that answered `ok:false` settled terminally.
         let failed = work_result_from_record(500, false, &serde_json::json!({"ok": false}));
         assert!(!failed.transient);

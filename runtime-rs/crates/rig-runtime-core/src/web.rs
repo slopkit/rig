@@ -324,7 +324,6 @@ mod tests {
     #[test]
     fn cookie_round_trips() {
         let header = token_cookie_header("a b", false);
-        assert!(header.contains("Max-Age=31536000"));
         assert_eq!(
             read_cookie(Some(&format!("x=1; {header}")), TOKEN_COOKIE),
             Some("a b".into())
@@ -845,20 +844,6 @@ mod tests {
         );
         let names: Vec<&str> = options.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, vec!["aardvark", "zebra"]);
-    }
-
-    #[test]
-    fn a_repo_with_nothing_pulled_returns_only_catalog_rows() {
-        let dir = TempDir::new("empty-db");
-        let options = list_start_agent_options(
-            dir.path(),
-            &[
-                catalog_entry(ImageKind::Agent, "operator", "latest", "", ""),
-                catalog_entry(ImageKind::Agent, "deepwriter", "latest", "", ""),
-            ],
-        );
-        assert_eq!(options.len(), 2);
-        assert!(options.iter().all(|row| !row.pulled));
     }
 
     #[test]

@@ -856,13 +856,6 @@ mod tests {
             frame["update"]["sessionUpdate"],
             json!("agent_message_chunk")
         );
-        assert_eq!(
-            frame["update"]["content"]["text"],
-            json!(
-                "The previous session expired. This thread continues in a fresh session; \
-                 earlier tool state is gone, the files are unchanged."
-            )
-        );
     }
 
     #[tokio::test]

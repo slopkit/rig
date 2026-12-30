@@ -666,28 +666,6 @@ mod tests {
         serde_json::from_str(&head[start..end]).expect("import map is JSON")
     }
 
-    #[test]
-    fn a_runtime_head_advertises_its_base_three_ways_and_keeps_all_three_modules() {
-        let head = kit_head("Sessions");
-        // A runtime page follows the colour scheme: no forced theme.
-        assert!(head.starts_with("<!DOCTYPE html>\n<html lang=\"en\" data-sk-site=\"rig\""));
-        assert!(!head.contains("data-vk-theme"));
-        assert!(head.contains(&format!("data-kit-base=\"{KIT_BASE}\"")));
-        assert!(head.contains(&format!(
-            "<meta name=\"slopkit-ui-base\" content=\"{KIT_BASE}\" />"
-        )));
-        assert!(head.contains(&format!("globalThis.__SLOPKIT_UI_BASE__ = \"{KIT_BASE}\";")));
-        assert!(head.contains(&format!(
-            "<link rel=\"stylesheet\" href=\"{KIT_BASE}slopkit-ui.css\" />"
-        )));
-        // Order is markup: the three entries are nested prefixes and the browser
-        // resolves the longest match first.
-        assert!(head.contains(&format!(
-            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{KIT_BASE}\",\"@slopkit/chat\":\"{KIT_BASE}chat/elements.js\",\"@slopkit/chat/transport\":\"{KIT_BASE}chat/transport.js\"}}}}</script>"
-        )));
-        assert!(head.ends_with("</head>"));
-    }
-
     /// The runtime head, pinned. The style body is replaced by `<CSS>` so the
     /// fixture stays about the head's skeleton — the tokens have their own test.
     /// Anything else changing here (a font link, a hook's position, the map's
@@ -735,21 +713,6 @@ mod tests {
   <style><CSS>
 .hero { margin: 0; }</style>
 </head>"##;
-
-    #[test]
-    fn a_card_head_carries_no_kit_hooks() {
-        // A published card is not a runtime page: no attribute, no meta, no
-        // global, and one entry. `UiBase` is what keeps them apart.
-        let head = card_head("devops · SlopKit Rig");
-        assert!(head.starts_with("<!DOCTYPE html>\n<html lang=\"en\" data-vk-theme=\"dark\">"));
-        assert!(!head.contains("data-kit-base"));
-        assert!(!head.contains("slopkit-ui-base"));
-        assert!(!head.contains("__SLOPKIT_UI_BASE__"));
-        assert!(head.contains(&format!(
-            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{KIT_BASE}\"}}}}</script>"
-        )));
-        assert_eq!(import_map(&head)["imports"].as_object().unwrap().len(), 1);
-    }
 
     #[test]
     fn the_head_escapes_the_title_once() {

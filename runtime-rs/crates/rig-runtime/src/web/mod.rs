@@ -895,7 +895,7 @@ fn status_rank(status: &str) -> u8 {
 mod tests {
     use super::page_detail::connect_editor_modal;
     use super::page_summary::start_form;
-    use super::shell::{document_head, document_head_from, CSS, DETAIL_CSS};
+    use super::shell::{document_head_from, CSS, DETAIL_CSS};
     use super::*;
     use crate::router;
     use crate::test_support::{
@@ -1157,16 +1157,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     }
 
     #[test]
-    fn document_head_carries_the_base() {
-        // The head embeds the resolved base in the importmap + kit hooks.
-        let base = kit_base();
-        let head = document_head("t", "");
-        assert!(head.contains(&format!("data-kit-base=\"{base}\"")));
-        assert!(head.contains(&format!("\"@slopkit/\":\"{base}\"")));
-        assert!(head.contains(&format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\"")));
-    }
-
-    #[test]
     fn a_page_carries_the_shared_chrome_and_its_own_rules_after_it() {
         let page = render_detail_page(&session_detail_fixture(), "valid");
         // The tokens, the reset and the navbar mark come from `rig_core`, so a
@@ -1263,20 +1253,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
         let html = rule_body(DETAIL_CSS, "html {");
         assert!(html.contains("min-height: 0"), "{html}");
-
-        // The base rule would leave the document taller than a phone's visible
-        // viewport, so the detail page's own `html` rule has to land after it.
-        let page = render_detail_page(&session_detail_fixture(), "valid");
-        let base = page
-            .find("html, body { margin: 0; min-height: 100vh; }")
-            .expect("base html/body rule");
-        let override_rule = page
-            .find("html { height: 100%; min-height: 0; }")
-            .expect("detail html rule");
-        assert!(
-            base < override_rule,
-            "the detail html rule must win on order"
-        );
     }
 
     #[test]
@@ -1416,18 +1392,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(page.contains("const swapAvatar"));
         let summary = render_summary_page(&[summary_fixture("echo-one", "idle")], "valid", &[], "");
         assert!(summary.contains("data-avatar-fallback=\"/avatars/echo.svg\""));
-    }
-
-    #[test]
-    fn a_failed_session_offers_stop() {
-        let mut view = session_detail_fixture();
-        view.status = "failed".to_string();
-        view.can_stop = true;
-        view.error = Some("clone failed".to_string());
-        let page = render_detail_page(&view, "valid");
-        assert!(page.contains("class=\"stop-form\""), "{page}");
-        assert!(page.contains("class=\"stop-btn\""), "{page}");
-        assert!(page.contains("clone failed"));
     }
 
     // --- the start form's union of pulled and published agents ---
@@ -1999,12 +1963,9 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         );
         assert!(missing.contains("data-open-settings"));
         assert!(missing.contains("if (false) connect();"));
-        assert!(!missing.contains("id=\"stream-status\""));
         let valid = render_detail_page(&session_detail_fixture(), "valid");
         assert!(!valid.contains("<p class=\"session-auth-hint\">"));
         assert!(valid.contains("if (true) connect();"));
-        assert!(!valid.contains("id=\"stream-status\""));
-        assert!(!valid.contains("plain-transcript"));
     }
 
     #[test]

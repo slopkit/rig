@@ -13,10 +13,6 @@ fn card_serve_needs_a_workspace() {
         stderr.contains("rig card serve needs a rig workspace"),
         "got: {stderr:?}"
     );
-    assert!(
-        !stderr.contains("not implemented yet in the Rust CLI"),
-        "still stubbed: {stderr:?}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

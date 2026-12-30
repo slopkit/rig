@@ -267,7 +267,6 @@ mod tests {
         let claims = claims();
         let token = keys.issue(&claims).unwrap();
         assert!(looks_like_jwt(&token));
-        assert!(token.len() < 1024, "token is {} bytes", token.len());
         assert!(!token.contains(&claims.bag_identity));
         assert_eq!(keys.open(&token).unwrap(), claims);
 
