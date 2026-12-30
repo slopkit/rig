@@ -278,6 +278,12 @@
       description = "If true, deny built-in harness tools and allow only collected layer tools. Later compose entries (or the agent) may set this.";
     };
 
+    chatModules = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      description = "JSX or TSX modules that draw this layer's tool calls on the session page: each imports `registerTool` and its parts from `@slopkit/chat/cards` and registers its cards. They run in the page of a session, with the viewer's login, so the runtime loads them only from an image it pulled from a registry in `RIG_TRUSTED_REGISTRIES`; elsewhere the calls show as plain rows.";
+    };
+
     materializeGenerator = lib.mkOption {
       type = lib.types.nullOr lib.types.raw;
       default = null;

@@ -3,6 +3,7 @@
 
 use rig_core::core::html::{self, esc};
 
+use super::chat_modules::module_scripts;
 use super::connect_editor::connect_editor;
 use super::script_chat::CHAT_SCRIPT;
 use super::script_process::PROCESS_SCRIPT;
@@ -132,8 +133,13 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
         stop = stop,
     );
     let scripts = format!(
-        "{}\n  {}",
+        "{}\n  {}{}",
         page_scripts(&process_script(view, valid)),
+        if valid {
+            module_scripts(&view.chat_modules)
+        } else {
+            String::new()
+        },
         chat_script(view, valid)
     );
     let title = format!("{} — SlopKit Rig", view.name);

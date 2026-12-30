@@ -261,7 +261,7 @@ let
       inherit (t) description;
       source = t.source;
     }) l.tools;
-    inherit (l) disableNativeTools;
+    inherit (l) disableNativeTools chatModules;
     triggerProvider =
       if l.triggerProvider == null then null else exportTriggerProvider l.triggerProvider;
     triggers = lib.mapAttrs exportTrigger l.triggers;

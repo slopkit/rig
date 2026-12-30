@@ -25,6 +25,10 @@ What each capability does, the harness table and the hook payloads per surface:
 - **Layer `tools` are harness tools, not MCP.** The attr key is the tool name
   (`slack-send-message`); the source default-exports `{ description, input, execute }`.
   `disableNativeTools` denies the harness's built-in tools and keeps collected layer tools.
+- **A tool's card comes with its layer.** `chatModules = [ ./cards.tsx ]` draws the layer's
+  tool calls on the session page; never add a product's tool to the runtime or to
+  `@slopkit/chat`. Only an image pulled from a trusted registry gets its cards
+  ([layers](../../../docs/architecture/layers.md#cards-for-a-layers-tools)).
 - **Hooks fail open.** A portable hook treats a missing `KIT_HOOK_META` field as "no detail"
   and never blocks on it; a surface that cannot block (`tool.before` on Flue) skips the hook
   instead of faking it.

@@ -617,6 +617,27 @@
               }).triggerProviders
               true
           );
+          chatModulesMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              cards.chatModules = [
+                (builtins.toFile "cards.tsx" ''
+                  import { Card, createElement, registerTool, type ToolSingleProps } from "@slopkit/chat/cards";
+                  const Deploy = ({ tool }: ToolSingleProps) => <Card tool={tool}><>{"</script>"}</></Card>;
+                  registerTool("acme_deploy", { single: Deploy });
+                '')
+              ];
+            };
+            agentModule =
+              { layers, ... }:
+              {
+                agent.name = "chat-modules-smoke";
+                agent.compose = [
+                  layers.base
+                  layers.cards
+                ];
+              };
+          };
           secretGuardMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -1304,6 +1325,15 @@
             node --test layers/flue/server/test/cost.test.mjs
             touch "$out"
           '';
+          session-data-unit =
+            pkgs.runCommand "rig-session-data-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+              ''
+                mkdir -p src/web tests
+                cp ${../../runtime-rs/crates/rig-runtime/src/web/session-data.js} src/web/session-data.js
+                cp ${../../runtime-rs/crates/rig-runtime/tests/session-data.test.mjs} tests/session-data.test.mjs
+                node --test tests/session-data.test.mjs
+                touch "$out"
+              '';
           triggers-behavior =
             pkgs.runCommand "rig-triggers-behavior"
               {
@@ -1322,6 +1352,26 @@
                 test -f "$mat/$prompt"
                 grep -q '{{payload.text}}' "$mat/$prompt"
                 jq -e '.triggerProviders.smoke.kinds.mention' "$evalJson" >/dev/null
+                touch "$out"
+              '';
+          # Plain JavaScript the page can run: no JSX, no type import, the chat
+          # as the only import, and nothing that ends an inline script.
+          chat-modules-behavior =
+            pkgs.runCommand "rig-chat-modules-behavior"
+              {
+                mat = chatModulesMat;
+                without = triggerMat;
+                nativeBuildInputs = [ pkgs.nodejs_26 ];
+              }
+              ''
+                module="$mat/chat-modules/00-cards.js"
+                grep -q '"@slopkit/chat/cards"' "$module"
+                grep -q acme_deploy "$module"
+                ! grep -q 'ToolSingleProps' "$module"
+                ! grep -qi '</script' "$module"
+                cp "$module" module.mjs
+                node --check module.mjs
+                test ! -e "$without/chat-modules"
                 touch "$out"
               '';
           triggers-errors =
