@@ -153,17 +153,7 @@ impl SessionStore {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", data_dir.display())))?;
         let path = data_dir.join("rigdb.sqlite");
-        let conn = Connection::open(&path)
-            .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
-        // `synchronous = NORMAL` is the documented pairing for WAL: a commit
-        // no longer waits for an fsync of the WAL, and the database stays
-        // consistent (a power loss can only drop the last commits). Under the
-        // default FULL every log-frame INSERT fsynced while holding the one
-        // connection mutex, so a busy disk parked every caller behind it.
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;",
-        )
-        .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+        let conn = connect(&path)?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
         add_missing_columns(&conn)
@@ -176,6 +166,25 @@ impl SessionStore {
             unopened: Arc::default(),
             positions: Arc::default(),
         })
+    }
+
+    /// From now on, move the write-ahead log into the database on a connection
+    /// and a thread of its own, once a second when it is long. Writers go on
+    /// meanwhile: they wait for the disk neither for it nor behind it.
+    pub fn checkpoint_beside(data_dir: &Path) -> Result<(), RigError> {
+        let path = data_dir.join("rigdb.sqlite");
+        let conn = connect(&path)?;
+        let log = data_dir.join("rigdb.sqlite-wal");
+        std::thread::Builder::new()
+            .name("rigdb-checkpoint".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if std::fs::metadata(&log).is_ok_and(|log| log.len() > LOG_BYTES) {
+                    checkpoint(&conn);
+                }
+            })
+            .map_err(|e| RigError::new(format!("cannot start the checkpoints: {e}")))?;
+        Ok(())
     }
 
     /// Changes when a session record is written or removed.
@@ -957,6 +966,40 @@ impl SessionStore {
     }
 }
 
+/// The write-ahead log's length from which [`SessionStore::checkpoint_beside`]
+/// moves it into the database, and what SQLite cuts it to afterwards. The write
+/// that starts the log over still waits for one fsync, so it is not small.
+const LOG_BYTES: u64 = 16 << 20;
+
+/// Move what the log holds into the database, as far as readers allow. A failed
+/// one is made up for by the next, or by a writer.
+fn checkpoint(conn: &Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+}
+
+/// A connection to `rigdb.sqlite`.
+///
+/// `synchronous = NORMAL` is the documented pairing for WAL: a commit no longer
+/// waits for an fsync of the WAL, and the database stays consistent (a power
+/// loss can only drop the last commits). Under the default FULL every log-frame
+/// INSERT fsynced while holding the one connection mutex, so a busy disk parked
+/// every caller behind it.
+///
+/// A checkpoint still fsyncs, twice, and SQLite makes it part of the write that
+/// finds the log long. [`SessionStore::checkpoint_beside`] is there first, so
+/// `wal_autocheckpoint` (in pages, 64 MB) only bounds the log when writes never
+/// pause.
+fn connect(path: &Path) -> Result<Connection, RigError> {
+    let conn = Connection::open(path)
+        .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;
+         PRAGMA wal_autocheckpoint = 16384; PRAGMA journal_size_limit = {LOG_BYTES};"
+    ))
+    .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+    Ok(conn)
+}
+
 /// Whether a write failed because another session has the name.
 fn name_is_taken(error: &rusqlite::Error) -> bool {
     matches!(
@@ -1672,5 +1715,30 @@ mod tests {
         assert_eq!(held, ["h1", "h2"].map(String::from).into());
         set("'{'");
         assert!(store.held_home_tokens().is_err());
+    }
+
+    /// The log goes into the database while the store's connection is taken, and
+    /// the next write starts it over: SQLite's own checkpoint has nothing to do.
+    #[test]
+    fn a_checkpoint_beside_the_store_empties_its_log() {
+        let (dir, store) = store();
+        let log = dir.path().join("rigdb.sqlite-wal");
+        let database = dir.path().join("rigdb.sqlite");
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        let text = serde_json::json!("x".repeat(4000));
+        let add = || store.append_session_update("a", "t", &text).unwrap();
+        let rows = 2_500;
+        (0..rows).for_each(|_| assert!(add() > 0));
+        assert!(size(&log) > LOG_BYTES);
+        assert!(size(&database) < rows * 4000, "a writer did it");
+        let beside = connect(&database).unwrap();
+        {
+            let _taken = store.lock();
+            checkpoint(&beside);
+        }
+        assert!(size(&database) > rows * 4000, "the rows are not in it");
+        add();
+        assert!(size(&log) <= LOG_BYTES, "the log did not start over");
+        assert_eq!(store.session_updates("a").unwrap().len() as u64, rows + 1);
     }
 }
