@@ -86,30 +86,39 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// One session's stored updates, `(at, update)` in append order, on a
-/// connection the caller already holds. An undecodable row reads as `null`.
-/// Those at the positions behind `after`, up to `until`.
+/// How many updates are read at a time while others wait for the connection.
+const UPDATES_PAGE: usize = 500;
+
+/// One stored update: its row, when it came and its JSON.
+type StoredUpdate = (i64, String, String);
+
+/// Up to `most` of one session's stored updates in append order, on a
+/// connection the caller already holds: those behind row `row`, less the first
+/// `skip`. Decode them with [`decoded`] once the connection is free: that takes
+/// far longer than the read.
 fn stored_updates(
     conn: &Connection,
     session_id: &str,
-    after: u64,
-    until: u64,
-) -> rusqlite::Result<Vec<(String, serde_json::Value)>> {
+    row: i64,
+    skip: u64,
+    most: u64,
+) -> rusqlite::Result<Vec<StoredUpdate>> {
     let mut stmt = conn.prepare(
-        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid
-         LIMIT ?3 OFFSET ?2",
+        "SELECT rowid, at, update_json FROM session_updates WHERE session_id = ?1 AND rowid > ?2
+         ORDER BY rowid LIMIT ?4 OFFSET ?3",
     )?;
     let bound = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-    let range = params![session_id, bound(after), bound(until.saturating_sub(after))];
-    let rows = stmt.query_map(range, |row| {
-        let at: String = row.get(0)?;
-        let json: String = row.get(1)?;
-        Ok((
-            at,
-            serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
-        ))
-    })?;
+    let range = params![session_id, row, bound(skip), bound(most)];
+    let rows = stmt.query_map(range, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     rows.collect()
+}
+
+/// [`stored_updates`] as JSON values. An undecodable row reads as `null`.
+fn decoded(rows: Vec<StoredUpdate>) -> impl Iterator<Item = (String, serde_json::Value)> {
+    rows.into_iter().map(|(_, at, json)| {
+        let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+        (at, update)
+    })
 }
 
 /// How many updates a session has. Reads the index only.
@@ -263,7 +272,7 @@ impl SessionStore {
         ))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("session store mutex poisoned")
     }
 
@@ -605,9 +614,9 @@ impl SessionStore {
             return Ok(None);
         };
         // Same guard as the session row: a purge cannot land in between.
-        session.updates = stored_updates(&conn, id, 0, u64::MAX)
-            .map_err(err)?
-            .into_iter()
+        let rows = stored_updates(&conn, id, 0, 0, u64::MAX).map_err(err)?;
+        drop(conn);
+        session.updates = decoded(rows)
             .map(|(at, update)| TranscriptUpdate {
                 at,
                 update: crate::acp::normalize_tool_update(update),
@@ -713,10 +722,27 @@ impl SessionStore {
         session_id: &str,
         after: u64,
         until: u64,
-    ) -> Result<Vec<serde_json::Value>, RigError> {
-        let updates = stored_updates(&self.lock(), session_id, after, until)
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        Ok(updates.into_iter().map(|(_, update)| update).collect())
+    ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
+        let (mut all, mut last, mut skip) = (Vec::new(), 0, after);
+        let mut left = until.saturating_sub(after);
+        while left > 0 {
+            let page = left.min(UPDATES_PAGE as u64);
+            // Every write waits for the connection, so it is free between two
+            // pages and while one is decoded.
+            let rows = stored_updates(&self.lock(), session_id, last, skip, page)
+                .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+            let Some((row, ..)) = rows.last() else {
+                break;
+            };
+            (last, skip) = (*row, 0);
+            left -= page;
+            let end = rows.len() < UPDATES_PAGE;
+            all.extend(decoded(rows));
+            if end {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// Keep what `session_id` last reported about its tokens, replacing the
@@ -784,8 +810,7 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        stored_updates(&self.lock(), session_id, 0, u64::MAX)
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
+        self.session_updates_between(session_id, 0, u64::MAX)
     }
 
     /// One session's transcript rows as stored (`at`, raw JSON), for an
@@ -1014,7 +1039,7 @@ mod tests {
         assert_eq!(store.count_session_updates("nobody").unwrap(), 0);
         let between = |after, until| {
             let updates = store.session_updates_between("a", after, until).unwrap();
-            let numbers = updates.iter().map(|update| update.as_u64().unwrap());
+            let numbers = updates.iter().map(|update| update.1.as_u64().unwrap());
             numbers.collect::<Vec<_>>()
         };
         assert_eq!(between(0, 5), [1, 2, 3, 4, 5]);
@@ -1022,6 +1047,36 @@ mod tests {
         assert_eq!(between(3, u64::MAX), [4, 5]);
         assert!(between(5, 5).is_empty());
         assert!(between(u64::MAX, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_long_transcript_is_read_in_pages() {
+        let (_dir, store) = store();
+        let all = 2 * UPDATES_PAGE as u64 + 1;
+        let rows = |from: u64, to: u64| -> Vec<(String, String)> {
+            (from..=to).map(|n| ("t".into(), n.to_string())).collect()
+        };
+        // Another session's rows lie in between.
+        store.import_session_rows("a", &rows(1, 700), &[]).unwrap();
+        store.import_session_rows("b", &rows(1, 700), &[]).unwrap();
+        store
+            .import_session_rows("a", &rows(701, all), &[])
+            .unwrap();
+        let page = UPDATES_PAGE as u64;
+        for (after, until) in [
+            (0, u64::MAX),
+            (0, page),
+            (0, page + 1),
+            (1, 2 * page + 1),
+            (page - 1, page),
+            (699, all),
+            (all, u64::MAX),
+        ] {
+            let read = store.session_updates_between("a", after, until).unwrap();
+            let read: Vec<u64> = read.iter().map(|row| row.1.as_u64().unwrap()).collect();
+            let want: Vec<u64> = (after + 1..=until.min(all)).collect();
+            assert_eq!(read, want, "{after}..{until}");
+        }
     }
 
     /// Whoever writes a record may have read it before the home got its token.
