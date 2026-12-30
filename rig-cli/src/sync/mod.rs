@@ -7,15 +7,17 @@
 //! option prefix, `--`, a host, one command) and carries the command over the
 //! runtime's exec channel, so no SSH server exists anywhere.
 //!
-//! An editor session ([`AutobahnSync`]) gets one group named `rig-<label>` in
-//! the user's own `~/.autobahn/config.toml`, so `autobahn status` shows it and
-//! a group left behind names the session that made it, and `autobahn watch`
-//! keeps it live. A terminal run ([`RunSync`]) touches no configuration: it
+//! An editor session ([`AutobahnSync`]) runs `autobahn sync --watch` for its one
+//! pair of roots and touches no configuration: the user's own
+//! `~/.autobahn/config.toml` is never read or written, and the session is not
+//! one of the groups `autobahn status` lists. A terminal run ([`RunSync`])
 //! syncs the two roots once before a turn and once after each, so the agent
 //! starts from the files on disk and its edits are here when the turn ends.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
 
@@ -28,8 +30,8 @@ pub trait SyncControl: Send + Sync {
     fn stopped(&self);
 }
 
-/// The group name for a session. Autobahn's own `status` shows this, so it has to
-/// be recognisable: the session name when there is one.
+/// The name a session's shim is saved under: recognisable in `~/.autobahn`, the
+/// session name when there is one.
 pub fn group_name(session: &str, name: Option<&str>) -> String {
     let label: String = match name {
         Some(name) if !name.trim().is_empty() => name.trim().to_string(),
@@ -48,44 +50,10 @@ pub fn group_name(session: &str, name: Option<&str>) -> String {
     format!("rig-{}", cleaned.trim_matches('-').to_lowercase())
 }
 
-/// The stanza Autobahn expects, with the replica in `host:path` form. The host is
-/// only a label: the shim ignores it and sends the command to the session.
-pub fn group_stanza(group: &str, local_path: &str, remote_path: &str, host: &str) -> String {
-    format!(
-        "\n[groups.{group}]\nmode = \"two-way-conflict\"\nprimary = {primary:?}\nreplicas = [{replica:?}]\n",
-        primary = local_path,
-        replica = format!("{host}:{remote_path}"),
-    )
-}
-
-/// Add (or replace) a group in a config file, leaving the rest byte for byte.
-pub fn apply_group(config: &str, group: &str, stanza: &str) -> String {
-    let config = remove_group(config, group);
-    let mut out = config.trim_end().to_string();
-    out.push_str(stanza);
-    out
-}
-
-/// Drop a group's section, up to the next section header.
-pub fn remove_group(config: &str, group: &str) -> String {
-    let header = format!("[groups.{group}]");
-    let mut out = String::with_capacity(config.len());
-    let mut skipping = false;
-    for line in config.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            skipping = trimmed == header;
-            if skipping {
-                continue;
-            }
-        }
-        if skipping {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+/// The host in a session's replica root. It is made up: `acp-rsh` serves this
+/// one and refuses any other, so the shim only ever reaches this session.
+pub fn session_host(session: &str) -> String {
+    format!("rig-{session}")
 }
 
 /// The script Autobahn is told to use instead of `ssh`. It names the session and
@@ -103,55 +71,73 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Synchronization for a remote runtime: the group is prepared and started when
-/// the runtime answers with a session, because only then is the workdir path on
-/// the runtime known.
+/// Synchronization for a remote runtime: the shim is prepared and `autobahn` is
+/// started when the runtime answers with a session, because only then is the
+/// workdir path on the runtime known.
 pub struct RemoteSync {
     runtime: String,
-    inner: std::sync::Mutex<Option<AutobahnSync>>,
+    /// One synchronization for each session, so that a second report for a
+    /// session replaces the first and `stopped` ends every one.
+    inner: Mutex<Vec<(String, AutobahnSync)>>,
 }
 
 impl RemoteSync {
     pub fn new(runtime: &str) -> Self {
         Self {
             runtime: runtime.to_string(),
-            inner: std::sync::Mutex::new(None),
+            inner: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl SyncControl for RemoteSync {
     fn session_started(&self, session: &str, local_path: &str, remote_path: &str) {
+        let mut running = self.inner.lock().expect("remote sync");
+        if let Some(at) = running.iter().position(|(id, _)| id == session) {
+            running.remove(at).1.shutdown();
+        }
         let prepared = AutobahnSync::prepare(session, None, &self.runtime, local_path, remote_path);
         match prepared {
             Ok(sync) => {
                 if let Err(err) = sync.start() {
                     eprintln!("rig acp: {err}");
                 }
-                *self.inner.lock().expect("remote sync") = Some(sync);
+                running.push((session.to_string(), sync));
             }
             Err(err) => eprintln!("rig acp: cannot prepare file sync: {err}"),
         }
     }
 
     fn stopped(&self) {
-        if let Some(sync) = self.inner.lock().expect("remote sync").take() {
+        for (_, sync) in self.inner.lock().expect("remote sync").drain(..) {
             sync.shutdown();
         }
     }
 }
 
+/// The pause before `autobahn` is started again after it ended on its own. It
+/// doubles up to the longest, and starts over after a run that lasted that long.
+const RESTART_PAUSE: Duration = Duration::from_secs(1);
+const RESTART_PAUSE_MAX: Duration = Duration::from_secs(60);
+
+/// The `autobahn` of one session, and whether it was told to stop.
+#[derive(Default)]
+struct Watch {
+    child: Option<std::process::Child>,
+    stopped: bool,
+}
+
 /// The running synchronization, once Autobahn was started.
 pub struct AutobahnSync {
-    group: String,
-    config: PathBuf,
     shim: PathBuf,
-    child: std::sync::Mutex<Option<std::process::Child>>,
+    local: String,
+    replica: String,
+    watch: Arc<Mutex<Watch>>,
 }
 
 impl AutobahnSync {
-    /// Prepare a group and start `autobahn watch`. Returns a control whose
-    /// `session_started` is a no-op: the group already names both paths.
+    /// Write the shim for one session's pair of roots. Returns a control whose
+    /// `session_started` is a no-op: it already names both paths.
     pub fn prepare(
         session: &str,
         session_name: Option<&str>,
@@ -164,7 +150,6 @@ impl AutobahnSync {
         std::fs::create_dir_all(&dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
         let group = group_name(session, session_name);
-        let host = format!("rig-{session}");
 
         let rig = std::env::current_exe()
             .map_err(|e| RigError::new(format!("cannot find the rig binary: {e}")))?;
@@ -173,56 +158,88 @@ impl AutobahnSync {
             .map_err(|e| RigError::new(format!("cannot write {}: {e}", shim.display())))?;
         make_executable(&shim)?;
 
-        let config = dir.join("config.toml");
-        let existing = std::fs::read_to_string(&config).unwrap_or_default();
-        let stanza = group_stanza(&group, local_path, remote_path, &host);
-        let updated = apply_group(&existing, &group, &stanza);
-        crate::core::atomic::write(&config, updated)
-            .map_err(|e| RigError::new(format!("cannot write {}: {e}", config.display())))?;
-
         Ok(Self {
-            group,
-            config,
             shim,
-            child: std::sync::Mutex::new(None),
+            local: local_path.to_string(),
+            replica: format!("{}:{remote_path}", session_host(session)),
+            watch: Arc::default(),
         })
     }
 
-    /// Start `autobahn watch` for the prepared config. Missing binary is not an
-    /// error: the session works without sync, and the message says how to run it
-    /// by hand.
+    /// Start `autobahn sync --watch` for the prepared pair, and again whenever it
+    /// ends on its own. Missing binary is not an error: the session works
+    /// without sync, and the message says how to get it.
     pub fn start(&self) -> Result<(), RigError> {
-        let child = Command::new("autobahn")
-            .arg("watch")
-            .env("AUTOBAHN_SSH", &self.shim)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn();
-        match child {
+        match spawn_watch(&self.shim, &self.local, &self.replica) {
             Ok(child) => {
-                *self.child.lock().expect("autobahn child") = Some(child);
+                self.watch.lock().expect("autobahn child").child = Some(child);
+                let (watch, shim) = (Arc::clone(&self.watch), self.shim.clone());
+                let (local, replica) = (self.local.clone(), self.replica.clone());
+                std::thread::spawn(move || keep_watching(&watch, &shim, &local, &replica));
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RigError::new(
                 "autobahn is not on PATH; the session works without file sync. `rig update` \
-                 installs it, or run the group by hand: autobahn sync",
+                 installs it",
             )),
             Err(err) => Err(RigError::new(format!("cannot start autobahn: {err}"))),
         }
     }
 
-    /// Stop the watcher and drop the group, leaving the rest of the file alone.
+    /// Stop the watcher and remove the shim.
     pub fn shutdown(&self) {
-        if let Some(mut child) = self.child.lock().expect("autobahn child").take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Ok(existing) = std::fs::read_to_string(&self.config) {
-            let updated = remove_group(&existing, &self.group);
-            let _ = crate::core::atomic::write(&self.config, updated);
+        {
+            let mut watch = self.watch.lock().expect("autobahn child");
+            watch.stopped = true;
+            if let Some(mut child) = watch.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         let _ = std::fs::remove_file(&self.shim);
+    }
+}
+
+fn spawn_watch(shim: &Path, local: &str, replica: &str) -> std::io::Result<std::process::Child> {
+    Command::new("autobahn")
+        .args(watch_args(local, replica))
+        .env("AUTOBAHN_SSH", shim)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+/// `autobahn sync --watch` ends when its connection to the session drops, where
+/// `autobahn watch` reconnected by itself: start it again, after a growing
+/// pause, until `shutdown`.
+fn keep_watching(watch: &Mutex<Watch>, shim: &Path, local: &str, replica: &str) {
+    let (mut pause, mut since) = (RESTART_PAUSE, Instant::now());
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        {
+            let mut watch = watch.lock().expect("autobahn child");
+            if watch.stopped {
+                return;
+            }
+            let running = watch.child.as_mut().map(|child| child.try_wait());
+            if matches!(running, Some(Ok(None))) {
+                continue;
+            }
+        }
+        if since.elapsed() > RESTART_PAUSE_MAX {
+            pause = RESTART_PAUSE;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(RESTART_PAUSE_MAX);
+        let mut watch = watch.lock().expect("autobahn child");
+        if watch.stopped {
+            return;
+        }
+        match spawn_watch(shim, local, replica) {
+            Ok(child) => (watch.child, since) = (Some(child), Instant::now()),
+            Err(_) => return,
+        }
     }
 }
 
@@ -287,7 +304,7 @@ impl RunSync {
         let sync = Self {
             shim,
             local,
-            replica: format!("rig-{}:{remote}", session.id),
+            replica: format!("{}:{remote}", session_host(&session.id)),
         };
         match sync.now() {
             Ok(()) => Some(sync),
@@ -341,9 +358,34 @@ pub fn once_args(local: &str, replica: &str) -> Vec<String> {
     ]
 }
 
+/// `autobahn sync --watch`: the same pair kept in step until it is stopped.
+/// Naming the roots makes Autobahn ignore every configuration file.
+pub fn watch_args(local: &str, replica: &str) -> Vec<String> {
+    let mut args = once_args(local, replica);
+    args.insert(1, "--watch".into());
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_watches_one_pair_and_names_the_made_up_host() {
+        assert_eq!(
+            watch_args("/home/me/app", "rig-abc:/data/workdirs/t3-app-1"),
+            [
+                "sync",
+                "--watch",
+                "--mode",
+                "two-way-conflict",
+                "--",
+                "/home/me/app",
+                "rig-abc:/data/workdirs/t3-app-1"
+            ]
+        );
+        assert_eq!(session_host("abc"), "rig-abc");
+    }
 
     #[test]
     fn a_run_syncs_its_two_roots_once_without_a_config() {
@@ -360,6 +402,197 @@ mod tests {
         );
     }
 
+    /// A private HOME and a fake `autobahn` first on PATH, for as long as it
+    /// lives. Tests that change HOME and PATH take turns.
+    struct Fake {
+        base: tempfile::TempDir,
+        saved: (Option<std::ffi::OsString>, Option<std::ffi::OsString>),
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static ENV: Mutex<()> = Mutex::new(());
+
+    impl Fake {
+        /// `autobahn` is this shell script, where `@BASE@` is the private
+        /// directory.
+        fn new(script: &str) -> Self {
+            let turn = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let base = tempfile::tempdir().expect("tempdir");
+            let script = script.replace("@BASE@", &base.path().display().to_string());
+            std::fs::create_dir_all(base.path().join("home/.autobahn")).unwrap();
+            std::fs::create_dir_all(base.path().join("bin")).unwrap();
+            let fake = base.path().join("bin/autobahn");
+            std::fs::write(&fake, format!("#!/bin/sh\n{script}\n")).unwrap();
+            make_executable(&fake).unwrap();
+            let saved = (std::env::var_os("HOME"), std::env::var_os("PATH"));
+            std::env::set_var("HOME", base.path().join("home"));
+            let path = saved.1.clone().unwrap_or_default();
+            std::env::set_var(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    base.path().join("bin").display(),
+                    path.to_string_lossy()
+                ),
+            );
+            Self {
+                base,
+                saved,
+                _turn: turn,
+            }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.base.path().join(name)
+        }
+
+        /// Wait for a file this many lines long, the way a fake `autobahn`
+        /// reports a run.
+        fn wait_for_lines(&self, name: &str, lines: usize) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let text = std::fs::read_to_string(self.path(name)).unwrap_or_default();
+                if text.lines().count() >= lines {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            for (key, value) in [("HOME", &self.saved.0), ("PATH", &self.saved.1)] {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// What one editor session did, from `RemoteSync` to `stopped`.
+    struct Session {
+        /// The arguments `autobahn` was started with.
+        args: Vec<String>,
+        /// The shim `AUTOBAHN_SSH` named.
+        shim: PathBuf,
+        shim_while_running: bool,
+        shim_after_stop: bool,
+        config_while_running: Option<Vec<u8>>,
+        config_after_stop: Option<Vec<u8>>,
+    }
+
+    fn run_session(config: Option<&[u8]>) -> Session {
+        let fake = Fake::new(
+            "printf '%s\\n' \"$@\" > '@BASE@/ran'\nprintf '%s\\n' \"$AUTOBAHN_SSH\" >> '@BASE@/ran'\nexec sleep 60",
+        );
+        let config_path = fake.path("home/.autobahn/config.toml");
+        if let Some(config) = config {
+            std::fs::write(&config_path, config).unwrap();
+        }
+        let sync = RemoteSync::new("https://r.example");
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(fake.wait_for_lines("ran", 8));
+        let mut lines: Vec<String> = std::fs::read_to_string(fake.path("ran"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let shim = PathBuf::from(lines.pop().unwrap());
+        let shim_while_running = shim.exists();
+        let config_while_running = std::fs::read(&config_path).ok();
+        sync.stopped();
+        Session {
+            args: lines,
+            shim_while_running,
+            shim_after_stop: shim.exists(),
+            shim,
+            config_while_running,
+            config_after_stop: std::fs::read(&config_path).ok(),
+        }
+    }
+
+    #[test]
+    fn an_editor_session_syncs_its_one_pair_and_leaves_the_users_config_alone() {
+        let config = SAMPLE.as_bytes();
+        let session = run_session(Some(config));
+        assert_eq!(session.config_while_running.as_deref(), Some(config));
+        assert_eq!(session.config_after_stop.as_deref(), Some(config));
+        assert_eq!(
+            session.args,
+            [
+                "sync",
+                "--watch",
+                "--mode",
+                "two-way-conflict",
+                "--",
+                "/home/dev/project",
+                "rig-s1:/data/workdirs/e"
+            ]
+        );
+        assert!(session.shim.ends_with(".autobahn/rig-s1-ssh"));
+        assert!(session.shim_while_running);
+        assert!(!session.shim_after_stop, "stopping removes the shim");
+    }
+
+    #[test]
+    fn a_config_autobahn_could_not_read_is_neither_read_nor_replaced() {
+        // Not UTF-8: reading it as text fails.
+        let config: &[u8] = b"\xff\xfe[groups.work]\nprimary = \"~/w\"\n";
+        let session = run_session(Some(config));
+        assert_eq!(session.config_while_running.as_deref(), Some(config));
+        assert_eq!(session.config_after_stop.as_deref(), Some(config));
+        assert_eq!(session.args.first().map(String::as_str), Some("sync"));
+    }
+
+    #[test]
+    fn a_session_creates_no_config_when_the_user_has_none() {
+        let session = run_session(None);
+        assert_eq!(session.config_while_running, None);
+        assert_eq!(session.config_after_stop, None);
+        assert_eq!(session.args.first().map(String::as_str), Some("sync"));
+    }
+
+    #[test]
+    fn autobahn_is_started_again_when_it_ends_on_its_own() {
+        // `sync --watch` ends when its connection drops: the first run does.
+        let fake = Fake::new(
+            "echo run >> '@BASE@/runs'\nif [ \"$(wc -l < '@BASE@/runs')\" -gt 1 ]; then exec sleep 60; fi",
+        );
+        let sync = RemoteSync::new("https://r.example");
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(fake.wait_for_lines("runs", 2), "never started again");
+        sync.stopped();
+    }
+
+    #[test]
+    fn a_stopped_session_is_not_started_again() {
+        let fake = Fake::new("echo run >> '@BASE@/runs'");
+        let sync = RemoteSync::new("https://r.example");
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(fake.wait_for_lines("runs", 1));
+        sync.stopped();
+        // Longer than the pause before a restart.
+        std::thread::sleep(RESTART_PAUSE * 2 + Duration::from_millis(500));
+        let runs = std::fs::read_to_string(fake.path("runs")).unwrap();
+        assert_eq!(runs.lines().count(), 1, "started again after stopped");
+    }
+
+    #[test]
+    fn a_second_report_for_a_session_replaces_the_first() {
+        let fake = Fake::new("echo run >> '@BASE@/runs'\nexec sleep 60");
+        let sync = RemoteSync::new("https://r.example");
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(fake.wait_for_lines("runs", 1));
+        sync.session_started("s1", "/home/dev/project", "/data/workdirs/e");
+        assert!(fake.wait_for_lines("runs", 2));
+        assert_eq!(sync.inner.lock().unwrap().len(), 1);
+        sync.stopped();
+        assert!(sync.inner.lock().unwrap().is_empty());
+    }
+
     const SAMPLE: &str = r#"[defaults]
 mode = "two-way-conflict"
 
@@ -372,46 +605,6 @@ mode = "one-way-primary"
 primary = "~/Workspace"
 replicas = ["/Volumes/Backup/Workspace"]
 "#;
-
-    #[test]
-    fn a_group_is_appended_and_removed_without_touching_the_rest() {
-        let stanza = group_stanza("rig-editor", "/home/dev/project", "/data/workdirs/e", "h");
-        let updated = apply_group(SAMPLE, "rig-editor", &stanza);
-        assert!(updated.contains("[groups.rig-editor]"));
-        assert!(updated.contains("[groups.work]"));
-        assert!(updated.contains("[groups.backup]"));
-
-        let restored = remove_group(&updated, "rig-editor");
-        assert!(!restored.contains("rig-editor"));
-        assert_eq!(restored.trim_end(), SAMPLE.trim_end());
-    }
-
-    #[test]
-    fn applying_twice_replaces_instead_of_duplicating() {
-        let stanza = group_stanza("rig-editor", "/home/dev/project", "/data/one", "h");
-        let once = apply_group(SAMPLE, "rig-editor", &stanza);
-        let other = group_stanza("rig-editor", "/home/dev/project", "/data/two", "h");
-        let twice = apply_group(&once, "rig-editor", &other);
-        assert_eq!(twice.matches("[groups.rig-editor]").count(), 1);
-        assert!(twice.contains("/data/two"));
-        assert!(!twice.contains("/data/one"));
-    }
-
-    #[test]
-    fn removing_a_missing_group_is_a_no_op() {
-        assert_eq!(
-            remove_group(SAMPLE, "rig-none").trim_end(),
-            SAMPLE.trim_end()
-        );
-    }
-
-    #[test]
-    fn a_group_uses_two_way_conflict_and_a_labelled_replica() {
-        let stanza = group_stanza("rig-a", "/home/dev/project", "/data/workdirs/a", "rig-a");
-        assert!(stanza.contains("mode = \"two-way-conflict\""));
-        assert!(stanza.contains("primary = \"/home/dev/project\""));
-        assert!(stanza.contains("replicas = [\"rig-a:/data/workdirs/a\"]"));
-    }
 
     #[test]
     fn group_names_are_recognisable_and_safe() {
