@@ -75,10 +75,13 @@ reserved root edits one rule and both programs move together.
   their own.
 - The shared session-name rule takes the input string and returns the derived
   name or a clear refusal. It keeps the runtime's current derivation for every
-  form the runtime accepts. The CLI keeps its current fallback for inputs that
-  do not parse as an image reference; where the two current implementations
-  disagree on an invalid input, preserve each caller's current result and pin
-  it with a test instead of deciding a new name in this change.
+  form the runtime accepts, and that derivation wins wherever the CLI's current
+  parse derives a different name for the same input. The CLI calls the shared
+  rule first and applies its existing fallback only when the rule refuses, so
+  every CLI fallback result stays as it is today. For example, `host.io/tags/x`
+  derives `host.io` in the runtime and `x` in the CLI today, and becomes
+  `host.io` in both. The task lists every current CLI result that changes under
+  this rule and pins each at its new value with the shared rule's reason.
 - The shared guest-workdir rule owns the reserved top-level names and the check
   that a path is not the sandbox root, a reserved top-level directory or the
   agent home. It returns a decision with a named reason, so the runtime keeps
@@ -101,7 +104,9 @@ reserved root edits one rule and both programs move together.
   stays `/home/agent/workdir` when the cwd is refused. The callers already
   disagree on `/home/agent/workdir`: the runtime accepts it as the default
   layout while the CLI refuses every path under `/home/agent`. Change neither
-  answer here.
+  answer here. The deliberate CLI name changes that follow from the runtime
+  rule, such as `host.io/tags/x` becoming `host.io`, are pinned in the list
+  above and nowhere else.
 
 ## Testing Decisions
 
@@ -110,8 +115,11 @@ reserved root edits one rule and both programs move together.
   and the CLI command tests in
   [`run.rs`](../../../rig-cli/src/cli/commands/run.rs). Add one table of forms
   both callers accept, covering a bare name, a tag, a registry path, a card URL
-  and a digest, and assert the shared rule returns the same name both callers
-  expect today. Keep the runtime's error tests for invalid forms.
+  and a digest, and assert the shared rule returns the runtime's name for each.
+  The same table pins every current CLI result that changes where the CLI
+  parser and the runtime derivation disagreed, with `host.io/tags/x` as the
+  first entry, and the CLI tests for untouched fallback inputs stay as they
+  are. Keep the runtime's error tests for invalid forms.
 - Guest-workdir admission is observed through the CLI predicate tests and the
   runtime workdir refusal tests. Add a parity assertion over the shared
   reserved list and a case for a path under `/home/agent`, so adding a root to
@@ -119,14 +127,17 @@ reserved root edits one rule and both programs move together.
   path where the callers disagree, `/home/agent/workdir`, with the runtime
   accepting it and the CLI refusing it.
 - Tests that need a working bubblewrap host keep their current skip behavior.
-  The proof of the change is that runtime callers still compile with the old
-  import paths, every existing test name still runs, and the new shared tests
-  fail if either copy is reintroduced.
+  The proof of the change is that the CLI's mirror module and duplicate
+  reserved-root list are deleted, the parity table runs against the shared
+  rule, runtime callers still compile with the old import paths, and every
+  existing test name still runs.
 
 ## Out of Scope
 
-- Changing how a session name is derived for any valid input, or which image
-  references are accepted.
+- Changing the runtime's session-name derivation for any input, or which image
+  references it accepts. The CLI's name changes only where it disagreed with
+  that derivation today; those results are listed and pinned, not chosen one by
+  one.
 - Changing which workdir paths are allowed, adding or removing a reserved root,
   or changing the sandbox mount layout.
 - Changing CLI flags, the session API, persisted fields, error wording or the
@@ -139,7 +150,9 @@ reserved root edits one rule and both programs move together.
 
 - Evidence from the current tree: the CLI's local name module in
   [`run.rs`](../../../rig-cli/src/cli/commands/run.rs) says it mirrors the
-  runtime and holds a tag-stripping fallback. The CLI's reserved-root list has
+  runtime and holds a tag-stripping fallback. The runtime and CLI derivations
+  disagree on inputs the runtime accepts, such as `host.io/tags/x` (runtime
+  `host.io`, CLI `x`). The CLI's reserved-root list has
   the same 14 strings as the runtime's list in
   [`bwrap.rs`](../../../runtime-rs/crates/rig-runtime-core/src/bwrap.rs), and
   the two checks are edited separately. Existing tests cover four CLI name
