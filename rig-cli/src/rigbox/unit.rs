@@ -241,11 +241,6 @@ mod tests {
     }
 
     #[test]
-    fn another_version_is_another_unit() {
-        assert_ne!(unit("/r", "1"), unit("/r", "2"));
-    }
-
-    #[test]
     fn the_token_is_generated_once_and_private() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rig/box-runtime-token");

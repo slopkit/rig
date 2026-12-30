@@ -14,6 +14,7 @@ pub(crate) mod constant_time;
 pub mod dev_env;
 pub mod gc;
 pub mod harness_runner;
+pub mod home_mounts;
 pub mod homes;
 pub mod jwt;
 pub mod lifecycle;
@@ -41,6 +42,7 @@ pub mod session_processes;
 pub mod session_secrets;
 pub mod session_services;
 pub mod session_turn;
+pub mod session_view;
 pub mod sessions;
 pub mod store;
 pub mod token_bags;
@@ -48,6 +50,7 @@ pub mod tokens;
 pub mod transcripts;
 pub mod triggers;
 pub mod tty;
+pub mod turn_watch;
 pub mod version;
 pub mod web;
 pub mod workdir_claims;
@@ -103,9 +106,10 @@ pub(crate) mod test_support {
     use serde_json::Value;
 
     use crate::backends::Backend;
-    use crate::session::{SessionLifecycle, SessionRecord, SessionSpec, SessionStatus};
+    use crate::session::{SessionRecord, SessionSpec, SessionStatus};
     use crate::sessions::{LifecycleDefaults, SessionRegistry};
     use crate::store::SessionStore;
+    use rig_core::session_wire::SessionLifecycle;
 
     pub(crate) fn registry() -> (tempfile::TempDir, Arc<SessionRegistry>) {
         let dir = tempfile::tempdir().unwrap();

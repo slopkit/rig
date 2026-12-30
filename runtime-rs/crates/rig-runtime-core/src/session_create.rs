@@ -113,7 +113,7 @@ impl SessionRegistry {
         );
         record.status = SessionStatus::Unbound;
         record.workdir = workdir;
-        record.acp = Some(crate::session::AcpBinding {
+        record.acp = Some(rig_core::session_wire::AcpBinding {
             selectable: true,
             inner_model: None,
             guest_workdir,
@@ -129,6 +129,7 @@ impl SessionRegistry {
     /// The first update of a turn is the user's prompt, written to the
     /// transcript as the turn starts, so a stored update is the mark.
     pub fn has_run_a_turn(&self, id: &str) -> bool {
+        self.bridge.flush(id);
         self.bridge.active_turn(id).is_some() || self.db.has_session_updates(id).unwrap_or(true)
     }
 
@@ -438,6 +439,7 @@ impl SessionRegistry {
 }
 
 pub(crate) fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
+    record.log_missing_secrets();
     Some(SessionSpec {
         id: record.id.clone(),
         name: record.name.clone(),

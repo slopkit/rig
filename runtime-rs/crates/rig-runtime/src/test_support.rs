@@ -125,7 +125,7 @@ pub(crate) const DEAD_REPOSITORY: &str = "repositories = [\"http://127.0.0.1:1\"
 
 pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
     dead_repository_config();
-    let registry = SessionRegistry::new(
+    let mut registry = SessionRegistry::new(
         dir,
         dir,
         LifecycleDefaults {
@@ -134,6 +134,7 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         },
     )
     .expect("registry");
+    registry.own_bridge();
     registry.set_homes(
         rig_runtime_core::homes::HomeLogins::parse("desk=desk-env").expect("home logins"),
     );

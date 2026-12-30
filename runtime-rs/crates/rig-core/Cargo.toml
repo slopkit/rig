@@ -35,6 +35,8 @@ toml_edit = "0.22"
 tar = "0.4"
 zstd = "0.13"
 regex = "1"
+# S3 bucket listings are XML.
+quick-xml = { version = "0.43", features = ["serialize"] }
 html-escape = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 

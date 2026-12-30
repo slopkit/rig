@@ -30,7 +30,7 @@ pub(super) fn unbound_record() -> SessionRecord {
         "2026-12-19T00:00:00.000Z".into(),
     );
     record.status = SessionStatus::Unbound;
-    record.acp = Some(rig_runtime_core::session::AcpBinding {
+    record.acp = Some(rig_core::session_wire::AcpBinding {
         selectable: true,
         ..Default::default()
     });
@@ -41,7 +41,7 @@ pub(super) fn bound_record(agent: &str, selectable: bool, inner: Option<&str>) -
     let mut record = unbound_record();
     record.agent = agent.to_string();
     record.status = SessionStatus::Idle;
-    record.acp = Some(rig_runtime_core::session::AcpBinding {
+    record.acp = Some(rig_core::session_wire::AcpBinding {
         selectable,
         inner_model: inner.map(str::to_string),
         ..Default::default()

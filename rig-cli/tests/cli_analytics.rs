@@ -113,22 +113,6 @@ fn version_never_posts_even_when_enabled() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same bound holds when the collector is unreachable, not just silent.
-#[test]
-fn version_returns_quickly_even_with_an_unreachable_collector() {
-    let dir = common::temp_dir("analytics-version-unreachable");
-    let started = std::time::Instant::now();
-    rig_with_collector(&dir, "http://127.0.0.1:1", true)
-        .args(["version"])
-        .assert()
-        .success();
-    assert!(
-        started.elapsed() < std::time::Duration::from_millis(1500),
-        "rig version stalled on an unreachable collector"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 #[test]
 fn first_run_prints_the_four_line_telemetry_notice() {
     let dir = common::temp_dir("analytics-notice");

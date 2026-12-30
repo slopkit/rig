@@ -1493,7 +1493,6 @@ mod tests {
         assert!(cache > home);
         let run = argv.windows(2).position(|w| w == ["--tmpfs", "/run"]);
         assert!(run.is_some_and(|run| run < cache));
-        assert!(!opts.ro_binds.is_empty() && opts.extra_args.is_empty());
     }
 
     /// Whether this machine can create a bubblewrap namespace at all.

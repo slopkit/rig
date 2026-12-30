@@ -9,7 +9,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     protector = {
-      url = "git+https://gitlab.techtailors.net/slopkit/protector?rev=845e49153c764bc52bcadaf1b9bcc94d227955ec";
+      url = "git+https://gitlab.techtailors.net/slopkit/protector?rev=1446341ff77365507966328de942dbbb920187c8";
     };
     deadnix = {
       url = "git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-deadnix?rev=a62a580cd71a6670da3a0b989eccdc7531b550f1";
@@ -107,7 +107,7 @@
             exec nix --extra-experimental-features 'nix-command flakes' shell \
               --option substituters https://cache.slopkit.dev/slopkit \
               --option trusted-public-keys slopkit:dfZ4b/kTj11uHKYX9P0rESOJe7xUdfWnwP/Kw9Jnvm4= \
-              'git+https://gitlab.techtailors.net/slopkit/protector?rev=845e49153c764bc52bcadaf1b9bcc94d227955ec' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-deadnix?rev=a62a580cd71a6670da3a0b989eccdc7531b550f1' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-shellcheck?rev=590ac89bb295d4fa9e6905bd069ba20bd3b2191e' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-gitlab-ci?rev=4d3e83db41f6501fe2cc45186f521085ee6c40e4' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-nixfmt?rev=90aebd14233f59c663b7f9f420bbd84afe7fe090' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-statix?rev=fe226b6f2926e4c3f3dbb9409afae02412a25bd9' 'nixpkgs#deadnix' 'nixpkgs#shellcheck' 'nixpkgs#gitlab-ci-verify' 'nixpkgs#shellcheck' 'nixpkgs#nixfmt' 'nixpkgs#statix' \
+              'git+https://gitlab.techtailors.net/slopkit/protector?rev=1446341ff77365507966328de942dbbb920187c8' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-deadnix?rev=a62a580cd71a6670da3a0b989eccdc7531b550f1' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-shellcheck?rev=590ac89bb295d4fa9e6905bd069ba20bd3b2191e' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-gitlab-ci?rev=4d3e83db41f6501fe2cc45186f521085ee6c40e4' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-nixfmt?rev=90aebd14233f59c663b7f9f420bbd84afe7fe090' 'git+https://gitlab.techtailors.net/slopkit/protector-backends/protector-adapter-statix?rev=fe226b6f2926e4c3f3dbb9409afae02412a25bd9' 'nixpkgs#deadnix' 'nixpkgs#shellcheck' 'nixpkgs#gitlab-ci-verify' 'nixpkgs#shellcheck' 'nixpkgs#nixfmt' 'nixpkgs#statix' \
               -c protector "$@"
           '';
             protector.backends.deadnix.enable = true;

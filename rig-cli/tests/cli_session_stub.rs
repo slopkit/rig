@@ -259,7 +259,6 @@ fn session_create_request_body_is_pinned_as_todays_json() {
         bodies[0],
         json!({
             "name": "demo",
-            "image": "a:latest",
             "agent": "a:latest",
             "backend": "nix",
             "work": {"prompt": "do it"},

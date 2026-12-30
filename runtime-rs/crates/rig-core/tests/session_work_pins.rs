@@ -15,6 +15,7 @@ fn session_work_serializes_prompt_and_context_with_todays_omissions() {
         serde_json::to_value(SessionWork {
             prompt: Some("hi".into()),
             context: None,
+            author: None,
         })
         .unwrap(),
         json!({"prompt": "hi"})
@@ -23,6 +24,7 @@ fn session_work_serializes_prompt_and_context_with_todays_omissions() {
         serde_json::to_value(SessionWork {
             prompt: None,
             context: Some(json!({"a": 1})),
+            author: None,
         })
         .unwrap(),
         json!({"context": {"a": 1}})
@@ -31,6 +33,7 @@ fn session_work_serializes_prompt_and_context_with_todays_omissions() {
         serde_json::to_value(SessionWork {
             prompt: Some("hi".into()),
             context: Some(json!({"a": 1})),
+            author: None,
         })
         .unwrap(),
         json!({"prompt": "hi", "context": {"a": 1}})

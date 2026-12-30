@@ -14,10 +14,11 @@ use serde_json::Value;
 use crate::backends::Backend;
 use crate::gc::{keeps_home, protected_workdir, remove_contained};
 use crate::log::runtime_log;
-use crate::session::{SessionLifecycle, SessionRecord, SessionSpec, SessionStatus};
+use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_create::spec_from_record;
 use crate::session_turn::run_and_settle;
 use crate::sessions::{LifecycleDefaults, SessionRegistry, ShutdownBudget};
+use rig_core::session_wire::SessionLifecycle;
 
 impl SessionRegistry {
     /// Remove a session's row: outright when no transcript is kept, else as a
@@ -286,7 +287,11 @@ impl SessionRegistry {
         }
         crate::analytics::complete_session(&record);
         crate::session_logs::session_log_store().clear(&record.id);
-        crate::acp::acp_bridge().clear(&record.id);
+        if !self.transcript_retention().is_zero() {
+            // The transcript stays, with the text of a turn the delete cut off.
+            self.bridge.flush(&record.id);
+        }
+        self.bridge.clear(&record.id);
         self.forget(&record.id)
     }
 
@@ -315,6 +320,7 @@ impl SessionRegistry {
                 fresh.status = SessionStatus::Archived;
                 fresh.archived_at = Some(now.to_string());
                 self.db.upsert(&fresh)?;
+                self.bridge.release(id);
                 return Ok(true);
             }
             _ => return Ok(false),
@@ -333,6 +339,7 @@ impl SessionRegistry {
         fresh.status = SessionStatus::Archived;
         fresh.archived_at = Some(now.to_string());
         self.db.upsert(&fresh)?;
+        self.bridge.release(id);
         Ok(true)
     }
 
@@ -524,7 +531,7 @@ impl SessionRegistry {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::lifecycle::LifecycleReport, RigError> {
-        let records = self.db.list()?;
+        let records = self.db.list_without_secrets()?;
         let actions = crate::lifecycle::due_actions(
             &records,
             now,
@@ -769,6 +776,7 @@ impl SessionRegistry {
             runtime_log(format!("shutdown: SIGKILL session pid {pid}"));
             crate::session_processes::sigkill(pid);
         }
+        self.bridge.close();
     }
 }
 
@@ -1269,6 +1277,7 @@ mod tests {
         let work = SessionWork {
             prompt: Some("hello".into()),
             context: None,
+            author: None,
         };
         let err = registry
             .enqueue_turn(record, work)
@@ -1326,6 +1335,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delete_during_a_turn_keeps_its_text_only_with_the_transcript() {
+        for retention in [Duration::from_secs(3600), Duration::ZERO] {
+            let (_dir, mut registry, _fake) = fake_registry(retention, "fake", Fake::default());
+            registry.own_bridge();
+            let bridge = registry.bridge().clone();
+            let id = live_session(&registry, "fake", SessionStatus::Running).id;
+            bridge.begin_turn(&id, "t1");
+            bridge.push_update(&id, message());
+            assert!(registry.delete(&id).await.unwrap());
+            bridge.end_turn(&id, "cancelled");
+            let kept = registry.db.session_updates(&id).unwrap().len();
+            assert_eq!(kept, usize::from(!retention.is_zero()), "{retention:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_stores_the_text_of_a_running_turn() {
+        let (_dir, mut registry) = registry();
+        registry.own_bridge();
+        registry.bridge().begin_turn("s1", "t1");
+        registry.bridge().push_update("s1", message());
+        registry
+            .shutdown(ShutdownBudget {
+                turn_grace: Duration::ZERO,
+                service_grace: Duration::ZERO,
+            })
+            .await;
+        assert_eq!(registry.db.session_updates("s1").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn every_reader_of_a_stored_transcript_sees_a_running_turns_text() {
+        let (dir, mut registry) = registry();
+        registry.own_bridge();
+        let bridge = registry.bridge().clone();
+        let mut session = running_session(&registry, "s1");
+        let session_dir = dir.path().join("sessions/s1");
+        std::fs::create_dir_all(session_dir.join("home")).unwrap();
+        std::fs::create_dir_all(session_dir.join("workdir")).unwrap();
+        session.fs = Some(
+            serde_json::from_value(serde_json::json!({
+                "homeDir": session_dir.join("home"),
+                "workdirHostPath": session_dir.join("workdir"),
+                "rootStorePath": "/nix/store/none",
+            }))
+            .unwrap(),
+        );
+        registry.db.upsert(&session).unwrap();
+        bridge.begin_turn("s1", "t1");
+
+        bridge.push_update("s1", message());
+        assert!(registry.has_run_a_turn("s1"));
+        assert!(registry.db.has_session_updates("s1").unwrap());
+
+        bridge.push_update("s1", message());
+        let transcript = registry.transcript("s1").unwrap().unwrap();
+        assert_eq!(transcript.updates.len(), 2);
+
+        bridge.push_update("s1", message());
+        registry
+            .export_overlay("s1", true, |_| false)
+            .await
+            .map(|_| ())
+            .unwrap();
+        assert_eq!(registry.db.session_updates("s1").unwrap().len(), 3);
+    }
+
+    #[tokio::test]
     async fn archive_parks_idle_session_and_only_archive_is_recyclable() {
         let (dir, store) = store();
         let registry = SessionRegistry::new(
@@ -1342,6 +1419,33 @@ mod tests {
         assert_eq!(record.status, SessionStatus::Archived);
         assert_eq!(record.archived_at.as_deref(), Some("now"));
         assert!(!registry.archive_session("s1", "later").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_attached_client_follows_a_session_through_archive_and_resume() {
+        let (dir, mut registry) = registry();
+        registry.own_bridge();
+        let store = registry.db.clone();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(&home).unwrap();
+        running_session(&registry, "s1");
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        for status in [SessionStatus::Idle, SessionStatus::Stopped] {
+            let mut record = store.get("s1").unwrap().unwrap();
+            record.status = status;
+            store.upsert(&record).unwrap();
+            let bridge = registry.bridge();
+            bridge.push_update("s1", message());
+            let (mut client, before) = bridge.subscribe_with_snapshot("s1");
+
+            assert!(registry.archive_session("s1", "now").await.unwrap());
+            assert!(bridge.drain_updates("s1").is_empty());
+            registry.resume("s1").await.unwrap();
+            bridge.push_update("s1", message());
+
+            assert_eq!(client.try_recv().unwrap()["content"]["text"], "ok");
+            assert_eq!(bridge.transcript("s1").len(), before.len() + 1);
+        }
     }
 
     #[tokio::test]
@@ -1677,6 +1781,7 @@ mod tests {
         old.work = Some(SessionWork {
             prompt: Some("first prompt".into()),
             context: None,
+            author: None,
         });
         old.recycled_at = Some("2026-10-05T00:00:00.000Z".into());
         old.lifecycle = Some(SessionLifecycle {

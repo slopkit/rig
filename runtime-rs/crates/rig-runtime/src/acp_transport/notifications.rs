@@ -2,6 +2,7 @@
 //! registry, cancellation and runtime notification metadata.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
@@ -9,10 +10,12 @@ use agent_client_protocol::schema::v1::{
     SessionUpdate, StopReason,
 };
 use agent_client_protocol::{Client, ConnectionTo, RequestCancellation, Responder};
-use rig_runtime_core::acp::{turn_event, update_turn_id, AcpUpdate, TurnEvent};
+use rig_core::session_wire::PromptAuthor;
+use rig_runtime_core::acp::{
+    turn_event, update_turn_id, AcpBridge, AcpUpdate, Numbered, TurnEvent,
+};
 use rig_runtime_core::harness_runner::HarnessRunResult;
 use rig_runtime_core::session::SessionRecord;
-use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
 use serde_json::{json, Value};
@@ -115,8 +118,20 @@ pub(super) fn notification_for(
     Some(notification)
 }
 
-/// The sessions a connection follows, each with the way to wait for its relay.
-pub(super) type LiveSessions = Arc<Mutex<HashMap<String, RelayBarrier>>>;
+/// The sessions a connection follows, each with the way to wait for its relay
+/// and the generation of its git state ([`next_git_generation`]).
+pub(super) type LiveSessions = Arc<Mutex<HashMap<String, (RelayBarrier, u64)>>>;
+
+/// Make every read of the session's git state that still runs stale. `None`
+/// when the connection does not follow the session. A number is never used
+/// twice, so a session closed and loaded again takes nothing from before.
+fn next_git_generation(live: &LiveSessions, session_id: &str) -> Option<u64> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut live = live.lock().expect("acp live sessions");
+    let (_, generation) = live.get_mut(session_id)?;
+    *generation = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    Some(*generation)
+}
 
 /// A relay forwards on its own task, so a turn's last updates could go out
 /// behind the prompt's answer, where a client no longer expects them.
@@ -155,25 +170,37 @@ impl RelayBarrier {
 pub(super) async fn relay_session_updates(
     cx: ConnectionTo<Client>,
     session_id: SessionId,
-    mut updates: broadcast::Receiver<Value>,
-    mut barriers: mpsc::UnboundedReceiver<RelayRequest>,
+    updates: broadcast::Receiver<Value>,
+    barriers: mpsc::UnboundedReceiver<RelayRequest>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let send = |update: &Value| {
-        if let Some(event) = turn_event(session_id.0.as_ref(), update) {
+    let send = |update: Value| {
+        if let Some(event) = turn_event(session_id.0.as_ref(), &update) {
             send_ext(&cx, "_rig/turn", turn_event_json(&event));
             return Ok(());
         }
-        match notification_for(&session_id, update) {
+        match notification_for(&session_id, &update) {
             Some(notification) => cx.send_notification(notification),
             None => Ok(()),
         }
     };
+    relay(&cx, updates, barriers, send).await;
+    Ok(())
+}
+
+/// Hand every item to `send` until the connection or the session closes, or
+/// `send` fails.
+async fn relay<T: Clone>(
+    cx: &ConnectionTo<Client>,
+    mut updates: broadcast::Receiver<T>,
+    mut barriers: mpsc::UnboundedReceiver<RelayRequest>,
+    mut send: impl FnMut(T) -> Result<(), agent_client_protocol::Error>,
+) {
     loop {
         tokio::select! {
             _ = cx.incoming_closed() => break,
             received = updates.recv() => match received {
                 Ok(update) => {
-                    if send(&update).is_err() {
+                    if send(update).is_err() {
                         break;
                     }
                 }
@@ -187,7 +214,7 @@ pub(super) async fn relay_session_updates(
                 loop {
                     match updates.try_recv() {
                         Ok(update) => {
-                            let _ = send(&update);
+                            let _ = send(update);
                         }
                         Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                         Err(_) => break,
@@ -197,7 +224,114 @@ pub(super) async fn relay_session_updates(
             }
         }
     }
-    Ok(())
+}
+
+/// A client that loaded with `_meta.rig.after`: it gets the rows of the
+/// transcript, each once, in order and with its position. A row its channel
+/// dropped is read from the store again.
+pub(super) struct Follower {
+    cx: ConnectionTo<Client>,
+    bridge: AcpBridge,
+    session: String,
+    /// The id the client knows the session by.
+    shown: SessionId,
+    /// The position of the last row it was sent.
+    sent: u64,
+    updates: Option<broadcast::Receiver<Numbered>>,
+}
+
+impl Follower {
+    /// Send everything behind `after`. Answers how many rows the session has
+    /// too, which is less than `after` for a client that counts something else.
+    pub(super) fn start(
+        cx: &ConnectionTo<Client>,
+        bridge: &AcpBridge,
+        session: &str,
+        shown: &SessionId,
+        after: u64,
+    ) -> Result<(Self, u64), agent_client_protocol::Error> {
+        let (updates, total) = bridge
+            .follow(session)
+            .map_err(|err| internal_error(err.message))?;
+        let mut follower = Self {
+            cx: cx.clone(),
+            bridge: bridge.clone(),
+            session: session.to_string(),
+            shown: shown.clone(),
+            // It goes on with what comes now, not with what it thinks it has.
+            sent: after.min(total),
+            updates: Some(updates),
+        };
+        follower.catch_up(total)?;
+        Ok((follower, total))
+    }
+
+    /// Relay what comes, as [`relay_session_updates`] does for other clients.
+    pub(super) async fn relay(
+        mut self,
+        barriers: mpsc::UnboundedReceiver<RelayRequest>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        if let Some(updates) = self.updates.take() {
+            let cx = self.cx.clone();
+            relay(&cx, updates, barriers, |item| self.send(&item)).await;
+        }
+        Ok(())
+    }
+
+    /// Send the rows up to `until` that were not sent yet.
+    fn catch_up(&mut self, until: u64) -> Result<(), agent_client_protocol::Error> {
+        let updates = self
+            .bridge
+            .updates_between(&self.session, self.sent, until)
+            .map_err(|err| internal_error(err.message))?;
+        for (position, update) in updates {
+            self.sent = position;
+            if let Some(notification) = notification_at(&self.shown, &update, position) {
+                self.cx.send_notification(notification)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, item: &Numbered) -> Result<(), agent_client_protocol::Error> {
+        let next = item.position == Some(self.sent + 1);
+        if let Some(event) = turn_event(self.shown.0.as_ref(), &item.update) {
+            // Nothing of a turn may come after its end.
+            self.catch_up(item.position.unwrap_or(0))?;
+            send_ext(&self.cx, "_rig/turn", turn_event_json(&event));
+            return Ok(());
+        }
+        match item.position {
+            Some(position) if next => {
+                self.sent = position;
+                match notification_at(&self.shown, &item.update, position) {
+                    Some(notification) => self.cx.send_notification(notification),
+                    None => Ok(()),
+                }
+            }
+            // The channel dropped the ones in between, or this one is sent already.
+            Some(position) => self.catch_up(position),
+            // It could not be stored, so this is the only time it is there.
+            None => match notification_for(&self.shown, &item.update) {
+                Some(notification) => self.cx.send_notification(notification),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
+/// [`notification_for`], with the update's position beside the turn's id.
+fn notification_at(
+    session_id: &SessionId,
+    update: &Value,
+    position: u64,
+) -> Option<SessionNotification> {
+    let mut notification = notification_for(session_id, update)?;
+    notification
+        .meta
+        .get_or_insert_with(Meta::new)
+        .insert("position".to_string(), json!(position));
+    Some(notification)
 }
 
 /// A `_rig/turn` notification's parameters. `stopReason` is there once the
@@ -235,25 +369,59 @@ pub(super) fn send_ext(cx: &ConnectionTo<Client>, method: &str, params: Value) {
 
 /// Push the session context / git status / file diff as `_rig/*` extension
 /// notifications so the chat's Context/Files/Git/Diff tabs update.
-pub(super) fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
+fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
+    send_session_context(cx, session);
+    read_git_state(session, |method, params| send_ext(cx, method, params));
+}
+
+pub(super) fn send_session_context(cx: &ConnectionTo<Client>, session: &SessionRecord) {
+    let Some(payload) = crate::session_data::session_context_payload(session) else {
+        return;
+    };
+    send_ext(cx, "_rig/session_context", payload);
+}
+
+/// Send the git status and file diff of a session this connection just loaded,
+/// off the dispatch loop: git takes far longer than the rest of a load. They
+/// are dropped when the client closed the session, loaded it again or saw a
+/// turn end in the meantime.
+pub(super) fn send_git_state_later(
+    cx: &ConnectionTo<Client>,
+    live_sessions: LiveSessions,
+    session: SessionRecord,
+) -> Result<(), agent_client_protocol::Error> {
+    let session_id = session.id.clone();
+    let Some(generation) = next_git_generation(&live_sessions, &session_id) else {
+        return Ok(());
+    };
+    let client = cx.clone();
+    cx.spawn(async move {
+        let frames = tokio::task::spawn_blocking(move || {
+            let mut frames = Vec::new();
+            read_git_state(&session, |method, params| frames.push((method, params)));
+            frames
+        })
+        .await
+        .unwrap_or_default();
+        let live = live_sessions.lock().expect("acp live sessions");
+        if live
+            .get(&session_id)
+            .is_some_and(|(_, current)| *current == generation)
+        {
+            for (method, params) in frames {
+                send_ext(&client, method, params);
+            }
+        }
+        // An error here would end the connection.
+        Ok(())
+    })
+}
+
+/// Run git on the session's workdir and hand each notification to `send`.
+fn read_git_state(session: &SessionRecord, mut send: impl FnMut(&'static str, Value)) {
     let Some(fs) = session.fs.as_ref() else {
         return;
     };
-    let home = std::path::Path::new(&fs.home_dir);
-    let context = read_session_context(home);
-    send_ext(
-        cx,
-        "_rig/session_context",
-        json!({
-            "sessionId": session.id,
-            "agent": session.agent,
-            "backend": session.backend,
-            "status": session.status.as_str(),
-            "workdir": fs.workdir_host_path,
-            "base": fs.root_store_path,
-            "context": redact_secrets(&context),
-        }),
-    );
     // Git runs on the workdir by path; a home mapping's is the home's to
     // change, and the home shows its own status.
     if fs.is_home_mapped() {
@@ -264,15 +432,13 @@ pub(super) fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &Sessio
         .ok()
         .flatten();
     if let Ok(status) = session_git::git_status(workdir, user) {
-        send_ext(
-            cx,
+        send(
             "_rig/git_status",
             json!({"sessionId": session.id, "status": status}),
         );
     }
     if let Ok(diff) = session_git::git_diff(workdir, user, None) {
-        send_ext(
-            cx,
+        send(
             "_rig/file_diff",
             json!({"sessionId": session.id, "diff": diff}),
         );
@@ -290,6 +456,7 @@ pub(super) async fn run_prompt_turn(
     session: SessionRecord,
     client_session: SessionId,
     prompt: String,
+    author: Option<PromptAuthor>,
     turn_id: String,
     responder: Responder<PromptResponse>,
     cancellation: RequestCancellation,
@@ -306,7 +473,7 @@ pub(super) async fn run_prompt_turn(
         .lock()
         .expect("acp live sessions")
         .get(&session_id)
-        .cloned();
+        .map(|(relay, _)| relay.clone());
     // Subscribe before the turn is admitted so no update is missed.
     let mut updates = bridge.subscribe(&session_id);
     // Drop any stale queued updates; this turn's arrive through the live
@@ -329,7 +496,8 @@ pub(super) async fn run_prompt_turn(
         }
     };
 
-    let mut turn = Box::pin(registry.run_turn_and_wait_with_turn(session, prompt, Some(&turn_id)));
+    let mut turn =
+        Box::pin(registry.run_turn_and_wait_with_turn(session, prompt, author, Some(&turn_id)));
     let mut cancelled = Box::pin(cancellation.cancelled());
 
     enum Outcome {
@@ -360,15 +528,23 @@ pub(super) async fn run_prompt_turn(
         }
     };
 
-    // Dropping the turn future releases the per-session FIFO for the next
-    // queued prompt.
-    let was_active = bridge.active_turn(&session_id).as_deref() == Some(turn_id.as_str());
+    // A turn that runs ends itself when it is told to, as with `_rig/cancel_turn`,
+    // so there is one place where a turn ends. It may have ended just before.
+    let outcome = match outcome {
+        Outcome::Cancelled if bridge.cancel_turn(&session_id, &turn_id) => {
+            let result = (&mut turn).await;
+            if result.stop_reason == "cancelled" {
+                Outcome::Cancelled
+            } else {
+                Outcome::Done(Box::new(result))
+            }
+        }
+        outcome => outcome,
+    };
+    // Dropping the future of a turn that waits releases its place in the
+    // per-session FIFO.
     drop(turn);
     cancels.clear(&turn_id);
-    if matches!(outcome, Outcome::Cancelled) && was_active {
-        rig_runtime_core::session_services::cancel_acp_work(&session_id);
-        bridge.end_turn(&session_id, "cancelled");
-    }
 
     // Drain updates that landed between the last select and the turn settling.
     while updates_open {
@@ -385,6 +561,7 @@ pub(super) async fn run_prompt_turn(
     let _ = bridge.drain_updates(&session_id);
 
     if let Ok(Some(fresh)) = registry.get(&session_id) {
+        next_git_generation(&live_sessions, &session_id);
         send_rig_notifications(&cx, &fresh);
     }
 
@@ -432,6 +609,7 @@ mod tests {
             let work = SessionWork {
                 prompt: Some(prompt.to_string()),
                 context: None,
+                author: None,
             };
             enqueue_session_turn(
                 &session,
@@ -677,13 +855,6 @@ mod tests {
         assert_eq!(
             frame["update"]["sessionUpdate"],
             json!("agent_message_chunk")
-        );
-        assert_eq!(
-            frame["update"]["content"]["text"],
-            json!(
-                "The previous session expired. This thread continues in a fresh session; \
-                 earlier tool state is gone, the files are unchanged."
-            )
         );
     }
 

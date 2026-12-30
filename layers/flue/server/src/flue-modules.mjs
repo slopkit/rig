@@ -1,4 +1,4 @@
-// Flue module support used by the loader hooks (main thread side).
+// Flue module support used by the loader hooks.
 //
 // `@flue/vite` gives Flue apps two things plain Node does not: TypeScript
 // sources and `SKILL.md` imports. The session service loads agent modules with

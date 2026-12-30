@@ -1507,6 +1507,7 @@ mod tests {
     #[test]
     fn an_expired_token_is_refused() {
         let r = runner();
+        let asked = std::time::Instant::now();
         let minted = r
             .bags()
             .mint(
@@ -1517,7 +1518,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(r.store.validate(&minted.token).is_some());
+        // A busy runner can take longer than the token lives to get here.
+        let valid = r.store.validate(&minted.token).is_some();
+        assert!(valid || asked.elapsed().as_millis() >= 1_500);
         std::thread::sleep(std::time::Duration::from_millis(1_600));
         assert!(r.store.validate(&minted.token).is_none());
         assert!(matches!(

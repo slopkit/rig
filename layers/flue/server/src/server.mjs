@@ -6,7 +6,7 @@
 // from `services.json` and delivers work to it — there is no `flue run` per
 // prompt, and the app root stays under `/lib` regardless of the session cwd.
 import http from "node:http";
-import { register } from "node:module";
+import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { init, observe, setProvider } from "@flue/runtime";
 import { resolveModel } from "@flue/runtime/internal";
@@ -14,7 +14,15 @@ import { start } from "@flue/runtime/node";
 import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
+import {
+  createCostMeter,
+  limitMessage,
+  parseCostLimit,
+  runLimitHook,
+  spentUsdFrom,
+} from "./cost.mjs";
 import { describeError } from "./describe-error.mjs";
+import { createHooks } from "./hooks.mjs";
 import { createSubmissionChunkFilter } from "./submission-chunks.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 import { loadProviderConfigs, registerProviders } from "./providers.mjs";
@@ -34,6 +42,14 @@ if (!host || !Number.isInteger(port)) {
 const agentModulePath = process.env.FLUE_AGENT_MODULE;
 if (!agentModulePath) fail("FLUE_AGENT_MODULE is required");
 
+// What one run (one submission) may spend on model calls; unset means no limit.
+let runCostLimitUsd;
+try {
+  runCostLimitUsd = parseCostLimit(process.env.FLUE_RUN_COST_LIMIT_USD);
+} catch (error) {
+  fail(error.message);
+}
+
 // Expose the composed default model (harness.json `model`, written from the
 // agent's `models.default`) as `FLUE_MODEL` before the agent module loads, so
 // agents resolve the model from config. A session's own env wins.
@@ -42,9 +58,8 @@ if (configuredModel && !process.env.FLUE_MODEL) {
   process.env.FLUE_MODEL = configuredModel;
 }
 
-register("./hooks.mjs", {
-  parentURL: import.meta.url,
-  data: {
+registerHooks(
+  createHooks({
     supportModuleUrl: new URL("./flue-modules.mjs", import.meta.url).href,
     fallbackParentUrls: (
       process.env.FLUE_AGENT_MODULE_ROOTS ?? DEFAULT_AGENT_MODULE_ROOTS
@@ -52,11 +67,17 @@ register("./hooks.mjs", {
       .split(":")
       .filter(Boolean)
       .map((root) => pathToFileURL(`${root}/__flue_resolve__.mjs`).href),
-  },
-});
+  }),
+);
 
-const agents = collectAgents(await importModule(agentModulePath));
+const agentModule = await importModule(agentModulePath);
+const agents = collectAgents(agentModule);
 if (agents.length === 0) fail(`no exported agents in ${agentModulePath}`);
+// Optional: told when a run reaches the cost limit (see stopAtCostLimit).
+const onRunCostLimit =
+  typeof agentModule.onRunCostLimit === "function"
+    ? agentModule.onRunCostLimit
+    : undefined;
 
 // Sessions share one database; recovery must only touch this session's own
 // instances (see submission-scope.mjs).
@@ -90,6 +111,11 @@ installPortableHooks(observe);
 // window from the runtime's provider registry.
 const usage = createUsageRouter(contextWindowResolver(resolveModel));
 observe(usage.handler);
+
+// Run cost: every priced model call of a submission, reported to the runtime as
+// `{ costUsd }` records and checked against the limit (see cost.mjs).
+const cost = createCostMeter({ limitUsd: runCostLimitUsd });
+observe(cost.handler);
 
 const flue = await start({ agents, ...(db ? { db } : {}) });
 
@@ -137,6 +163,9 @@ async function handle(request, response) {
   const stream = requestAcceptsNdjson(request);
   let receipt;
   let stopUsage = () => {};
+  let stopCost = () => {};
+  // Settles once the limit's abort and hook are done; never rejects.
+  let limitStop;
   try {
     if (stream) {
       startNdjson(response, 200);
@@ -164,6 +193,25 @@ async function handle(request, response) {
       if (!stream) usageUpdates.push(update);
       else if (!response.writableEnded) writeNdjson(response, { update });
     });
+    // A replay brings what the run spent before (`spentUsd`), so a run this
+    // process did not start keeps counting from there.
+    const submissionId = receipt.submissionId;
+    stopCost = cost.attach(submissionId, {
+      seedUsd: spentUsdFrom(body.spentUsd),
+      onTotal(costUsd) {
+        if (stream && !response.writableEnded) {
+          writeNdjson(response, { costUsd });
+        }
+      },
+      onLimit(spentUsd, limitUsd) {
+        limitStop = stopAtCostLimit(agent, {
+          submissionId,
+          conversationId: agent.id,
+          spentUsd,
+          limitUsd,
+        });
+      },
+    });
     // `read()` replays the conversation from its origin: keep this
     // submission's chunks, each once, and on a re-delivery only those after
     // the runtime's `after` (see submission-chunks.mjs).
@@ -186,12 +234,14 @@ async function handle(request, response) {
         }
       },
     });
+    // The submission may settle before the abort lands; the hook still ran.
+    await limitStop;
     const result = {
       ok: true,
       stopReason: "end_turn",
       output: reply.text,
       code: 0,
-      ...(receipt ? { receipt } : {}),
+      ...(receipt ? { receipt, costUsd: cost.total(receipt.submissionId) } : {}),
     };
     if (stream) {
       writeNdjson(response, result);
@@ -203,14 +253,20 @@ async function handle(request, response) {
       updates: [...acpUpdatesFromChunks(chunks), ...usageUpdates.slice(-1)],
     });
   } catch (error) {
-    const output = describeError(error);
+    await limitStop;
+    // A run the limit stopped settles `aborted`: say why. `ok: false` is a
+    // terminal answer, so the runtime does not replay it.
+    const output =
+      receipt && cost.limitReached(receipt.submissionId)
+        ? limitMessage(cost.total(receipt.submissionId), runCostLimitUsd)
+        : describeError(error);
     log(`prompt failed: ${output}`);
     const result = {
       ok: false,
       stopReason: "error",
       output,
       code: 1,
-      ...(receipt ? { receipt } : {}),
+      ...(receipt ? { receipt, costUsd: cost.total(receipt.submissionId) } : {}),
     };
     if (stream && response.headersSent) {
       writeNdjson(response, result);
@@ -223,7 +279,29 @@ async function handle(request, response) {
     });
   } finally {
     stopUsage();
+    stopCost();
   }
+}
+
+/**
+ * Stop a run that reached the cost limit: abort the instance's work and tell
+ * the agent module's `onRunCostLimit`, if it exports one.
+ *
+ * The abort goes first and does not wait for the hook: every model call the
+ * run makes meanwhile costs more, and a hook that is slow or hangs (it may
+ * post to a forge) must not keep it spending. The hook gets what it needs in
+ * its argument and needs no live run. The request still waits for the hook
+ * (at most LIMIT_HOOK_TIMEOUT_MS) before it answers, so the hook finishes
+ * while the runtime counts the turn as running.
+ */
+async function stopAtCostLimit(agent, details) {
+  log(
+    `${limitMessage(details.spentUsd, details.limitUsd)} (submission ${details.submissionId})`,
+  );
+  const aborting = agent.abort().catch((error) => {
+    log(`abort at the cost limit failed: ${describeError(error)}`);
+  });
+  await Promise.all([aborting, runLimitHook(onRunCostLimit, details, { log })]);
 }
 
 /** Exported agents: capitalized function exports, Flue's own agent rule. */

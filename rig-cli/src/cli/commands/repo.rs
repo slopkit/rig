@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use crate::core::output::Output;
+use crate::registry::catalog_store::CatalogStore;
 use crate::registry::prune::prune_repo;
 use crate::registry::publish::{
-    load_catalog, remove_repo_artifact, resolve_repo_remove_target, s3_client_for_repo,
-    S3CatalogFetch, DEFAULT_REPOSITORY,
+    remove_repo_artifact, resolve_repo_remove_target, s3_client_for_repo, DEFAULT_REPOSITORY,
 };
 use rig_core::session::secrets_s3::load_s3_credentials;
 
@@ -26,12 +26,7 @@ pub fn run(root: &Path, target: &str, repo: Option<&str>, dry_run: bool, out: &O
             return 1;
         }
     };
-    let default_catalog = match load_catalog(
-        default_repo,
-        &S3CatalogFetch {
-            client: &default_client,
-        },
-    ) {
+    let default_catalog = match CatalogStore::new(&default_client, default_repo).load() {
         Ok(catalog) => catalog,
         Err(err) => {
             out.error(&err);
@@ -58,18 +53,6 @@ pub fn run(root: &Path, target: &str, repo: Option<&str>, dry_run: bool, out: &O
             }
         }
     };
-    let catalog = if same_repo {
-        default_catalog
-    } else {
-        match load_catalog(&resolved.repo, &S3CatalogFetch { client: &client }) {
-            Ok(catalog) => catalog,
-            Err(err) => {
-                out.error(&err);
-                return 1;
-            }
-        }
-    };
-
     match remove_repo_artifact(
         root,
         &client,
@@ -77,7 +60,6 @@ pub fn run(root: &Path, target: &str, repo: Option<&str>, dry_run: bool, out: &O
         resolved.kind,
         &resolved.name,
         dry_run,
-        catalog,
     ) {
         Ok(result) => {
             out.human(&format!(
@@ -107,10 +89,7 @@ pub fn prune(root: &Path, repo: Option<&str>, dry_run: bool, out: &Output) -> i3
     let repo = repo.unwrap_or(DEFAULT_REPOSITORY);
     let result = load_s3_credentials(root)
         .and_then(|creds| s3_client_for_repo(repo, creds))
-        .and_then(|client| {
-            let catalog = load_catalog(repo, &S3CatalogFetch { client: &client })?;
-            prune_repo(root, &client, catalog, dry_run)
-        });
+        .and_then(|client| prune_repo(root, &client, repo, dry_run));
     match result {
         Ok(result) => {
             let verb = if result.dry_run {

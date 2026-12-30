@@ -2,12 +2,13 @@
 //!
 //! Ports `rig/src/lib/publish.ts` and `rig/src/lib/repo-remove.ts`: evaluate the
 //! workspace, build session roots, copy NARs into a local `file://` binary cache,
-//! write each requested tag's business card, and upsert the repo catalog. It
-//! calls `layer_source` for a layer's tree and archive, and `cache_sync` for
-//! closure sizes and the upload.
+//! write each requested tag's business card, and record the image in the repo
+//! catalog. It calls `layer_source` for a layer's tree and archive, `cache_sync`
+//! for closure sizes and the upload, and `catalog_store` for the catalog.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -34,20 +35,21 @@ pub(crate) use crate::registry::cache_sync::SyncedCache;
 
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
-    upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
+    website_url, AgentCardOptions, LayerCardOptions,
 };
-use crate::registry::card_html::{render_artifact_card, render_repo_home};
+use crate::registry::card_html::render_artifact_card;
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
-use crate::registry::layer_source::{archive_resolved_layer, copy_dir_all};
+use crate::registry::catalog_store::CatalogStore;
+use crate::registry::layer_source::{copy_dir_all, LayerSource};
 use crate::registry::pull::{
     cache_url, flake_metadata, object_prefix, parse_layer_ref, write_flake_ref, FlakeRefRecord,
     KitConfig,
 };
-use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
+use crate::registry::s3::{public_object_url, S3Client, S3Credentials};
 use rig_core::session::secrets_s3::load_s3_credentials;
-use rig_nix::build::{build_out_path, flake_installable};
+use rig_nix::build::build_out_paths;
 use rig_nix::cache::default_cache_dir;
-use rig_nix::eval::{eval_agent, eval_catalog, eval_layer};
+use rig_nix::eval::{agent_missing, eval_catalog, layer_missing, AgentMeta, Catalog};
 
 /// Default repository for bare image refs.
 pub const DEFAULT_REPOSITORY: &str = "https://repo.slopkit.dev";
@@ -95,9 +97,11 @@ pub fn format_publish_line(result: &PublishResult) -> String {
 
 /// Parsed `rig publish` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PublishAllArgs {
-    One {
-        image: String,
+pub enum PublishRequest {
+    /// Images named one by one. `tags` is empty when the refs carry the tag.
+    Images {
+        images: Vec<String>,
+        tags: Vec<String>,
         system: Option<NixSystem>,
     },
     All {
@@ -121,134 +125,93 @@ pub fn normalize_publish_tags(tags: &[String]) -> Vec<String> {
     out
 }
 
-/// Validate the `rig publish` surface. Errors mirror `parsePublishArgs`.
+/// Whether an image ref names its tag itself.
+fn names_a_tag(image: &str) -> bool {
+    image.contains("/tags/") || image.rsplit('/').next().unwrap_or(image).contains(':')
+}
+
+/// Validate the `rig publish` surface.
 pub fn parse_publish_args(
-    reference: Option<&str>,
+    references: &[String],
     all: bool,
     tags: &[String],
     system: Option<&str>,
-) -> Result<PublishAllArgs, RigError> {
+) -> Result<PublishRequest, RigError> {
     let system = match system {
         Some(raw) => Some(parse_nix_system(raw)?),
         None => None,
     };
+    let references: Vec<String> = references
+        .iter()
+        .map(|reference| reference.trim().to_string())
+        .filter(|reference| !reference.is_empty())
+        .collect();
     if all {
-        let repo = reference
-            .map(str::trim)
-            .filter(|repo| !repo.is_empty())
-            .ok_or_else(|| {
-                RigError::new("publish --all requires a repository (https://repo.slopkit.dev)")
-            })?;
-        return Ok(PublishAllArgs::All {
-            repo: repo.to_string(),
+        let [repo] = references.as_slice() else {
+            return Err(RigError::new(if references.is_empty() {
+                "publish --all requires a repository (https://repo.slopkit.dev)"
+            } else {
+                "publish --all takes one repository, not images"
+            }));
+        };
+        return Ok(PublishRequest::All {
+            repo: repo.clone(),
             tags: normalize_publish_tags(tags),
             system,
         });
     }
-    if !tags.is_empty() {
-        return Err(RigError::new("publish --tag requires --all"));
+    if references.is_empty() {
+        return Err(RigError::new("publish requires an image or --all <repo>"));
     }
-    let image = reference
-        .map(str::trim)
-        .filter(|image| !image.is_empty())
-        .ok_or_else(|| RigError::new("publish requires an image or --all <repo>"))?;
-    Ok(PublishAllArgs::One {
-        image: image.to_string(),
+    if !tags.is_empty() {
+        if let Some(tagged) = references.iter().find(|image| names_a_tag(image)) {
+            return Err(RigError::new(format!(
+                "'{tagged}' names a tag and --tag does too: use one of them"
+            )));
+        }
+    }
+    Ok(PublishRequest::Images {
+        images: references,
+        tags: tags.to_vec(),
         system,
     })
 }
 
-/// One URL per catalog layer/agent at the primary tag. The primary tag is the
-/// first requested tag, so `--tag v1` probes and publishes `:v1` — it never
-/// implies `:latest`.
-pub fn catalog_publish_images(
-    repo: &str,
-    layers: &[String],
-    agents: &[String],
-    tag: &str,
-) -> Vec<String> {
-    let base = repo.trim_end_matches('/');
-    let mut images = Vec::new();
-    for layer in layers {
-        images.push(format!("{base}/layers/{layer}/tags/{tag}"));
+/// The plan for images named one by one. They share one repository and one set
+/// of tags, because a layer that several of them compose is published once.
+pub fn plan_named_images(
+    references: &[ImageRef],
+    tags: &[String],
+    system: Option<NixSystem>,
+) -> Result<PublishPlan, RigError> {
+    let first = references
+        .first()
+        .ok_or_else(|| RigError::new("publish requires an image or --all <repo>"))?;
+    if let Some(other) = references.iter().find(|image| image.repo != first.repo) {
+        return Err(RigError::new(format!(
+            "one publish writes to one repository, not {} and {}",
+            first.repo, other.repo
+        )));
     }
-    for agent in agents {
-        images.push(format!("{base}/agents/{agent}/tags/{tag}"));
+    if tags.is_empty() && references.iter().any(|image| image.tag != first.tag) {
+        return Err(RigError::new(
+            "images published together share their tags: leave the tag out of each image and pass --tag",
+        ));
     }
-    images
-}
-
-// ---------------------------------------------------------------------------
-// Repo keys + cache URLs
-// ---------------------------------------------------------------------------
-
-/// Object key of a repository catalog. Shared with `rig-core`'s anonymous
-/// reader so the two loaders agree on where `catalog.json` lives.
-pub use rig_core::registry::catalog::catalog_key;
-
-pub fn repo_index_key(repo: &str) -> String {
-    let split = split_s3_repo(repo);
-    if split.bucket_prefix.is_empty() {
-        "index.html".to_string()
-    } else {
-        format!("{}/index.html", split.bucket_prefix)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Catalog loading (HTTPS first)
-// ---------------------------------------------------------------------------
-
-/// A source of repository catalog bytes. The real implementation reads the
-/// anonymous HTTPS `catalog.json` first and falls back to authenticated S3.
-pub trait CatalogFetch {
-    fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError>;
-    fn read_key(&self, key: &str) -> Result<Option<String>, RigError>;
-}
-
-/// S3 + anonymous HTTPS catalog reader.
-pub struct S3CatalogFetch<'a> {
-    pub client: &'a S3Client,
-}
-
-impl CatalogFetch for S3CatalogFetch<'_> {
-    fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError> {
-        // The anonymous-HTTPS leg both loaders share: `rig-core` owns the
-        // request and the parse, `rig-cli` adds the authenticated S3 fallback.
-        match rig_core::registry::catalog::load_public_catalog_text(repo) {
-            Ok(text) => Ok(text),
-            Err(error) => {
-                // The public leg is an optimization. A transient failure must
-                // not abort a publish before the authenticated S3 client —
-                // which retries with a three-minute backoff — gets a chance.
-                eprintln!(
-                    "rig: public catalog read failed ({error}); falling back to authenticated S3"
-                );
-                Ok(None)
-            }
-        }
-    }
-
-    fn read_key(&self, key: &str) -> Result<Option<String>, RigError> {
-        match block_on(self.client.get(key))? {
-            Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-            None => Ok(None),
-        }
-    }
-}
-
-/// Load the repo catalog, preferring anonymous HTTPS over S3.
-pub fn load_catalog(repo: &str, fetch: &dyn CatalogFetch) -> Result<RepoCatalog, RigError> {
-    if let Some(raw) = fetch.fetch_public(repo)?.filter(|raw| !raw.is_empty()) {
-        return rig_core::registry::catalog::parse_catalog(repo, &raw);
-    }
-    match fetch
-        .read_key(&catalog_key(repo))?
-        .filter(|raw| !raw.is_empty())
-    {
-        Some(raw) => rig_core::registry::catalog::parse_catalog(repo, &raw),
-        None => Ok(rig_core::registry::catalog::empty_catalog(repo)),
-    }
+    Ok(PublishPlan {
+        repo: first.repo.clone(),
+        images: references
+            .iter()
+            .map(|image| (image.kind, image.name.clone()))
+            .collect(),
+        tags: normalize_publish_tags(if tags.is_empty() {
+            std::slice::from_ref(&first.tag)
+        } else {
+            tags
+        }),
+        probe: TagProbe::Each,
+        system,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -302,6 +265,23 @@ pub fn same_published_store(
         return existing.materialize_store_path.as_deref().unwrap_or("") == materialize;
     }
     true
+}
+
+/// True when the remote card already has this layer: the same source and, for a
+/// layer with packages, the same closure. The closure alone says nothing about
+/// a skill, an `AGENTS.md` line, a model or an egress rule. A card without a
+/// source predates source archives: republish it.
+fn same_published_layer(
+    remote: &ArtifactCard,
+    store_path: &str,
+    nar_hash: &str,
+    system: NixSystem,
+) -> bool {
+    remote
+        .flake
+        .as_ref()
+        .is_some_and(|flake| flake.nar_hash == nar_hash)
+        && same_published_store(Some(remote), store_path, system, None)
 }
 
 fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {
@@ -392,14 +372,14 @@ fn refresh_unchanged(
     client: &S3Client,
     reference: &ImageRef,
     card: &ArtifactCard,
-    catalog: &RepoCatalog,
+    entry: Option<&RepoCatalogEntry>,
     synced: &SyncedCache,
 ) -> Result<(), RigError> {
     if !synced.first_refresh(&object_prefix(reference)) {
         return Ok(());
     }
     refresh_card_page(client, reference, card)?;
-    let Some(linked) = linked_tag(catalog, reference) else {
+    let Some(linked) = entry.and_then(|entry| linked_tag(entry, reference)) else {
         return Ok(());
     };
     let page = object_prefix(&linked);
@@ -419,14 +399,12 @@ fn refresh_unchanged(
 }
 
 /// The ref the repo home links for this image, when it is another tag.
-fn linked_tag(catalog: &RepoCatalog, reference: &ImageRef) -> Option<ImageRef> {
-    catalog_entry(catalog, reference.kind, &reference.name)
-        .filter(|entry| entry.latest != reference.tag)
-        .map(|entry| ImageRef {
-            tag: entry.latest.clone(),
-            digest: None,
-            ..reference.clone()
-        })
+fn linked_tag(entry: &RepoCatalogEntry, reference: &ImageRef) -> Option<ImageRef> {
+    (entry.latest != reference.tag).then(|| ImageRef {
+        tag: entry.latest.clone(),
+        digest: None,
+        ..reference.clone()
+    })
 }
 
 /// The tag's object prefix, then one per distinct digest in the card.
@@ -443,36 +421,6 @@ pub(crate) fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<St
         }
     }
     prefixes
-}
-
-/// Write `catalog.json`, `index.html`, and the repo avatar.
-pub fn write_repo_home(
-    client: &S3Client,
-    root: &Path,
-    catalog: &RepoCatalog,
-) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(catalog)
-        .map_err(|e| RigError::new(format!("cannot encode catalog.json: {e}")))?;
-    put_text(
-        client,
-        &catalog_key(&catalog.repo),
-        &json,
-        "application/json",
-    )?;
-    put_text(
-        client,
-        &repo_index_key(&catalog.repo),
-        &render_repo_home(catalog),
-        "text/html; charset=utf-8",
-    )?;
-    let avatar = avatar_file(root, "repo");
-    let split = split_s3_repo(&catalog.repo);
-    let key = if split.bucket_prefix.is_empty() {
-        "avatar.png".to_string()
-    } else {
-        format!("{}/avatar.png", split.bucket_prefix)
-    };
-    block_on(client.put(&key, &avatar.bytes, avatar.content_type))
 }
 
 // ---------------------------------------------------------------------------
@@ -567,21 +515,163 @@ pub fn push_layer(
 // Publish flow
 // ---------------------------------------------------------------------------
 
-/// Options for [`publish_image`].
-#[derive(Debug, Clone, Default)]
-pub struct PublishOpts {
-    /// Tags to write on change; default: the image ref's tag.
-    pub tags: Option<Vec<String>>,
+/// Which tags' cards decide that an image is already published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagProbe {
+    /// Each tag on its own: a tag whose card already carries this store path is
+    /// left alone, every other one is written. A publish by name uses this, so
+    /// every tag it was asked for exists afterwards.
+    Each,
+    /// The first tag decides for all of them. `--all` uses this, so a commit tag
+    /// is written only for the images that commit changed.
+    Primary,
+}
+
+/// The images one command publishes, all to one repository and under the same
+/// tags.
+#[derive(Debug, Clone)]
+pub struct PublishPlan {
+    pub repo: String,
+    pub images: Vec<(ImageKind, String)>,
+    pub tags: Vec<String>,
+    pub probe: TagProbe,
     /// Target Nix system; default: this host.
     pub system: Option<NixSystem>,
 }
 
+impl PublishPlan {
+    fn reference(&self, kind: ImageKind, name: &str, tag: &str) -> ImageRef {
+        ImageRef {
+            repo: self.repo.clone(),
+            kind,
+            name: name.to_string(),
+            tag: tag.to_string(),
+            digest: None,
+        }
+    }
+
+    /// The images of one kind, each once.
+    fn names(&self, kind: ImageKind) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for (image_kind, name) in &self.images {
+            if *image_kind == kind && !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        names
+    }
+}
+
+/// How one image of a [`PublishPlan`] ended.
+#[derive(Debug)]
+pub struct PublishOutcome {
+    /// The image under the plan's first tag.
+    pub image: String,
+    pub result: Result<PublishResult, RigError>,
+}
+
+/// What every image of one run shares.
+struct PublishRun<'a> {
+    root: &'a Path,
+    client: &'a S3Client,
+    plan: &'a PublishPlan,
+    system: NixSystem,
+    store: CatalogStore<'a>,
+    nix_catalog: Catalog,
+    /// Out path of every package attr this run publishes.
+    built: BTreeMap<String, Result<String, rig_nix::Error>>,
+    synced: SyncedCache,
+}
+
 struct PublishedLayer {
-    reference: ImageRef,
+    name: String,
     store_path: String,
     uploaded: u64,
-    card: ArtifactCard,
-    unchanged: bool,
+    size_bytes: u64,
+}
+
+/// The tags one image is written under, and what was there before.
+struct TagPlan {
+    write: Vec<String>,
+    /// Tags already carrying this image, with the card they carry.
+    unchanged: Vec<(String, ArtifactCard)>,
+    /// The card each written tag had, for the systems it carries over.
+    previous: HashMap<String, ArtifactCard>,
+}
+
+/// Decide which tags to write. `read` returns the card a tag has now.
+fn plan_tags(
+    tags: &[String],
+    probe: TagProbe,
+    read: impl Fn(&str) -> Result<Option<ArtifactCard>, RigError>,
+    is_same: impl Fn(&ArtifactCard) -> bool,
+) -> Result<TagPlan, RigError> {
+    let mut plan = TagPlan {
+        write: Vec::new(),
+        unchanged: Vec::new(),
+        previous: HashMap::new(),
+    };
+    match probe {
+        TagProbe::Each => {
+            for tag in tags {
+                match read(tag)? {
+                    Some(card) if is_same(&card) => plan.unchanged.push((tag.clone(), card)),
+                    card => {
+                        plan.write.push(tag.clone());
+                        if let Some(card) = card {
+                            plan.previous.insert(tag.clone(), card);
+                        }
+                    }
+                }
+            }
+        }
+        TagProbe::Primary => {
+            let primary = tags.first().expect("normalized tags are not empty");
+            match read(primary)? {
+                Some(card) if is_same(&card) => plan.unchanged.push((primary.clone(), card)),
+                card => {
+                    plan.write = tags.to_vec();
+                    if let Some(card) = card {
+                        for tag in tags {
+                            plan.previous.insert(tag.clone(), card.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// Images published at once. The slow parts are uploads and card writes, so
+/// this bounds open connections and NAR compression, not evaluation.
+const PUBLISH_WORKERS: usize = 8;
+
+/// Run `f` over `items` on at most [`PUBLISH_WORKERS`] threads, keeping order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..PUBLISH_WORKERS.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return results;
+                        };
+                        results.push((index, f(item)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("publish thread panicked"))
+            .collect()
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// The `versions` list a card carries: every tag this publish writes first (in
@@ -616,195 +706,395 @@ fn next_card_versions(
 fn published_layer_size(sizes: &CardPullSizes, published: &PublishedLayer) -> u64 {
     sizes
         .size_by_name
-        .get(&published.reference.name)
+        .get(&published.name)
         .copied()
-        .unwrap_or(published.card.size_bytes)
+        .unwrap_or(published.size_bytes)
 }
 
-/// What an agent publish uploaded, and which layers it names.
-struct PublishTotals {
-    uploaded: u64,
-    layers_published: Vec<String>,
+fn layer_attr(name: &str) -> String {
+    format!("layers-{name}-root")
 }
 
-/// Byte total and names of the layers this publish uploaded. A layer whose NARs
-/// were all already in the cache contributes its `0` to the total and stays out
-/// of the names. `publish_image`'s single-layer path is deliberately different:
-/// it names the layer it was asked to publish whether or not that layer
-/// uploaded anything.
-fn publish_totals(layer_results: &[PublishedLayer]) -> PublishTotals {
-    let uploaded: u64 = layer_results
-        .iter()
-        .map(|published| published.uploaded)
-        .sum();
-    let layers_published = layer_results
+fn agent_root_attr(name: &str) -> String {
+    format!("agents-{name}-root")
+}
+
+fn agent_home_attr(name: &str) -> String {
+    format!("agents-{name}")
+}
+
+impl PublishRun<'_> {
+    fn built_path(&self, attr: &str) -> Result<String, RigError> {
+        match self.built.get(attr) {
+            Some(Ok(path)) => Ok(path.clone()),
+            Some(Err(err)) => Err(RigError::new(err.to_string())),
+            None => Err(RigError::new(format!("{attr} was not built"))),
+        }
+    }
+
+    /// Say which tags stay as they are, and refresh their pages. The page the
+    /// home links to is refreshed too, unless this run moves the home's link.
+    fn keep_unchanged(
+        &self,
+        kind: ImageKind,
+        name: &str,
+        store_path: &str,
+        tags: &TagPlan,
+    ) -> Result<(), RigError> {
+        let shown = if store_path.is_empty() {
+            "no storePath"
+        } else {
+            store_path
+        };
+        let whole = tags.write.is_empty();
+        if whole {
+            log(&format!("{} {name}: unchanged ({shown})", kind.as_str()));
+        }
+        let entry = if whole {
+            self.store.entry(kind, name)?
+        } else {
+            None
+        };
+        for (tag, card) in &tags.unchanged {
+            if !whole {
+                log(&format!(
+                    "{} {name}:{tag}: unchanged ({shown})",
+                    kind.as_str()
+                ));
+            }
+            let reference = self.plan.reference(kind, name, tag);
+            refresh_unchanged(self.client, &reference, card, entry.as_ref(), &self.synced)?;
+        }
+        Ok(())
+    }
+
+    /// The closures the read cards name are in the remote cache already. What a
+    /// new image shares with them is not probed again.
+    fn trust_published(&self, tags: &TagPlan) {
+        let cards = tags.unchanged.iter().map(|(_, card)| card);
+        for card in cards.chain(tags.previous.values()) {
+            let Some(closure) = try_closure_for_system(card, self.system) else {
+                continue;
+            };
+            let paths = [closure.store_path, closure.materialize_store_path];
+            for path in paths.into_iter().flatten() {
+                self.synced.trust(&path);
+            }
+        }
+    }
+
+    fn versions(&self, kind: ImageKind, name: &str) -> Result<Vec<CardVersion>, RigError> {
+        Ok(self
+            .store
+            .entry(kind, name)?
+            .map(|entry| entry.versions)
+            .unwrap_or_default())
+    }
+
+    fn publish_layer(&self, name: &str) -> Result<PublishedLayer, RigError> {
+        let layer = self
+            .nix_catalog
+            .layers
+            .get(name)
+            .ok_or_else(|| layer_missing(name))?;
+        let repo = self.plan.repo.as_str();
+        let store_path = if layer.packages.is_empty() {
+            String::new()
+        } else {
+            self.built_path(&layer_attr(name))?
+        };
+        let source = LayerSource::resolve(self.root, layer)?;
+
+        let tags = plan_tags(
+            &self.plan.tags,
+            self.plan.probe,
+            |tag| {
+                read_remote_card(
+                    self.client,
+                    &self.plan.reference(ImageKind::Layer, name, tag),
+                )
+            },
+            |card| same_published_layer(card, &store_path, &source.nar_hash, self.system),
+        )?;
+        self.trust_published(&tags);
+        self.keep_unchanged(ImageKind::Layer, name, &store_path, &tags)?;
+        if tags.write.is_empty() {
+            let size_bytes = tags
+                .unchanged
+                .first()
+                .map_or(0, |(_, card)| card.size_bytes);
+            return Ok(PublishedLayer {
+                name: name.to_string(),
+                store_path,
+                uploaded: 0,
+                size_bytes,
+            });
+        }
+
+        let archive = source.archive()?;
+        let mut size_bytes = 0u64;
+        let mut uploaded = 0u64;
+        let mut digest = None;
+        if !store_path.is_empty() {
+            uploaded = push_paths_to_cache(
+                self.client,
+                repo,
+                std::slice::from_ref(&store_path),
+                &self.synced,
+            )?;
+            size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
+            digest = Some(image_digest(
+                ImageKind::Layer,
+                name,
+                self.system,
+                &store_path,
+                None,
+            )?);
+        }
+
+        // One decision for the whole artifact: the file name the card promises and
+        // the bytes written under each tag come from this.
+        let avatar = avatar_file(self.root, name);
+        let versions = next_card_versions(
+            &tags.write,
+            self.versions(ImageKind::Layer, name)?,
+            size_bytes,
+        );
+        let mut last: Option<ArtifactCard> = None;
+        for tag in &tags.write {
+            let tag_ref = self.plan.reference(ImageKind::Layer, name, tag);
+            let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
+            let built = build_layer_card(LayerCardOptions {
+                root: self.root,
+                repo,
+                layer,
+                tag,
+                nar_hash: None,
+                store_path: (!store_path.is_empty()).then_some(store_path.as_str()),
+                cache_url: &cache_url(repo),
+                size_bytes,
+                versions: versions.clone(),
+                flake: Some(CardFlake {
+                    url: public_object_url(repo, &archive_key),
+                    nar_hash: source.nar_hash.clone(),
+                }),
+            });
+            let stamped = stamp_published_card(
+                built,
+                self.system,
+                layer_closure(&store_path, size_bytes, digest.clone()),
+                tags.previous.get(tag),
+            );
+            log(&format!("layer {name}: writing card :{tag}"));
+            block_on(
+                self.client
+                    .put(&archive_key, &archive.bytes, "application/gzip"),
+            )?;
+            write_card_objects(self.client, &tag_ref, &stamped, &avatar)?;
+            last = Some(stamped);
+        }
+        let card = last.expect("at least one tag");
+        self.store.put(&catalog_entry_from_card(&card))?;
+        Ok(PublishedLayer {
+            name: name.to_string(),
+            store_path,
+            uploaded,
+            size_bytes: card.size_bytes,
+        })
+    }
+
+    fn publish_agent(
+        &self,
+        name: &str,
+        layers: &BTreeMap<String, Result<PublishedLayer, RigError>>,
+    ) -> Result<PublishResult, RigError> {
+        let agent = self
+            .nix_catalog
+            .agents
+            .get(name)
+            .ok_or_else(|| agent_missing(name))?;
+        let layers: Vec<&PublishedLayer> = composed_layers(agent)
+            .into_iter()
+            .map(|layer| match layers.get(layer) {
+                Some(Ok(published)) => Ok(published),
+                Some(Err(err)) => Err(RigError::new(format!("layer '{layer}': {err}"))),
+                None => Err(layer_missing(layer).into()),
+            })
+            .collect::<Result<_, RigError>>()?;
+        let repo = self.plan.repo.as_str();
+        let store_path = self.built_path(&agent_root_attr(name))?;
+        let materialize_path = self.built_path(&agent_home_attr(name))?;
+
+        let tags = plan_tags(
+            &self.plan.tags,
+            self.plan.probe,
+            |tag| {
+                read_remote_card(
+                    self.client,
+                    &self.plan.reference(ImageKind::Agent, name, tag),
+                )
+            },
+            |card| {
+                same_published_store(
+                    Some(card),
+                    &store_path,
+                    self.system,
+                    Some(&materialize_path),
+                )
+            },
+        )?;
+        self.trust_published(&tags);
+        self.keep_unchanged(ImageKind::Agent, name, &store_path, &tags)?;
+        let layers_uploaded: u64 = layers.iter().map(|published| published.uploaded).sum();
+        if tags.write.is_empty() {
+            return Ok(self.result(ImageKind::Agent, name, store_path, layers_uploaded, &layers));
+        }
+
+        let push = |path: &String| {
+            push_paths_to_cache(self.client, repo, std::slice::from_ref(path), &self.synced)
+        };
+        let uploaded = layers_uploaded + push(&store_path)? + push(&materialize_path)?;
+        let units = agent_publish_pull_units(
+            &layers
+                .iter()
+                .filter(|published| !published.store_path.is_empty())
+                .map(|published| (published.name.clone(), published.store_path.clone()))
+                .collect::<Vec<_>>(),
+            &store_path,
+            &materialize_path,
+        );
+        let sizes = card_pull_sizes(&default_cache_dir(), &units);
+        let digest = image_digest(
+            ImageKind::Agent,
+            name,
+            self.system,
+            &store_path,
+            Some(&materialize_path),
+        )?;
+
+        let avatar = avatar_file(self.root, name);
+        let versions = next_card_versions(
+            &tags.write,
+            self.versions(ImageKind::Agent, name)?,
+            sizes.size_bytes,
+        );
+        let mut last: Option<ArtifactCard> = None;
+        for tag in &tags.write {
+            let layer_refs = layers
+                .iter()
+                .map(|published| {
+                    layer_ref(
+                        repo,
+                        &published.name,
+                        tag,
+                        &published.store_path,
+                        Some(published_layer_size(&sizes, published)),
+                    )
+                })
+                .collect();
+            let built = build_agent_card(AgentCardOptions {
+                root: self.root,
+                repo,
+                agent,
+                catalog: &self.nix_catalog,
+                tag,
+                nar_hash: None,
+                store_path: store_path.as_str(),
+                materialize_store_path: Some(materialize_path.as_str()),
+                cache_url: &cache_url(repo),
+                size_bytes: sizes.size_bytes,
+                home_size_bytes: Some(sizes.home_size_bytes),
+                layer_refs,
+                versions: versions.clone(),
+            });
+            let closure = CardSystemClosure {
+                digest: Some(digest.clone()),
+                store_path: Some(store_path.clone()),
+                materialize_store_path: Some(materialize_path.clone()),
+                size_bytes: Some(sizes.size_bytes),
+                home_size_bytes: Some(sizes.home_size_bytes),
+                layers: Some(
+                    layers
+                        .iter()
+                        .filter(|published| !published.store_path.is_empty())
+                        .map(|published| {
+                            (
+                                published.name.clone(),
+                                CardSystemLayer {
+                                    store_path: Some(published.store_path.clone()),
+                                    size_bytes: Some(published_layer_size(&sizes, published)),
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+            };
+            let stamped = stamp_published_card(built, self.system, closure, tags.previous.get(tag));
+            log(&format!("agent {name}: writing card :{tag}"));
+            let tag_ref = self.plan.reference(ImageKind::Agent, name, tag);
+            write_card_objects(self.client, &tag_ref, &stamped, &avatar)?;
+            last = Some(stamped);
+        }
+        self.store
+            .put(&catalog_entry_from_card(&last.expect("at least one tag")))?;
+        Ok(self.result(ImageKind::Agent, name, store_path, uploaded, &layers))
+    }
+
+    /// The report for one image. An agent names the layers this run uploaded
+    /// something for; a layer published by name always names itself.
+    fn result(
+        &self,
+        kind: ImageKind,
+        name: &str,
+        store_path: String,
+        uploaded: u64,
+        layers: &[&PublishedLayer],
+    ) -> PublishResult {
+        let reference = self
+            .plan
+            .reference(kind, name, primary_tag(&self.plan.tags));
+        let layers_published = match kind {
+            ImageKind::Layer => vec![name.to_string()],
+            ImageKind::Agent => uploaded_layers(layers),
+        };
+        PublishResult {
+            image: format_image_ref(&reference),
+            website: website_url(&reference),
+            store_path,
+            cache_url: cache_url(&self.plan.repo),
+            uploaded,
+            layers_published,
+        }
+    }
+}
+
+/// Names of the layers this run uploaded something for. A layer whose NARs were
+/// all in the cache already stays out.
+fn uploaded_layers(layers: &[&PublishedLayer]) -> Vec<String> {
+    layers
         .iter()
         .filter(|published| published.uploaded > 0)
-        .map(|published| published.reference.name.clone())
-        .collect();
-    PublishTotals {
-        uploaded,
-        layers_published,
-    }
+        .map(|published| published.name.clone())
+        .collect()
 }
 
-fn catalog_entry<'a>(
-    catalog: &'a RepoCatalog,
-    kind: ImageKind,
-    name: &str,
-) -> Option<&'a RepoCatalogEntry> {
-    let list = if kind == ImageKind::Agent {
-        &catalog.agents
-    } else {
-        &catalog.layers
-    };
-    list.iter().find(|entry| entry.name == name)
+/// The tag a publish is reported under: `latest` when it is one of them.
+fn primary_tag(tags: &[String]) -> &str {
+    tags.iter()
+        .find(|tag| *tag == "latest")
+        .or(tags.first())
+        .map_or("latest", String::as_str)
 }
 
-fn versions_for(catalog: &RepoCatalog, kind: ImageKind, name: &str) -> Vec<CardVersion> {
-    catalog_entry(catalog, kind, name)
-        .map(|entry| entry.versions.clone())
-        .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn publish_layer_image(
-    root: &Path,
-    client: &S3Client,
-    repo: &str,
-    name: &str,
-    tag: &str,
-    tags: &[String],
-    catalog: &RepoCatalog,
-    system: NixSystem,
-    synced: &SyncedCache,
-) -> Result<PublishedLayer, RigError> {
-    log(&format!("layer {name}: evaluating"));
-    let layer = eval_layer(root, name)?;
-    let substituter = cache_url(repo);
-    let reference = ImageRef {
-        repo: repo.to_string(),
-        kind: ImageKind::Layer,
-        name: name.to_string(),
-        tag: tag.to_string(),
-        digest: None,
-    };
-    let versions = versions_for(catalog, ImageKind::Layer, name);
-
-    let mut store_path = String::new();
-    let mut size_bytes = 0u64;
-    let mut uploaded = 0u64;
-    if !layer.packages.is_empty() {
-        store_path = build_out_path(
-            root,
-            &flake_installable(
-                root.to_string_lossy().as_ref(),
-                &format!("layers-{name}-root"),
-                system,
-            ),
-        )?;
+/// The layers an agent composes, each once, in compose order.
+fn composed_layers(agent: &AgentMeta) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in &agent.compose {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
     }
-
-    let remote_prev = read_remote_card(client, &reference)?;
-    if same_published_store(remote_prev.as_ref(), &store_path, system, None)
-        && remote_prev
-            .as_ref()
-            .and_then(|card| card.flake.as_ref())
-            .is_some()
-    {
-        log(&format!(
-            "layer {name}: unchanged ({})",
-            if store_path.is_empty() {
-                "no storePath"
-            } else {
-                store_path.as_str()
-            }
-        ));
-        let card = remote_prev.expect("checked is_some");
-        refresh_unchanged(client, &reference, &card, catalog, synced)?;
-        return Ok(PublishedLayer {
-            reference: reference.clone(),
-            store_path,
-            uploaded: 0,
-            card,
-            unchanged: true,
-        });
-    }
-
-    let archive = archive_resolved_layer(root, &layer)?;
-
-    let mut digest = None;
-    if !layer.packages.is_empty() {
-        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path), synced)?;
-        size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
-        digest = Some(image_digest(
-            ImageKind::Layer,
-            name,
-            system,
-            &store_path,
-            None,
-        )?);
-    }
-
-    // One decision for the whole artifact: the file name the card promises and
-    // the bytes written under each tag come from this.
-    let avatar = avatar_file(root, name);
-
-    let next_versions = next_card_versions(tags, versions, size_bytes);
-    let mut card: Option<ArtifactCard> = None;
-    for tag in tags.iter() {
-        let tag_ref = ImageRef {
-            tag: tag.clone(),
-            digest: None,
-            ..reference.clone()
-        };
-        let flake_url = public_object_url(
-            repo,
-            &format!("{}/{}", object_prefix(&tag_ref), archive.file_name),
-        );
-        let built = build_layer_card(LayerCardOptions {
-            root,
-            repo,
-            layer: &layer,
-            tag,
-            nar_hash: None,
-            store_path: (!store_path.is_empty()).then_some(store_path.as_str()),
-            cache_url: &substituter,
-            size_bytes,
-            versions: next_versions.clone(),
-            flake: Some(CardFlake {
-                url: flake_url,
-                nar_hash: archive.nar_hash.clone(),
-            }),
-        });
-        let stamped = stamp_published_card(
-            built,
-            system,
-            layer_closure(&store_path, size_bytes, digest.clone()),
-            remote_prev.as_ref(),
-        );
-        log(&format!("layer {name}: writing card :{tag}"));
-        let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
-        block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
-        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
-        card = Some(stamped);
-    }
-    let card = card.expect("at least one tag");
-    let first_tag = tags
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "latest".to_string());
-    Ok(PublishedLayer {
-        reference: ImageRef {
-            tag: first_tag,
-            digest: None,
-            ..reference
-        },
-        store_path,
-        uploaded,
-        card,
-        unchanged: false,
-    })
+    names
 }
 
 /// Encode the image for `roots` and return its manifest digest. Layers are
@@ -842,336 +1132,127 @@ fn layer_closure(store_path: &str, size_bytes: u64, digest: Option<String>) -> C
     }
 }
 
-/// Publish one image (parsed from `image`) to its repository.
+/// Publish every image of `plan`: the layers first (named ones and those the
+/// agents compose, each once), then the agents, several at a time.
 ///
-/// `synced` is shared by every image one command publishes, so a path an image
-/// already uploaded is not probed again by the next.
-pub fn publish_image(
+/// The workspace is evaluated once and everything is built together. One image
+/// that fails does not stop the others; its outcome carries the error. The
+/// error return is for what no image can do without: the evaluation, the
+/// credentials, the catalog.
+///
+/// `on_published` gets the outcomes before the catalog is written.
+pub fn publish_images(
     root: &Path,
-    image: &str,
-    opts: PublishOpts,
-    synced: &SyncedCache,
-) -> Result<PublishResult, RigError> {
-    let reference = parse_image_ref(image, None, ImageKind::Agent)?;
-    let system = match opts.system {
+    plan: &PublishPlan,
+    on_published: impl FnOnce(&[PublishOutcome]),
+) -> Result<Vec<PublishOutcome>, RigError> {
+    let system = match plan.system {
         Some(system) => system,
         None => host_nix_system()?,
     };
-    log(&format!("push {}", format_image_ref(&reference)));
     log("loading S3 credentials");
-    let creds = load_s3_credentials(root)?;
-    let client = S3Client::for_repo(&reference.repo, creds)?;
-    publish_image_with_client(root, &reference, &client, opts, system, synced)
-}
+    let client = S3Client::for_repo(&plan.repo, load_s3_credentials(root)?)?;
 
-fn publish_image_with_client(
-    root: &Path,
-    reference: &ImageRef,
-    client: &S3Client,
-    opts: PublishOpts,
-    system: NixSystem,
-    synced: &SyncedCache,
-) -> Result<PublishResult, RigError> {
-    let tags_to_write = normalize_publish_tags(
-        opts.tags
-            .as_deref()
-            .unwrap_or(std::slice::from_ref(&reference.tag)),
-    );
-    log(&format!("loading catalog from {}", reference.repo));
-    let mut catalog = load_catalog(&reference.repo, &S3CatalogFetch { client })?;
-    let substituter = cache_url(&reference.repo);
-
-    if reference.kind == ImageKind::Layer {
-        let published = publish_layer_image(
-            root,
-            client,
-            &reference.repo,
-            &reference.name,
-            &reference.tag,
-            &tags_to_write,
-            &catalog,
-            system,
-            synced,
-        )?;
-        // An unchanged image still rewrites the home page, so it follows the
-        // current renderer.
-        if !published.unchanged {
-            upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
-        }
-        log("writing catalog");
-        write_repo_home(client, root, &catalog)?;
-        return Ok(PublishResult {
-            image: format_image_ref(&published.reference),
-            website: website_url(&published.reference),
-            store_path: published.store_path,
-            cache_url: substituter,
-            uploaded: published.uploaded,
-            layers_published: vec![published.reference.name.clone()],
-        });
-    }
-
-    log(&format!("evaluating agent {}", reference.name));
+    let agents: Vec<&str> = plan.names(ImageKind::Agent);
+    let named_layers: Vec<&str> = plan.names(ImageKind::Layer);
+    log(&format!(
+        "evaluating {} agents and {} layers",
+        agents.len(),
+        named_layers.len()
+    ));
     let nix_catalog = eval_catalog(root)?;
-    let agent = eval_agent(root, &reference.name)?;
-    let mut layer_names: Vec<String> = Vec::new();
-    for name in &agent.compose {
-        if !layer_names.contains(name) {
-            layer_names.push(name.clone());
-        }
-    }
-
-    // One thread per layer; join in compose order so `layersPublished` and the
-    // catalog upsert order stay deterministic. The catalog is read-only while
-    // the threads run and is updated sequentially afterwards.
-    let catalog_ref = &catalog;
-    let tags_ref = &tags_to_write;
-    let layer_results: Vec<PublishedLayer> = std::thread::scope(|scope| {
-        let handles: Vec<_> = layer_names
-            .iter()
-            .map(|name| {
-                scope.spawn(move || {
-                    publish_layer_image(
-                        root,
-                        client,
-                        &reference.repo,
-                        name,
-                        &reference.tag,
-                        tags_ref,
-                        catalog_ref,
-                        system,
-                        synced,
-                    )
-                })
-            })
-            .collect();
-        let mut results: Vec<PublishedLayer> = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let published = handle.join().expect("layer publish thread panicked")?;
-            results.push(published);
-        }
-        Ok::<Vec<PublishedLayer>, RigError>(results)
-    })?;
-    for published in layer_results
+    let mut layers = named_layers;
+    for agent in agents
         .iter()
-        .filter(|published| !published.unchanged)
+        .filter_map(|name| nix_catalog.agents.get(*name))
     {
-        upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
-    }
-
-    // Root and materialize are independent flake outputs: build both at once.
-    let (store_path, materialize_path) = std::thread::scope(|scope| {
-        let root_handle = scope.spawn(move || {
-            build_out_path(
-                root,
-                &flake_installable(
-                    root.to_string_lossy().as_ref(),
-                    &format!("agents-{}-root", reference.name),
-                    system,
-                ),
-            )
-        });
-        let home_handle = scope.spawn(move || {
-            build_out_path(
-                root,
-                &flake_installable(
-                    root.to_string_lossy().as_ref(),
-                    &format!("agents-{}", reference.name),
-                    system,
-                ),
-            )
-        });
-        let store_path = root_handle
-            .join()
-            .expect("agent root build thread panicked")?;
-        let materialize_path = home_handle
-            .join()
-            .expect("agent materialize build thread panicked")?;
-        Ok::<(String, String), RigError>((store_path, materialize_path))
-    })?;
-
-    let remote_prev = read_remote_card(client, reference)?;
-    if same_published_store(
-        remote_prev.as_ref(),
-        &store_path,
-        system,
-        Some(&materialize_path),
-    ) {
-        log(&format!(
-            "agent {}: unchanged ({store_path})",
-            reference.name
-        ));
-        if let Some(card) = remote_prev.as_ref() {
-            refresh_unchanged(client, reference, card, &catalog, synced)?;
+        for layer in composed_layers(agent) {
+            if !layers.contains(&layer) {
+                layers.push(layer);
+            }
         }
-        let totals = publish_totals(&layer_results);
-        log("writing catalog");
-        write_repo_home(client, root, &catalog)?;
-        return Ok(PublishResult {
-            image: format_image_ref(reference),
-            website: website_url(reference),
-            store_path,
-            cache_url: substituter,
-            uploaded: totals.uploaded,
-            layers_published: totals.layers_published,
-        });
     }
+    let layers: Vec<String> = layers.into_iter().map(str::to_string).collect();
 
-    let root_push = push_paths_to_cache(
-        client,
-        &reference.repo,
-        std::slice::from_ref(&store_path),
-        synced,
-    )?;
-    let home_push = push_paths_to_cache(
-        client,
-        &reference.repo,
-        std::slice::from_ref(&materialize_path),
-        synced,
-    )?;
+    let mut attrs: Vec<String> = layers
+        .iter()
+        .filter(|name| {
+            nix_catalog
+                .layers
+                .get(*name)
+                .is_some_and(|layer| !layer.packages.is_empty())
+        })
+        .map(|name| layer_attr(name))
+        .collect();
+    for name in &agents {
+        if nix_catalog.agents.contains_key(*name) {
+            attrs.push(agent_root_attr(name));
+            attrs.push(agent_home_attr(name));
+        }
+    }
+    log(&format!("building {} packages", attrs.len()));
+    let built = build_out_paths(root, &attrs, system)?;
 
-    let cache_dir = default_cache_dir();
-    let units = agent_publish_pull_units(
-        &layer_results
-            .iter()
-            .filter(|published| !published.store_path.is_empty())
-            .map(|published| {
-                (
-                    published.reference.name.clone(),
-                    published.store_path.clone(),
-                )
-            })
-            .collect::<Vec<_>>(),
-        &store_path,
-        &materialize_path,
-    );
-    let sizes = card_pull_sizes(&cache_dir, &units);
-    let digest = image_digest(
-        ImageKind::Agent,
-        &reference.name,
+    let run = PublishRun {
+        root,
+        client: &client,
+        plan,
         system,
-        &store_path,
-        Some(&materialize_path),
-    )?;
-    let size_bytes = sizes.size_bytes;
-    let home_size_bytes = sizes.home_size_bytes;
-
-    let totals = publish_totals(&layer_results);
-    let uploaded = totals.uploaded + root_push + home_push;
-
-    let avatar = avatar_file(root, &reference.name);
-    let next_versions = next_card_versions(
-        &tags_to_write,
-        versions_for(&catalog, ImageKind::Agent, &reference.name),
-        size_bytes,
-    );
-    let primary_tag = if tags_to_write.iter().any(|tag| tag == "latest") {
-        "latest".to_string()
-    } else {
-        tags_to_write
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "latest".to_string())
+        store: CatalogStore::new(&client, &plan.repo),
+        nix_catalog,
+        built,
+        synced: SyncedCache::default(),
     };
+    let published: BTreeMap<String, Result<PublishedLayer, RigError>> = layers
+        .iter()
+        .cloned()
+        .zip(in_parallel(&layers, |name| run.publish_layer(name)))
+        .collect();
+    let agent_results = in_parallel(&agents, |name| run.publish_agent(name, &published));
+    let mut agent_results = agents.iter().zip(agent_results).collect::<HashMap<_, _>>();
 
-    let mut card: Option<ArtifactCard> = None;
-    for tag in tags_to_write.iter() {
-        let layer_refs = layer_results
-            .iter()
-            .map(|published| {
-                layer_ref(
-                    &reference.repo,
-                    &published.reference.name,
-                    tag,
-                    &published.store_path,
-                    Some(published_layer_size(&sizes, published)),
-                )
-            })
-            .collect();
-        let built = build_agent_card(AgentCardOptions {
-            root,
-            repo: &reference.repo,
-            agent: &agent,
-            catalog: &nix_catalog,
-            tag,
-            nar_hash: None,
-            store_path: store_path.as_str(),
-            materialize_store_path: Some(materialize_path.as_str()),
-            cache_url: &substituter,
-            size_bytes,
-            home_size_bytes: Some(home_size_bytes),
-            layer_refs,
-            versions: next_versions.clone(),
-        });
-        let layers_map: std::collections::BTreeMap<String, CardSystemLayer> = layer_results
-            .iter()
-            .filter(|published| !published.store_path.is_empty())
-            .map(|published| {
-                (
-                    published.reference.name.clone(),
-                    CardSystemLayer {
-                        store_path: Some(published.store_path.clone()),
-                        size_bytes: Some(published_layer_size(&sizes, published)),
-                    },
-                )
-            })
-            .collect();
-        let closure = CardSystemClosure {
-            digest: Some(digest.clone()),
-            store_path: Some(store_path.clone()),
-            materialize_store_path: Some(materialize_path.clone()),
-            size_bytes: Some(size_bytes),
-            home_size_bytes: Some(home_size_bytes),
-            layers: Some(layers_map),
-        };
-        let stamped = stamp_published_card(built, system, closure, remote_prev.as_ref());
-        log(&format!("writing card :{tag}"));
-        let tag_ref = ImageRef {
-            tag: tag.clone(),
-            digest: None,
-            ..reference.clone()
-        };
-        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
-        card = Some(stamped);
-    }
-    let card = card.expect("at least one tag");
-    upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&card));
+    let outcomes: Vec<PublishOutcome> = plan
+        .images
+        .iter()
+        .map(|(kind, name)| PublishOutcome {
+            image: format_image_ref(&plan.reference(*kind, name, primary_tag(&plan.tags))),
+            result: match kind {
+                ImageKind::Agent => agent_results
+                    .remove(&name.as_str())
+                    .unwrap_or_else(|| Err(agent_missing(name).into())),
+                ImageKind::Layer => match &published[name] {
+                    Ok(layer) => Ok(run.result(
+                        ImageKind::Layer,
+                        name,
+                        layer.store_path.clone(),
+                        layer.uploaded,
+                        &[],
+                    )),
+                    Err(err) => Err(RigError::new(err.to_string())),
+                },
+            },
+        })
+        .collect();
+    on_published(&outcomes);
     log("writing catalog");
-    write_repo_home(client, root, &catalog)?;
-
-    Ok(PublishResult {
-        image: format_image_ref(&ImageRef {
-            tag: primary_tag.clone(),
-            digest: None,
-            ..reference.clone()
-        }),
-        website: website_url(&ImageRef {
-            tag: primary_tag,
-            digest: None,
-            ..reference.clone()
-        }),
-        store_path,
-        cache_url: substituter,
-        uploaded,
-        layers_published: totals.layers_published,
-    })
+    run.store.rebuild(root)?;
+    Ok(outcomes)
 }
 
-/// Publish every catalog layer then agent, writing every requested tag and
-/// treating the first as the primary ref.
+/// Every catalog layer and agent, under every requested tag; the first tag is
+/// the one that decides whether an image changed.
 ///
 /// Entries that opt out of catalog-wide publishing are skipped, and so is every
 /// agent that composes one: an agent root merges its composed layers' packages,
 /// so publishing such an agent would build the opted-out layer anyway.
 /// `rig publish <ref>` by name still works for any of them.
-pub fn publish_all(
+pub fn plan_publish_all(
     root: &Path,
     repo: &str,
     tags: &[String],
-    opts: PublishOpts,
-) -> Result<Vec<PublishResult>, RigError> {
-    let layers = list_layers(root)?;
-    let agents = list_agents(root)?;
-    let selection = bulk_publish_selection(&layers, &agents);
+    system: Option<NixSystem>,
+) -> Result<PublishPlan, RigError> {
+    let selection = bulk_publish_selection(&list_layers(root)?, &list_agents(root)?);
     for skipped in &selection.skipped {
         log(&format!(
             "skip {} {}: {}",
@@ -1180,26 +1261,23 @@ pub fn publish_all(
             skipped.reason
         ));
     }
-    let publish_tags = normalize_publish_tags(tags);
-    let primary = publish_tags
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "latest".to_string());
-    let images = catalog_publish_images(repo, &selection.layers, &selection.agents, &primary);
-    let mut results = Vec::new();
-    let synced = SyncedCache::default();
-    for image in images {
-        results.push(publish_image(
-            root,
-            &image,
-            PublishOpts {
-                tags: Some(publish_tags.clone()),
-                system: opts.system,
-            },
-            &synced,
-        )?);
-    }
-    Ok(results)
+    let layers = selection.layers.into_iter();
+    let agents = selection.agents.into_iter();
+    Ok(PublishPlan {
+        repo: parse_image_ref(
+            &format!("{}/layers/any:latest", repo.trim_end_matches('/')),
+            None,
+            ImageKind::Layer,
+        )?
+        .repo,
+        images: layers
+            .map(|name| (ImageKind::Layer, name))
+            .chain(agents.map(|name| (ImageKind::Agent, name)))
+            .collect(),
+        tags: normalize_publish_tags(tags),
+        probe: TagProbe::Primary,
+        system,
+    })
 }
 
 /// What a catalog-wide publish covers, and what it left out.
@@ -1398,14 +1476,9 @@ pub fn remove_repo_artifact(
     kind: ImageKind,
     name: &str,
     dry_run: bool,
-    mut catalog: RepoCatalog,
 ) -> Result<RemoveRepoResult, RigError> {
-    let list = if kind == ImageKind::Agent {
-        &catalog.agents
-    } else {
-        &catalog.layers
-    };
-    let entry = list.iter().find(|entry| entry.name == name).cloned();
+    let store = CatalogStore::new(client, repo);
+    let entry = store.entry(kind, name)?;
 
     let mut tags: BTreeSet<String> = BTreeSet::new();
     tags.insert("latest".to_string());
@@ -1462,15 +1535,9 @@ pub fn remove_repo_artifact(
     }
 
     let catalog_entry_removed = entry.is_some();
-    if entry.is_some() && !dry_run {
-        let list = if kind == ImageKind::Agent {
-            &mut catalog.agents
-        } else {
-            &mut catalog.layers
-        };
-        list.retain(|candidate| candidate.name != name);
-        catalog.updated_at = now_rfc3339_millis();
-        write_repo_home(client, root, &catalog)?;
+    if catalog_entry_removed && !dry_run {
+        store.remove(kind, name)?;
+        store.rebuild(root)?;
     }
 
     Ok(RemoveRepoResult {
@@ -1547,15 +1614,11 @@ mod tests {
             s3.put(&format!("layers/base/tags/{tag}/card.json"), &json);
             s3.put(&format!("layers/base/tags/{tag}"), "an old page");
         }
-        let catalog = RepoCatalog {
-            repo: "https://repo.slopkit.dev".to_string(),
-            layers: vec![RepoCatalogEntry {
-                kind: ImageKind::Layer,
-                name: "base".to_string(),
-                latest: "abc12345".to_string(),
-                ..RepoCatalogEntry::default()
-            }],
-            ..RepoCatalog::default()
+        let entry = RepoCatalogEntry {
+            kind: ImageKind::Layer,
+            name: "base".to_string(),
+            latest: "abc12345".to_string(),
+            ..RepoCatalogEntry::default()
         };
 
         let synced = SyncedCache::default();
@@ -1564,7 +1627,7 @@ mod tests {
                 &s3.client,
                 &reference("latest"),
                 &card("latest"),
-                &catalog,
+                Some(&entry),
                 synced,
             )
             .unwrap();
@@ -1689,65 +1752,203 @@ mod tests {
         rig_core::registry::catalog::empty_catalog("https://repo.slopkit.dev")
     }
 
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
     #[test]
-    fn parse_publish_errors_match_ts() {
-        let tagged = vec!["dev".to_string()];
-        assert_eq!(
-            parse_publish_args(Some("repo.slopkit.dev/x:1"), false, &tagged, None)
+    fn publish_arguments_that_do_not_name_images_are_refused() {
+        let error = |references: &[&str], all: bool, tags: &[&str]| {
+            parse_publish_args(&strings(references), all, &strings(tags), None)
                 .unwrap_err()
-                .message,
-            "publish --tag requires --all"
-        );
+                .message
+        };
         assert_eq!(
-            parse_publish_args(None, false, &tagged, None)
-                .unwrap_err()
-                .message,
-            "publish --tag requires --all"
-        );
-        assert_eq!(
-            parse_publish_args(None, false, &[], None)
-                .unwrap_err()
-                .message,
+            error(&[], false, &["dev"]),
             "publish requires an image or --all <repo>"
         );
+        for repo in [&[][..], &["   "][..]] {
+            assert_eq!(
+                error(repo, true, &[]),
+                "publish --all requires a repository (https://repo.slopkit.dev)"
+            );
+        }
         assert_eq!(
-            parse_publish_args(None, true, &[], None)
-                .unwrap_err()
-                .message,
-            "publish --all requires a repository (https://repo.slopkit.dev)"
+            error(&["https://repo.slopkit.dev", "x"], true, &[]),
+            "publish --all takes one repository, not images"
+        );
+        for tagged in [
+            "repo.slopkit.dev/x:1",
+            "https://repo.slopkit.dev/agents/x/tags/1",
+        ] {
+            assert_eq!(
+                error(&["repo.slopkit.dev/y", tagged], false, &["dev"]),
+                format!("'{tagged}' names a tag and --tag does too: use one of them")
+            );
+        }
+    }
+
+    #[test]
+    fn publish_arguments_name_images_or_a_repository() {
+        assert_eq!(
+            parse_publish_args(
+                &strings(&["repo.slopkit.dev/x", "repo.slopkit.dev/y"]),
+                false,
+                &strings(&["latest", "abc"]),
+                None
+            )
+            .unwrap(),
+            PublishRequest::Images {
+                images: strings(&["repo.slopkit.dev/x", "repo.slopkit.dev/y"]),
+                tags: strings(&["latest", "abc"]),
+                system: None,
+            }
         );
         assert_eq!(
-            parse_publish_args(Some("   "), true, &[], None)
-                .unwrap_err()
-                .message,
-            "publish --all requires a repository (https://repo.slopkit.dev)"
+            parse_publish_args(
+                &strings(&["https://repo.slopkit.dev"]),
+                true,
+                &strings(&["1", "1", ""]),
+                Some("aarch64-linux"),
+            )
+            .unwrap(),
+            PublishRequest::All {
+                repo: "https://repo.slopkit.dev".to_string(),
+                tags: strings(&["1"]),
+                system: Some(NixSystem::Aarch64Linux),
+            }
         );
     }
 
     #[test]
-    fn parse_publish_one_and_all() {
-        assert_eq!(
-            parse_publish_args(Some("repo.slopkit.dev/x:1"), false, &[], None).unwrap(),
-            PublishAllArgs::One {
-                image: "repo.slopkit.dev/x:1".to_string(),
-                system: None,
-            }
+    fn images_published_together_share_a_repository_and_their_tags() {
+        let image = |raw: &str| parse_image_ref(raw, None, ImageKind::Agent).unwrap();
+        let one = plan_named_images(&[image("repo.slopkit.dev/x:1")], &[], None).unwrap();
+        assert_eq!(one.tags, ["1"]);
+        assert_eq!(one.probe, TagProbe::Each);
+
+        let both = [
+            image("repo.slopkit.dev/agents/x"),
+            image("repo.slopkit.dev/layers/base"),
+        ];
+        let plan = plan_named_images(&both, &strings(&["latest", "abc"]), None).unwrap();
+        assert_eq!(plan.tags, ["latest", "abc"]);
+        assert_eq!(plan.names(ImageKind::Agent), ["x"]);
+        assert_eq!(plan.names(ImageKind::Layer), ["base"]);
+
+        let tags = plan_named_images(
+            &[image("repo.slopkit.dev/x:1"), image("repo.slopkit.dev/y:2")],
+            &[],
+            None,
         );
-        let all = parse_publish_args(
-            Some("https://repo.slopkit.dev"),
-            true,
-            &["1".to_string(), "1".to_string(), String::new()],
-            Some("aarch64-linux"),
+        assert!(tags.unwrap_err().message.contains("share their tags"));
+        let repos = plan_named_images(
+            &[image("repo.slopkit.dev/x"), image("s3://bucket/agents/y")],
+            &[],
+            None,
+        );
+        assert!(repos.unwrap_err().message.contains("one repository"));
+    }
+
+    fn card_with(description: &str) -> ArtifactCard {
+        ArtifactCard {
+            description: description.to_string(),
+            ..ArtifactCard::default()
+        }
+    }
+
+    fn planned(probe: TagProbe, latest: Option<&str>, commit: Option<&str>) -> TagPlan {
+        plan_tags(
+            &strings(&["latest", "abc"]),
+            probe,
+            |tag| Ok(if tag == "latest" { latest } else { commit }.map(card_with)),
+            |card| card.description == "same",
         )
-        .unwrap();
-        assert_eq!(
-            all,
-            PublishAllArgs::All {
-                repo: "https://repo.slopkit.dev".to_string(),
-                tags: vec!["1".to_string()],
-                system: Some(NixSystem::Aarch64Linux),
+        .unwrap()
+    }
+
+    #[test]
+    fn a_named_publish_writes_every_tag_that_is_not_there_yet() {
+        let unchanged = |plan: &TagPlan| -> Vec<String> {
+            plan.unchanged.iter().map(|(tag, _)| tag.clone()).collect()
+        };
+        // The image did not move, but this commit has no tag for it yet.
+        let plan = planned(TagProbe::Each, Some("same"), None);
+        assert_eq!(plan.write, ["abc"]);
+        assert_eq!(unchanged(&plan), ["latest"]);
+        assert!(plan.previous.is_empty());
+        // A retry of a published commit writes nothing.
+        let plan = planned(TagProbe::Each, Some("same"), Some("same"));
+        assert!(plan.write.is_empty());
+        assert_eq!(unchanged(&plan), ["latest", "abc"]);
+        // A written tag keeps what its own card knew, not another tag's.
+        let plan = planned(TagProbe::Each, Some("old"), None);
+        assert_eq!(plan.write, ["latest", "abc"]);
+        assert_eq!(plan.previous["latest"].description, "old");
+        assert!(!plan.previous.contains_key("abc"));
+    }
+
+    #[test]
+    fn a_catalog_wide_publish_follows_the_first_tag() {
+        let plan = planned(TagProbe::Primary, Some("same"), None);
+        assert!(plan.write.is_empty());
+        let plan = planned(TagProbe::Primary, Some("old"), Some("same"));
+        assert_eq!(plan.write, ["latest", "abc"]);
+        assert_eq!(plan.previous["abc"].description, "old");
+    }
+
+    #[test]
+    fn parallel_work_keeps_its_order_and_its_failures_apart() {
+        let items: Vec<usize> = (0..50).collect();
+        let results = in_parallel(&items, |item| {
+            std::thread::sleep(std::time::Duration::from_micros((50 - *item as u64) * 20));
+            if item % 7 == 0 {
+                Err(*item)
+            } else {
+                Ok(*item)
             }
-        );
+        });
+        for (index, result) in results.into_iter().enumerate() {
+            assert_eq!(result.unwrap_or_else(|item| item), index);
+        }
+        assert!(in_parallel(&Vec::<usize>::new(), |item| *item).is_empty());
+    }
+
+    #[test]
+    fn removing_an_image_leaves_the_others_in_the_catalog() {
+        let s3 = StubS3::start();
+        let tree = TempTree::new("remove-artifact");
+        let repo = "https://repo.slopkit.dev";
+        let store = CatalogStore::new(&s3.client, repo);
+        for name in ["dev", "ops"] {
+            store
+                .put(&RepoCatalogEntry {
+                    kind: ImageKind::Agent,
+                    name: name.to_string(),
+                    latest: "1".to_string(),
+                    ..RepoCatalogEntry::default()
+                })
+                .unwrap();
+        }
+        s3.put("agents/dev/tags/1/card.json", "{}");
+        let remove = |dry_run| {
+            remove_repo_artifact(
+                tree.path(),
+                &s3.client,
+                repo,
+                ImageKind::Agent,
+                "dev",
+                dry_run,
+            )
+            .unwrap()
+        };
+        assert!(remove(true).catalog_entry_removed);
+        assert!(s3.get("agents/dev/tags/1/card.json").is_some());
+        assert!(remove(false).catalog_entry_removed);
+        assert!(s3.get("agents/dev/tags/1/card.json").is_none());
+        let catalog = store.load().unwrap();
+        assert_eq!(catalog.agents.len(), 1);
+        assert_eq!(catalog.agents[0].name, "ops");
     }
 
     #[test]
@@ -1779,22 +1980,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn catalog_images_use_the_primary_tag() {
-        assert_eq!(
-            catalog_publish_images(
-                "https://repo.slopkit.dev/",
-                &["base".to_string()],
-                &["devops".to_string()],
-                "v1"
-            ),
-            vec![
-                "https://repo.slopkit.dev/layers/base/tags/v1".to_string(),
-                "https://repo.slopkit.dev/agents/devops/tags/v1".to_string(),
-            ]
-        );
-    }
-
     fn card_version(tag: &str, size_bytes: u64, second: u64) -> CardVersion {
         CardVersion {
             tag: tag.into(),
@@ -1805,24 +1990,86 @@ mod tests {
 
     fn published_layer(name: &str, uploaded: u64, card_size: u64) -> PublishedLayer {
         PublishedLayer {
-            reference: ImageRef {
-                repo: "https://repo.slopkit.dev".into(),
-                kind: ImageKind::Layer,
-                name: name.into(),
-                tag: "v1".into(),
-                digest: None,
-            },
+            name: name.into(),
             store_path: format!("/nix/store/{name}"),
             uploaded,
-            card: ArtifactCard {
-                kind: ImageKind::Layer,
-                name: name.into(),
-                tag: "v1".into(),
-                size_bytes: card_size,
-                ..ArtifactCard::default()
-            },
-            unchanged: false,
+            size_bytes: card_size,
         }
+    }
+
+    /// Publish the layer `demo` from `root` as `latest`, with nothing built: a
+    /// layer without packages has only its source.
+    fn publish_demo(s3: &StubS3, root: &Path, system: NixSystem) -> ArtifactCard {
+        let plan = PublishPlan {
+            repo: "https://repo.slopkit.dev".to_string(),
+            images: vec![(ImageKind::Layer, "demo".to_string())],
+            tags: strings(&["latest"]),
+            probe: TagProbe::Primary,
+            system: Some(system),
+        };
+        let layer = rig_nix::eval::LayerMeta {
+            name: "demo".to_string(),
+            dir: root.join("layers/demo").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let run = PublishRun {
+            root,
+            client: &s3.client,
+            plan: &plan,
+            system,
+            store: CatalogStore::new(&s3.client, &plan.repo),
+            nix_catalog: Catalog {
+                layers: BTreeMap::from([("demo".to_string(), layer)]),
+                ..Catalog::default()
+            },
+            built: BTreeMap::new(),
+            synced: SyncedCache::default(),
+        };
+        run.publish_layer("demo").unwrap();
+        serde_json::from_str(&s3.get("layers/demo/tags/latest/card.json").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_layer_is_published_again_when_only_its_text_changed() {
+        if rig_nix::bin::resolve_nix().is_err() {
+            eprintln!("skipping a_layer_is_published_again_when_only_its_text_changed: no nix");
+            return;
+        }
+        let s3 = StubS3::start();
+        let tree = TempTree::new("publish-text");
+        tree.write(
+            "layers/demo/flake.nix",
+            "{ outputs = { self, ... }: { layer = import ./default.nix; }; }\n",
+        );
+        tree.write(
+            "layers/demo/default.nix",
+            "{ lib, layers, ... }: { files.\"AGENTS.md\".source = ./AGENTS.md; }\n",
+        );
+        tree.write("layers/demo/AGENTS.md", "the old line\n");
+        let archive = || {
+            s3.objects()
+                .get("/repo/layers/demo/tags/latest/flake.tar.gz")
+                .cloned()
+                .unwrap()
+        };
+
+        let first = publish_demo(&s3, tree.path(), NixSystem::X86_64Linux);
+        let first_archive = archive();
+
+        // Same source: the tag stays, whichever system publishes.
+        for system in [NixSystem::X86_64Linux, NixSystem::Aarch64Darwin] {
+            assert_eq!(publish_demo(&s3, tree.path(), system), first);
+        }
+        assert_eq!(archive(), first_archive);
+
+        tree.write("layers/demo/AGENTS.md", "the new line\n");
+        let second = publish_demo(&s3, tree.path(), NixSystem::X86_64Linux);
+        assert_ne!(second.flake, first.flake);
+        assert_ne!(archive(), first_archive);
+        assert_eq!(
+            publish_demo(&s3, tree.path(), NixSystem::X86_64Linux),
+            second
+        );
     }
 
     #[test]
@@ -1853,14 +2100,16 @@ mod tests {
     }
 
     #[test]
-    fn publish_totals_sums_a_cached_layer_and_leaves_it_out_of_the_names() {
+    fn an_agent_names_only_the_layers_this_run_uploaded() {
         let cached = published_layer("base", 0, 100);
         let fresh = published_layer("git", 10, 200);
+        assert_eq!(uploaded_layers(&[&cached, &fresh]), ["git"]);
+    }
 
-        let totals = publish_totals(&[cached, fresh]);
-
-        assert_eq!(totals.uploaded, 10);
-        assert_eq!(totals.layers_published, vec!["git".to_string()]);
+    #[test]
+    fn a_publish_is_reported_under_latest_when_it_moves_it() {
+        assert_eq!(primary_tag(&strings(&["abc", "latest"])), "latest");
+        assert_eq!(primary_tag(&strings(&["abc", "def"])), "abc");
     }
 
     #[test]
@@ -1949,66 +2198,30 @@ mod tests {
         ));
     }
 
-    struct MockCatalog {
-        public: Option<String>,
-        s3: Option<String>,
-    }
-
-    impl CatalogFetch for MockCatalog {
-        fn fetch_public(&self, _repo: &str) -> Result<Option<String>, RigError> {
-            Ok(self.public.clone())
-        }
-        fn read_key(&self, _key: &str) -> Result<Option<String>, RigError> {
-            Ok(self.s3.clone())
-        }
-    }
-
     #[test]
-    fn load_catalog_prefers_https() {
-        let https =
-            r#"{"repo":"https://repo.slopkit.dev","updatedAt":"x","agents":[],"layers":[]}"#;
-        let s3 = r#"{"repo":"https://repo.slopkit.dev","updatedAt":"y","agents":[],"layers":[]}"#;
-        let fetch = MockCatalog {
-            public: Some(https.to_string()),
-            s3: Some(s3.to_string()),
+    fn a_published_layer_is_the_same_source_and_the_same_closure() {
+        let system = NixSystem::X86_64Linux;
+        let store = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-layer";
+        let card = |flake: Option<&str>| ArtifactCard {
+            flake: flake.map(|nar_hash| CardFlake {
+                url: String::new(),
+                nar_hash: nar_hash.to_string(),
+            }),
+            ..stamp_published_card(
+                ArtifactCard::default(),
+                system,
+                layer_closure(store, 1, Some("sha256:aa".to_string())),
+                None,
+            )
         };
-        let catalog = load_catalog("https://repo.slopkit.dev", &fetch).unwrap();
-        assert_eq!(catalog.updated_at, "x");
-    }
-
-    #[test]
-    fn load_catalog_ignores_empty_public_body() {
-        let fetch = MockCatalog {
-            public: Some(String::new()),
-            s3: Some(r#"{"repo":"r","updatedAt":"s3","agents":[],"layers":[]}"#.to_string()),
+        let same = |card: &ArtifactCard, store: &str, nar_hash: &str| {
+            same_published_layer(card, store, nar_hash, system)
         };
-        assert_eq!(
-            load_catalog("https://repo.slopkit.dev", &fetch)
-                .unwrap()
-                .updated_at,
-            "s3"
-        );
-    }
-
-    #[test]
-    fn load_catalog_falls_back_to_s3_then_empty() {
-        let fetch = MockCatalog {
-            public: None,
-            s3: Some(r#"{"repo":"r","updatedAt":"y","agents":[],"layers":[]}"#.to_string()),
-        };
-        assert_eq!(
-            load_catalog("https://repo.slopkit.dev", &fetch)
-                .unwrap()
-                .updated_at,
-            "y"
-        );
-        let fetch = MockCatalog {
-            public: None,
-            s3: None,
-        };
-        let catalog = load_catalog("https://repo.slopkit.dev", &fetch).unwrap();
-        assert!(catalog.agents.is_empty() && catalog.layers.is_empty());
-        assert_eq!(catalog.repo, "https://repo.slopkit.dev");
+        let published = card(Some("sha256-one"));
+        assert!(same(&published, store, "sha256-one"));
+        assert!(!same(&published, store, "sha256-two"));
+        assert!(!same(&published, "/nix/store/other", "sha256-one"));
+        assert!(!same(&card(None), store, "sha256-one"));
     }
 
     #[test]
@@ -2101,11 +2314,6 @@ mod tests {
         assert!(closure.store_path.is_none());
         let closure = layer_closure("/nix/store/x", 5, None);
         assert_eq!(closure.store_path.as_deref(), Some("/nix/store/x"));
-    }
-
-    #[test]
-    fn card_system_closure_default_is_empty() {
-        assert_eq!(CardSystemClosure::default().store_path, None);
     }
 
     #[test]

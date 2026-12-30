@@ -193,6 +193,10 @@ fn run_creates_once_then_reuses_the_session() {
         "no --pull leaves the choice to the runtime"
     );
     assert_eq!(body["agent"], "deepwriter:latest");
+    assert!(
+        body.get("image").is_none(),
+        "the CLI sends no image: the runtime never read it"
+    );
     // A local runtime binds cwd at the same path.
     let cwd = std::fs::canonicalize(&dir).unwrap();
     assert_eq!(body["workdir"]["kind"], "host");
@@ -356,9 +360,11 @@ fn an_image_file_goes_to_a_remote_runner_and_must_exist() {
     let file = dir.join("agent.rig");
     std::fs::write(&file, b"not an archive").unwrap();
     // A remote runner cannot read the file, so it is sent to `/v1/images`.
+    // 0.0.0.0 is not a loopback address, so it counts as remote, and port 9
+    // refuses at once; an address nobody answers waits out the 15 s timeout.
     let remote = rig(
         &dir,
-        "https://203.0.113.7:9",
+        "https://0.0.0.0:9",
         &["run", file.to_str().unwrap(), "hi"],
     );
     assert_eq!(remote.code, 1, "stderr: {}", remote.stderr);

@@ -22,9 +22,14 @@ pub struct LifecycleReport {
 ///
 /// An editor probe (T3 Code opens a session to read its model list) leaves one
 /// behind every time, and it owns nothing but its row, so it simply goes.
-pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -> Vec<String> {
+pub fn due_unbound(
+    records: &[impl AsRef<SessionRecord>],
+    now: DateTime<Utc>,
+    ttl_ms: u64,
+) -> Vec<String> {
     records
         .iter()
+        .map(AsRef::as_ref)
         .filter(|record| record.status == SessionStatus::Unbound)
         .filter(|record| {
             let created = parse_time(&record.created_at).unwrap_or(now);
@@ -44,14 +49,14 @@ pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -
 /// `recycleAfterMs = 0` so a server it runs between logins is never
 /// parked under it.
 pub fn due_actions(
-    records: &[SessionRecord],
+    records: &[impl AsRef<SessionRecord>],
     now: DateTime<Utc>,
     idle_default_ms: u64,
     recycle_default_ms: u64,
     stopped_archive_after_ms: u64,
 ) -> Vec<LifecycleAction> {
     let mut actions = Vec::new();
-    for record in records {
+    for record in records.iter().map(AsRef::as_ref) {
         match record.status {
             SessionStatus::Idle => {
                 let anchor = anchor_at(record.last_active_at.as_deref(), record, now);
@@ -150,7 +155,7 @@ pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionLifecycle;
+    use rig_core::session_wire::SessionLifecycle;
 
     const HOUR: u64 = 3_600_000;
 

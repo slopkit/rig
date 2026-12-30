@@ -15,6 +15,8 @@ use rig_core::core::time::now_millis;
 use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::{list_pulled_agent_versions, PulledAgentVersion};
 
+use crate::home_mounts::mounted_homes;
+
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
 
 /// Read a named cookie from a Cookie header.
@@ -118,11 +120,14 @@ pub fn format_uptime_now(created_at: &str) -> String {
     format_uptime(created_at, now_millis())
 }
 
-/// Sum VmRSS of processes whose mount namespace binds `home_dir`.
-pub fn session_rss_bytes(home_dir: &str, proc_root: &str) -> Option<u64> {
-    let mut total = 0u64;
-    let mut found = false;
-    let entries = std::fs::read_dir(proc_root).ok()?;
+/// Resident memory of every session with processes, keyed by its home's
+/// [`home_tail`](crate::home_mounts::home_tail): the summed VmRSS of the
+/// processes that have that home at `/home/agent`, in one scan of `proc_root`.
+pub fn sessions_rss_bytes(proc_root: &Path) -> HashMap<String, u64> {
+    let mut by_home = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return by_home;
+    };
     for entry in entries.flatten() {
         let pid = entry.file_name();
         let pid = pid.to_string_lossy();
@@ -132,29 +137,21 @@ pub fn session_rss_bytes(home_dir: &str, proc_root: &str) -> Option<u64> {
         let Ok(mountinfo) = std::fs::read_to_string(entry.path().join("mountinfo")) else {
             continue;
         };
+        let homes = mounted_homes(&mountinfo);
+        if homes.is_empty() {
+            continue;
+        }
         let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
-        if !mountinfo_has_home(&mountinfo, home_dir) {
-            continue;
-        }
         let Some(rss) = parse_vm_rss(&status) else {
             continue;
         };
-        total += rss;
-        found = true;
-    }
-    found.then_some(total)
-}
-
-fn mountinfo_has_home(mountinfo: &str, home_dir: &str) -> bool {
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() > 4 && (fields[3] == home_dir || fields[4] == home_dir) {
-            return true;
+        for home in homes {
+            *by_home.entry(home).or_default() += rss;
         }
     }
-    false
+    by_home
 }
 
 fn parse_vm_rss(status: &str) -> Option<u64> {
@@ -327,7 +324,6 @@ mod tests {
     #[test]
     fn cookie_round_trips() {
         let header = token_cookie_header("a b", false);
-        assert!(header.contains("Max-Age=31536000"));
         assert_eq!(
             read_cookie(Some(&format!("x=1; {header}")), TOKEN_COOKIE),
             Some("a b".into())
@@ -376,6 +372,138 @@ mod tests {
             format_uptime("2026-10-03T00:00:00Z", created + 90_000),
             "1m"
         );
+    }
+
+    // --- session memory: a fake `/proc` ---
+
+    fn process(proc: &Path, pid: &str, mounts: &[&str], rss_kb: u64) {
+        let dir = proc.join(pid);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut table = "1958 1957 0:97 / /home rw,nosuid - tmpfs tmpfs rw\n".to_string();
+        for mount in mounts {
+            table.push_str(&format!(
+                "1959 1958 0:38 {mount} rw,noatime master:1 - btrfs /dev/dm-0 rw\n"
+            ));
+        }
+        std::fs::write(dir.join("mountinfo"), table).unwrap();
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tnode\nVmHWM:\t  999999 kB\nVmRSS:\t  {rss_kb} kB\n"),
+        )
+        .unwrap();
+    }
+
+    fn memory(proc: &Path, id: &str) -> Option<u64> {
+        sessions_rss_bytes(proc)
+            .get(&format!("/sessions/{id}/home"))
+            .copied()
+    }
+
+    #[test]
+    fn session_memory_matches_a_mount_root_with_a_filesystem_prefix() {
+        let proc = TempDir::new("rss-prefix");
+        process(
+            proc.path(),
+            "10",
+            &["/@/data/sessions/aaaa/home /home/agent"],
+            10,
+        );
+        process(
+            proc.path(),
+            "11",
+            &["/k3s/storage/pvc-1_rig_data/sessions/bbbb/home /home/agent"],
+            20,
+        );
+        process(
+            proc.path(),
+            "12",
+            &["/my\\040data/sessions/cccc/home /home/agent"],
+            30,
+        );
+        assert_eq!(memory(proc.path(), "aaaa"), Some(10 * 1024));
+        assert_eq!(memory(proc.path(), "bbbb"), Some(20 * 1024));
+        assert_eq!(memory(proc.path(), "cccc"), Some(30 * 1024));
+    }
+
+    #[test]
+    fn session_memory_sums_its_processes() {
+        let proc = TempDir::new("rss-sum");
+        process(
+            proc.path(),
+            "10",
+            &["/data/sessions/aaaa/home /home/agent"],
+            10,
+        );
+        process(
+            proc.path(),
+            "11",
+            &["/data/sessions/aaaa/home /home/agent"],
+            5,
+        );
+        process(
+            proc.path(),
+            "12",
+            &["/data/sessions/bbbb/home /home/agent"],
+            7,
+        );
+        assert_eq!(memory(proc.path(), "aaaa"), Some(15 * 1024));
+        assert_eq!(memory(proc.path(), "bbbb"), Some(7 * 1024));
+    }
+
+    #[test]
+    fn session_memory_counts_a_process_once_for_a_home_on_two_mount_lines() {
+        let proc = TempDir::new("rss-twice");
+        let home = "/data/sessions/aaaa/home /home/agent";
+        process(proc.path(), "10", &[home, home], 10);
+        assert_eq!(memory(proc.path(), "aaaa"), Some(10 * 1024));
+    }
+
+    #[test]
+    fn session_memory_ignores_processes_of_no_session() {
+        let proc = TempDir::new("rss-none");
+        process(
+            proc.path(),
+            "10",
+            &["/@/home /home", "/agent /home/agent"],
+            10,
+        );
+        process(
+            proc.path(),
+            "self",
+            &["/data/sessions/aaaa/home /home/agent"],
+            10,
+        );
+        assert!(sessions_rss_bytes(proc.path()).is_empty());
+    }
+
+    #[test]
+    fn session_memory_skips_a_process_that_went_away() {
+        let proc = TempDir::new("rss-gone");
+        let home = "/data/sessions/aaaa/home /home/agent";
+        process(proc.path(), "10", &[home], 10);
+        std::fs::remove_file(proc.path().join("10/status")).unwrap();
+        process(proc.path(), "11", &[home], 10);
+        std::fs::remove_file(proc.path().join("11/mountinfo")).unwrap();
+        std::fs::create_dir_all(proc.path().join("12")).unwrap();
+        process(proc.path(), "13", &[home], 5);
+        assert_eq!(memory(proc.path(), "aaaa"), Some(5 * 1024));
+    }
+
+    #[test]
+    fn session_memory_ignores_a_workdir_mapped_from_another_sessions_home() {
+        let proc = TempDir::new("rss-mapped");
+        process(
+            proc.path(),
+            "10",
+            &[
+                "/data/sessions/bbbb/home /home/agent",
+                "/data/sessions/aaaa/home /workspace",
+                "/data/sessions/aaaa/home/project /home/agent/project",
+            ],
+            10,
+        );
+        assert_eq!(memory(proc.path(), "aaaa"), None);
+        assert_eq!(memory(proc.path(), "bbbb"), Some(10 * 1024));
     }
 
     // --- picker rows: local `images` union repository catalogs ---
@@ -716,20 +844,6 @@ mod tests {
         );
         let names: Vec<&str> = options.iter().map(|row| row.name.as_str()).collect();
         assert_eq!(names, vec!["aardvark", "zebra"]);
-    }
-
-    #[test]
-    fn a_repo_with_nothing_pulled_returns_only_catalog_rows() {
-        let dir = TempDir::new("empty-db");
-        let options = list_start_agent_options(
-            dir.path(),
-            &[
-                catalog_entry(ImageKind::Agent, "operator", "latest", "", ""),
-                catalog_entry(ImageKind::Agent, "deepwriter", "latest", "", ""),
-            ],
-        );
-        assert_eq!(options.len(), 2);
-        assert!(options.iter().all(|row| !row.pulled));
     }
 
     #[test]

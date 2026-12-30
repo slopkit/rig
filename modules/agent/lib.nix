@@ -229,6 +229,7 @@ let
             inherit (s.work) kind url;
           }
           // lib.optionalAttrs (s.work.replay or false) { replay = true; };
+      turns = s.turns;
     }) l.services;
     skillLinks = l.skillLinks;
     secrets = lib.mapAttrs (
@@ -396,6 +397,7 @@ let
       env = (prev.env or { }) // (next.env or { });
       ready = pick "ready";
       work = pick "work";
+      turns = pick "turns";
     };
 
   foldServices =

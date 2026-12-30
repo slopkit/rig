@@ -73,6 +73,21 @@
                   layer = import ./tests/added-layer/default.nix;
                 };
               };
+          # A workspace that takes `base` from another workspace, as every
+          # repository beside rig does.
+          consumerWorkspace =
+            (import ./workspace.nix {
+              inherit lib pkgs;
+            })
+              {
+                self = ./tests/skill-workspace;
+                rig = workspace;
+                inherit nixpkgs;
+                added = {
+                  outPath = ./tests/added-layer;
+                  layer = import ./tests/added-layer/default.nix;
+                };
+              };
           empty = engine.eval {
             layerModules = {
               base = fixture.base;
@@ -755,6 +770,8 @@
             test "${workspace.rig.catalog.layers.notes.name}" = notes
             test "${workspace.rig.layers.notes.description}" = notes
             test "${remoteWorkspace.layers.remote.description}" = notes
+            # `rig publish` hashes this directory, so it must be one that exists.
+            test "${consumerWorkspace.rig.catalog.layers.base.dir}" = "${toString ./tests/workspace/layers/base}"
             touch "$out"
           '';
           skills-only-added-layer =
@@ -834,6 +851,9 @@
                 jq -e '.providers.anthropic | has("package") or has("kind") | not' "$modelsMat/opencode.json" >/dev/null
                 jq -e '.providers.anthropic | .env == ["ANTHROPIC_API_KEY"] and .settings == {"cache":{"ttl":"5m"}}' "$modelsMat/opencode.json" >/dev/null
                 jq -e '.providers.deepseek.settings == {"baseURL":"https://api.deepseek.com/v1"}' "$modelsMat/opencode.json" >/dev/null
+                # Without a price OpenCode reports every turn as free.
+                jq -e '.providers.deepseek.models["deepseek-v4-flash"] == {"name":"DeepSeek V4 Flash","cost":{"input":0.15,"output":0.6,"cache":{"read":0.003,"write":0}},"limit":{"context":1000000}}' "$modelsMat/opencode.json" >/dev/null
+                jq -e '.providers.anthropic.models | length > 0 and all(has("limit") or has("cost") | not)' "$modelsMat/opencode.json" >/dev/null
                 grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
                 grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
                 grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
@@ -1235,6 +1255,9 @@
             # Context-window usage reaches the chat as ACP `usage_update`.
             grep -q 'createUsageRouter' "$flueServer/lib/layers/flue/server/src/server.mjs"
             test -f "$flueServer/lib/layers/flue/server/src/usage.mjs"
+            # A run stops at its cost limit.
+            grep -q 'createCostMeter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            test -f "$flueServer/lib/layers/flue/server/src/cost.mjs"
             touch "$out"
           '';
           flue-hooks-unit =
@@ -1274,6 +1297,13 @@
                 node --test layers/flue/server/test/usage.test.mjs
                 touch "$out"
               '';
+          flue-cost-unit = pkgs.runCommand "rig-flue-cost-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; } ''
+            mkdir -p layers/flue/server/src layers/flue/server/test
+            cp ${../../layers/flue/server/src/cost.mjs} layers/flue/server/src/cost.mjs
+            cp ${../../layers/flue/server/test/cost.test.mjs} layers/flue/server/test/cost.test.mjs
+            node --test layers/flue/server/test/cost.test.mjs
+            touch "$out"
+          '';
           triggers-behavior =
             pkgs.runCommand "rig-triggers-behavior"
               {

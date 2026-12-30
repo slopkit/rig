@@ -361,6 +361,7 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
+        session.log_missing_secrets();
         // Its network before any of its processes: public addresses for the
         // operator's names, and the rules scoped to its image and tenant.
         crate::session_net::refresh_public_hosts(false).await;

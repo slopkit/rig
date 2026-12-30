@@ -106,15 +106,15 @@ struct TokenUpkeepSets {
 /// The upkeep sets from the session list, or its error: a failed list must
 /// never read as "no sessions".
 fn token_upkeep_sets(
-    sessions: Result<Vec<rig_runtime_core::session::SessionRecord>, RigError>,
+    sessions: Result<Vec<impl AsRef<rig_runtime_core::session::SessionRecord>>, RigError>,
 ) -> Result<TokenUpkeepSets, RigError> {
     let mut sets = TokenUpkeepSets::default();
-    for session in sessions? {
+    for session in sessions?.iter().map(AsRef::as_ref) {
         if session.status.is_live() || matches!(session.status, SessionStatus::Archived) {
             sets.live.insert(session.id.clone());
         }
-        if let Some(jti) = session.token_jti {
-            sets.held.insert(jti);
+        if let Some(jti) = &session.token_jti {
+            sets.held.insert(jti.clone());
         }
     }
     Ok(sets)
@@ -269,7 +269,7 @@ async fn serve(config: RuntimeConfig) {
             // their chain (the first tick runs at start). Both need the
             // session list: when it cannot be read, an empty one would drop
             // every live session's tokens and chains, so skip this tick.
-            match token_upkeep_sets(reaper.list()) {
+            match token_upkeep_sets(reaper.list_without_secrets()) {
                 Ok(sets) => {
                     reaper_tokens.retain_sessions(|id| sets.live.contains(id));
                     if let Err(err) = reaper_tokens.prune_expired(&sets.held) {
@@ -288,7 +288,7 @@ async fn serve(config: RuntimeConfig) {
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ =
-                    tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await;
+                    tokio::task::spawn_blocking(move || registry.gc_tick(grace, retention)).await;
             });
         }
     });
@@ -579,7 +579,8 @@ mod token_upkeep_tests {
     fn a_failed_session_list_skips_the_token_upkeep() {
         // An empty set here would revoke every session's tokens and prune
         // the chains they need.
-        assert!(token_upkeep_sets(Err(RigError::new("disk gone"))).is_err());
+        let failed: Result<Vec<SessionRecord>, _> = Err(RigError::new("disk gone"));
+        assert!(token_upkeep_sets(failed).is_err());
     }
 
     #[test]

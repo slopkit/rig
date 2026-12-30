@@ -17,7 +17,7 @@ use crate::acp::AcpBridge;
 use crate::backends::firecracker::FirecrackerBackend;
 use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
-use crate::session::SessionRecord;
+use crate::session::{ListedSession, SessionRecord};
 use crate::store::{SessionStore, SessionUsage};
 
 pub use crate::gc::normalize_keep;
@@ -68,6 +68,9 @@ pub struct SessionRegistry {
     /// `RIG_HOME_LOGINS`, set once at startup. None is set: no session is a
     /// personal home.
     pub(crate) homes: std::sync::OnceLock<crate::homes::HomeLogins>,
+    /// When a GC pass last did its store part, for `gc_tick`. None until the
+    /// first one after start.
+    pub(crate) store_gc_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
@@ -115,7 +118,17 @@ impl SessionRegistry {
             models: crate::acp_catalog::ModelCache::new(data_dir),
             stopped_archive_after_ms: AtomicU64::new(DEFAULT_STOPPED_ARCHIVE_AFTER_MS),
             homes: std::sync::OnceLock::new(),
+            store_gc_at: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// For tests: a bridge of its own, because the store of the shared one is
+    /// swapped by every other registry the test process opens.
+    #[doc(hidden)]
+    pub fn own_bridge(self: &mut Arc<Self>) {
+        let registry = Arc::get_mut(self).expect("sole owner");
+        registry.bridge = AcpBridge::new(crate::session_logs::SessionLogStore::new(1024));
+        registry.bridge.set_store(registry.db.clone());
     }
 
     /// Changes when a session record is written or removed.
@@ -235,13 +248,20 @@ impl SessionRegistry {
         self.db.list()
     }
 
-    /// The transcript `GET /v1/transcripts/{id}` serves. Reads the store only:
-    /// it never loads the session into the ACP bridge, resumes it, or touches
-    /// its idle clock.
+    /// [`Self::list`] with the env, token bag and home token left sealed: what
+    /// a reader that only looks at the sessions uses.
+    pub fn list_without_secrets(&self) -> Result<Vec<ListedSession>, RigError> {
+        self.db.list_without_secrets()
+    }
+
+    /// The transcript `GET /v1/transcripts/{id}` serves, up to the last update
+    /// of a running turn. Reads the store only: it never loads the session into
+    /// the ACP bridge, resumes it, or touches its idle clock.
     pub fn transcript(
         &self,
         id: &str,
     ) -> Result<Option<crate::transcripts::SessionTranscript>, RigError> {
+        self.bridge.flush(id);
         self.db.transcript(id)
     }
 
