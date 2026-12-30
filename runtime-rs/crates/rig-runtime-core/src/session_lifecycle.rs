@@ -474,12 +474,12 @@ impl SessionRegistry {
         spec.work = None;
         // Leftovers recycle does not trim (the per-session Nix overlay if GC
         // has not dropped it yet, the dev env record) belong to the old
-        // start; only `state/` survives.
+        // start; only `state/` survives. The GC pass deletes the trash.
         let session_dir = crate::session_fs::SessionFsLayout::new(&self.data_dir, id).session_dir;
         let protected = protected_workdir(&old);
         let keep_home = keeps_home(&old);
         for (name, path) in crate::gc::list_dir(&session_dir) {
-            if name != "state" && !(keep_home && name == "home") {
+            if name != "state" && name != crate::gc::TRASH && !(keep_home && name == "home") {
                 remove_contained(&path, protected.as_deref());
             }
         }
@@ -831,11 +831,12 @@ pub(crate) fn transcript_cutoff(now: std::time::SystemTime, retention: Duration)
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use super::*;
     use crate::test_support::*;
-    use rig_core::session_wire::SessionWork;
+    use rig_core::session_wire::{SessionWork, WorkdirSpec};
     #[test]
     fn the_transcript_cutoff_is_now_minus_the_window() {
         let now = std::time::UNIX_EPOCH + Duration::from_millis(86_400_000 + 1_250);
@@ -1486,6 +1487,233 @@ mod tests {
             .path()
             .join("sessions/s1/state/.local/share/x/f.txt")
             .exists());
+    }
+
+    const LATER: &str = "2026-10-05T00:00:00.000Z";
+
+    /// An archived session `s1` on [`EnvBackend`], with `files` files in its
+    /// home and a workdir of its own.
+    fn archived_with_files(files: usize) -> (tempfile::TempDir, Arc<SessionRegistry>, PathBuf) {
+        let (dir, registry, _) = env_registry(SessionStatus::Archived);
+        let session = dir.path().join("sessions/s1");
+        std::fs::create_dir_all(session.join("home/src")).unwrap();
+        for n in 0..files {
+            std::fs::write(session.join(format!("home/src/{n}")), "x").unwrap();
+        }
+        std::fs::write(session.join("home/context.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("workdirs/s1/repo")).unwrap();
+        archived_record(&registry.db, session.join("home").to_str().unwrap(), vec![]);
+        let mut record = registry.db.get("s1").unwrap().unwrap();
+        record.workdir = Some(WorkdirSpec::Persistent { name: "s1".into() });
+        registry.db.upsert(&record).unwrap();
+        (dir, registry, session)
+    }
+
+    fn gc(registry: &SessionRegistry) {
+        registry.gc_tick(Duration::ZERO, Duration::ZERO);
+    }
+
+    /// Recycle deletes no file: the home and the workdir are renamed, in one
+    /// poll that no caller can cut short, and the GC pass deletes them. What a
+    /// link in them points to stays.
+    #[tokio::test]
+    async fn recycle_sets_files_aside_and_the_gc_pass_deletes_them() {
+        let (dir, registry, session) = archived_with_files(3);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), "mine").unwrap();
+        std::os::unix::fs::symlink(&outside, session.join("home/link")).unwrap();
+
+        let recycle = registry.recycle_session("s1", LATER);
+        let done = futures_util::FutureExt::now_or_never(recycle);
+        assert!(done.expect("no await but the lock").unwrap());
+        assert_eq!(status(&registry.db), SessionStatus::Recycled);
+        assert!(!session.join("home").exists());
+        assert!(!dir.path().join("workdirs/s1").exists());
+        let (_, aside) = crate::gc::list_dir(&session.join("trash")).remove(0);
+        assert_eq!(
+            std::fs::read_dir(aside.join("home/src")).unwrap().count(),
+            3
+        );
+        assert!(aside.join("s1/repo").exists());
+
+        gc(&registry);
+        assert!(!session.join("trash").exists());
+        assert!(session.join("state/context.json").exists());
+        assert!(outside.join("f").exists());
+    }
+
+    /// The runtime dies, or the disk is full, between the rename and the
+    /// record. The next start's first pass frees the space, although the
+    /// session is still `archived`, and the next recycle finishes.
+    #[tokio::test]
+    async fn a_recycle_cut_short_before_its_record_is_finished_later() {
+        let (dir, registry, session) = archived_with_files(3);
+        let db = rusqlite::Connection::open(dir.path().join("rigdb.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON sessions
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+        )
+        .unwrap();
+        assert!(registry.recycle_session("s1", LATER).await.is_err());
+        db.execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(status(&registry.db), SessionStatus::Archived);
+        assert!(session.join("trash").exists());
+        drop(registry);
+
+        let defaults = LifecycleDefaults {
+            idle_timeout_ms: 0,
+            recycle_after_ms: 0,
+        };
+        let restarted = SessionRegistry::new(dir.path(), dir.path(), defaults).unwrap();
+        gc(&restarted);
+        assert!(!session.join("trash").exists());
+        assert!(restarted.recycle_session("s1", LATER).await.unwrap());
+        assert_eq!(status(&restarted.db), SessionStatus::Recycled);
+        assert!(session.join("state/context.json").exists());
+    }
+
+    /// Nothing can be renamed (here the trash cannot be made): the files are
+    /// deleted at once.
+    #[tokio::test]
+    async fn recycle_deletes_what_it_cannot_set_aside() {
+        let (dir, registry, session) = archived_with_files(3);
+        std::fs::write(session.join("trash"), "in the way").unwrap();
+        assert!(registry.recycle_session("s1", LATER).await.unwrap());
+        assert_eq!(status(&registry.db), SessionStatus::Recycled);
+        assert!(!session.join("home").exists());
+        assert!(!dir.path().join("workdirs/s1").exists());
+    }
+
+    /// A project the session does not own keeps its path, even in its home.
+    #[tokio::test]
+    async fn recycle_does_not_move_a_workdir_the_session_does_not_own() {
+        let (_dir, registry, session) = archived_with_files(3);
+        let project = session.join("home/project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("f"), "mine").unwrap();
+        let path = project.to_string_lossy().into_owned();
+        let mut record = registry.db.get("s1").unwrap().unwrap();
+        record.workdir = Some(WorkdirSpec::Host { path: path.clone() });
+        record.fs.as_mut().unwrap().workdir_host_path = path;
+        registry.db.upsert(&record).unwrap();
+        assert!(registry.recycle_session("s1", LATER).await.unwrap());
+        gc(&registry);
+        assert!(project.join("f").exists());
+        assert!(!session.join("home/src").exists());
+    }
+
+    /// A session that starts over before the GC pass gets its new home at the
+    /// old path: the pass deletes the old one only, and the start-over leaves
+    /// that to it.
+    #[tokio::test]
+    async fn a_start_over_before_the_gc_pass_keeps_its_new_home() {
+        let (_dir, registry, session) = archived_with_files(3);
+        assert!(registry.recycle_session("s1", LATER).await.unwrap());
+        registry.renew_recycled("s1").await.unwrap();
+        assert!(session.join("trash").exists());
+        std::fs::create_dir(session.join("home")).unwrap();
+        std::fs::write(session.join("home/new"), "x").unwrap();
+        gc(&registry);
+        assert!(session.join("home/new").exists());
+        assert!(!session.join("trash").exists());
+        assert!(session.join("state/context.json").exists());
+    }
+
+    /// What else can happen to a session while it is recycled. The start-over
+    /// writes the file a create would.
+    async fn beside(op: &str, registry: &SessionRegistry, home: &Path) {
+        match op {
+            "resume" => drop(registry.resume("s1").await),
+            "suspend" => drop(registry.suspend("s1").await),
+            "stop" => drop(registry.stop("s1").await),
+            "archive" => drop(registry.archive_session("s1", LATER).await),
+            "recycle" => drop(registry.recycle_session("s1", LATER).await),
+            "refresh env" => {
+                let changed = env(&[("GITHUB_TOKEN", "ghs_new")]);
+                drop(registry.refresh_env("s1", &changed).await)
+            }
+            "retire" => drop(registry.retire("s1").await),
+            "delete" => drop(registry.delete("s1").await),
+            "export" => drop(registry.export_overlay("s1", true, |_| false).await),
+            "gc" => gc(registry),
+            "home update" => drop(registry.update_home("s1").await),
+            "start over" => {
+                if registry.renew_recycled("s1").await.is_ok() {
+                    std::fs::create_dir_all(home).unwrap();
+                    std::fs::write(home.join("new"), "x").unwrap();
+                }
+            }
+            _ => unreachable!("{op}"),
+        }
+    }
+
+    /// Whoever looks at the home while the session is recycled sees all of it
+    /// or none, and after the next pass it is whole, new or gone: never a home
+    /// with some of its files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn no_operation_beside_a_recycle_sees_half_a_home() {
+        const FILES: usize = 200;
+        for op in [
+            "resume",
+            "suspend",
+            "stop",
+            "archive",
+            "recycle",
+            "refresh env",
+            "retire",
+            "delete",
+            "export",
+            "gc",
+            "home update",
+            "start over",
+        ] {
+            let mut ends = std::collections::BTreeSet::new();
+            for round in 0..12 {
+                let (dir, registry, session) = archived_with_files(FILES);
+                if round % 2 == 1 {
+                    registry.set_transcript_retention(Duration::from_secs(3600));
+                }
+                let home = session.join("home");
+                let count = |home: &Path| Some(std::fs::read_dir(home.join("src")).ok()?.count());
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let watcher = {
+                    let (home, done) = (home.clone(), done.clone());
+                    std::thread::spawn(move || {
+                        while !done.load(Ordering::SeqCst) {
+                            assert!(matches!(count(&home), None | Some(FILES)), "half a home");
+                        }
+                    })
+                };
+                let other = {
+                    let (registry, home) = (registry.clone(), home.clone());
+                    tokio::spawn(async move { beside(op, &registry, &home).await })
+                };
+                // Around the operation, not always at the same point of it.
+                std::thread::sleep(Duration::from_micros(round * 40));
+                registry.recycle_session("s1", LATER).await.unwrap();
+                other.await.unwrap();
+                done.store(true, Ordering::SeqCst);
+                watcher.join().expect(op);
+                gc(&registry);
+                let end = registry.db.get("s1").unwrap().map(|r| r.status);
+                ends.insert((
+                    end.map(|status| status.as_str()),
+                    count(&home),
+                    home.join("new").exists(),
+                ));
+                assert!(end.is_none() || !session.join("trash").exists(), "{op}");
+                if end == Some(SessionStatus::Recycled) {
+                    assert!(session.join("state/context.json").exists(), "{op}");
+                    assert!(!home.exists(), "{op}");
+                }
+                if end == Some(SessionStatus::Creating) {
+                    assert!(home.join("new").exists(), "{op}");
+                }
+                drop(dir);
+            }
+            println!("{op}: {ends:?}");
+        }
     }
 
     /// `lifecycle.persistentHome`: recycle and the start-over keep the home

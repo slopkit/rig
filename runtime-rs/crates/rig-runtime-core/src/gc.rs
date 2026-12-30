@@ -12,6 +12,10 @@ use crate::session::{SessionRecord, SessionStatus};
 use crate::session_lifecycle::transcript_cutoff;
 use crate::sessions::SessionRegistry;
 
+/// Where [`SessionRegistry::remove_session_dirs`] sets a session's files aside,
+/// in its session dir. The GC pass deletes it.
+pub(crate) const TRASH: &str = "trash";
+
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GcReport {
     pub sessions: usize,
@@ -259,6 +263,14 @@ impl SessionRegistry {
         let mut report = GcReport::default();
 
         let sessions_dir = self.data_dir.join("sessions");
+        // In every state: a recycle can end between its rename and its record.
+        // Nothing reads or restores what is here, so this takes no lock.
+        for record in &records {
+            let trash = sessions_dir.join(&record.id).join(TRASH);
+            if trash.exists() {
+                remove_contained(&trash, protected_workdir(record).as_deref());
+            }
+        }
         let session_entries: Vec<(String, std::time::SystemTime)> = list_dir(&sessions_dir)
             .into_iter()
             .filter(|(name, path)| path.is_dir() && !known.contains(name))
@@ -552,6 +564,10 @@ impl SessionRegistry {
         let Some(session_dir) = home.parent() else {
             return Ok(());
         };
+        // A recycle that did not get to its record kept the state already.
+        if matches!(home.try_exists(), Ok(false)) {
+            return Ok(());
+        }
         let state_dir = session_dir.join("state");
         let mut keep: Vec<String> = record
             .lifecycle
@@ -599,12 +615,24 @@ impl SessionRegistry {
     /// by construction, to follow a symlink, to cross onto another filesystem,
     /// or to enter the bound directory, so a future layout that does put a
     /// link or a mount there cannot turn recycle into deleting the project.
+    ///
+    /// A directory is renamed into the session's [`TRASH`], because it can
+    /// hold 100k files and this runs on an async worker; where that is not
+    /// possible it is deleted here.
     pub(crate) fn remove_session_dirs(&self, record: &SessionRecord) {
         let Some(fs) = &record.fs else {
             return;
         };
         let protected = protected_workdir(record);
         let home = Path::new(&fs.home_dir);
+        let trash = home
+            .with_file_name(TRASH)
+            .join(uuid::Uuid::new_v4().to_string());
+        let remove = |path: &Path| {
+            if !set_aside(path, &trash, protected.as_deref()) {
+                remove_contained(path, protected.as_deref());
+            }
+        };
         if let Some(session_dir) = home.parent() {
             for name in [
                 "home",
@@ -616,7 +644,7 @@ impl SessionRegistry {
                 if name == "home" && keeps_home(record) {
                     continue;
                 }
-                remove_contained(&session_dir.join(name), protected.as_deref());
+                remove(&session_dir.join(name));
             }
             // The per-session Nix overlay (`nix/`) is left to the GC pass: it
             // is often 5-15 GiB of small files, and this runs on an async
@@ -625,10 +653,7 @@ impl SessionRegistry {
         }
         if let Some(rig_core::session_wire::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
-                remove_contained(
-                    &self.data_dir.join("workdirs").join(name),
-                    protected.as_deref(),
-                );
+                remove(&self.data_dir.join("workdirs").join(name));
             }
         }
     }
@@ -650,6 +675,21 @@ pub(crate) fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
     }
     let path = Path::new(&fs.workdir_host_path);
     Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Rename the directory `path` into `trash`. `false`, with `path` as it was,
+/// for anything else (a link too), for one that holds `protected`, and when
+/// the rename fails: a mount point, another filesystem, a full disk.
+fn set_aside(path: &Path, trash: &Path, protected: Option<&Path>) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        && !protected.is_some_and(|protected| {
+            std::fs::canonicalize(path).map_or(true, |here| protected.starts_with(here))
+        })
+        && std::fs::create_dir_all(trash).is_ok()
+        && std::fs::rename(path, trash.join(name)).is_ok()
 }
 
 /// Remove `path` and what is under it, but never through a symlink (the link
