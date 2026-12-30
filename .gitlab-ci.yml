@@ -513,7 +513,7 @@ deploy:
   # Skip the rollout when the runtime image is byte-identical to the one that is
   # already running: a docs, CLI, layer or release-only commit must not restart
   # a session. `deploy-gate.sh` exports the content-addressed image tag and the
-  # skip flag the `wait` job reads.
+  # skip flag, which ends the job before the Push component's script.
   before_script:
     - !reference [.push:ci-before, before_script]
     # A child process cannot export into this shell, so the gate writes the
@@ -538,9 +538,6 @@ wait:
   needs:
     - job: deploy
       optional: true
-  script:
-    - . scripts/ci/wait-gate.sh
-    - !reference [.push:wait, script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
