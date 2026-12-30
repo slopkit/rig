@@ -806,7 +806,8 @@ pub fn complete_session_turn(
     // records an error-marked chunk so the transcript shows the failure.
     let has_updates = updates.map(|items| !items.is_empty()).unwrap_or(false);
     if !streamed_updates || !has_updates || is_error {
-        push_work_updates(bridge, session_id, output, updates, is_error);
+        let unrecorded = updates.filter(|_| !streamed_updates);
+        push_work_updates(bridge, session_id, output, unrecorded, is_error);
     }
     bridge.mark_replayed(session_id);
 }
@@ -1606,6 +1607,28 @@ mod tests {
             false,
         );
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn a_streamed_turn_that_fails_adds_only_the_error() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        let update = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}});
+        bridge.push_update("s1", update.clone());
+        complete_session_turn(
+            &bridge,
+            "s1",
+            "boom",
+            Some(std::slice::from_ref(&update)),
+            true,
+            true,
+        );
+        let stored = logs.backlog("s1", Some(LogStream::Session));
+        assert_eq!(stored.len(), 2);
+        let history = bridge.transcript("s1");
+        let last = &history.last().unwrap().update;
+        assert_eq!(last["content"]["text"], json!("boom"));
+        assert_eq!(last["_meta"][ERROR_META_KEY], json!(true));
     }
 
     #[test]
