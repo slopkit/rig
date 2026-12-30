@@ -4,7 +4,7 @@
 //! data dir keeps working. A single connection behind a `Mutex` is enough for
 //! the current write volume; the server serializes access through it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -414,6 +414,23 @@ impl SessionStore {
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<SessionRecord>, RigError> {
         self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1 AND deleted_at IS NULL", params![name])
+    }
+
+    /// The names that are taken. A tombstone gave its name up
+    /// ([`Self::tombstone`]), so the index on `name` alone answers this and no
+    /// record is read.
+    pub fn names(&self) -> Result<HashSet<String>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read the session names: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sessions WHERE name IS NOT NULL")
+            .map_err(err)?;
+        let names = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        Ok(names)
     }
 
     /// Every session with its secrets. Opening them takes about 0.2 ms per
@@ -1559,6 +1576,32 @@ mod tests {
             1
         );
         assert!(store.transcript("id-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_name_is_taken_whatever_its_session_does_until_it_is_deleted() {
+        let (_dir, store) = store();
+        for (id, status) in [
+            ("running", SessionStatus::Running),
+            ("failed", SessionStatus::Failed),
+            ("recycled", SessionStatus::Recycled),
+            ("deleted", SessionStatus::Idle),
+        ] {
+            let mut record = named(id, id);
+            record.status = status;
+            store.upsert(&record).unwrap();
+        }
+        store
+            .upsert(&SessionRecord {
+                id: "unnamed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .tombstone("deleted", "2026-12-10T09:00:00.000Z")
+            .unwrap();
+        let taken = ["running", "failed", "recycled"].map(str::to_string);
+        assert_eq!(store.names().unwrap(), taken.into());
     }
 
     #[test]
