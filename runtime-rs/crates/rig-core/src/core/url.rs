@@ -1,5 +1,26 @@
 //! URL helpers shared by the CLI and the runtime client.
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
+/// JavaScript's `encodeURIComponent` keeps `-_.!~*'()` literal.
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+
+/// The `Set-Cookie` encoder keeps only the RFC 3986 unreserved punctuation.
+const COOKIE_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 /// True when `value` starts with `http://` or `https://`, ignoring case.
 pub fn has_http_scheme(value: &str) -> bool {
     value
@@ -29,17 +50,7 @@ pub fn is_local_url(url: &str) -> bool {
 /// plus sub-delimiter set `-_.!~*'()` stays literal. UTF-8 bytes not in that
 /// set are uppercase-hex escaped.
 pub fn encode_path_segment(value: &str) -> String {
-    const KEEP: &[u8] = b"-_.!~*'()";
-    let mut out = String::with_capacity(value.len());
-    for &byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || KEEP.contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        }
-    }
-    out
+    utf8_percent_encode(value, PATH_SEGMENT).to_string()
 }
 
 /// Percent-decode `value`, the one decoder the tree has.
@@ -76,16 +87,7 @@ pub fn form_component(value: &str) -> String {
 /// escaping never fires today; it is here so a future credential cannot break
 /// the header.
 pub fn encode_cookie_value(value: &str) -> String {
-    const KEEP: &[u8] = b"-_.~";
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || KEEP.contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    utf8_percent_encode(value, COOKIE_VALUE).to_string()
 }
 
 #[cfg(test)]

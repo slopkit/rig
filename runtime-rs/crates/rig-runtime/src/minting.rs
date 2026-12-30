@@ -13,7 +13,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use axum::Router;
-use rig_runtime_core::tokens::{scope, TokenSpec, TokenStore};
+use rig_runtime_core::tokens::{scope, MintedToken, TokenSpec, TokenStore};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -32,6 +32,20 @@ const CONNECT_SCOPES: [&str; 5] = [
 
 /// Lifetime of a redeemed connect token (30 days).
 const CONNECT_TOKEN_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The JSON body a minted token answers with: its secret, the session it is
+/// bound to when it has one, its scopes and its expiry. The device-token route
+/// adds its runner key beside it.
+pub(crate) fn minted_token_body(minted: &MintedToken) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    body.insert("token".into(), json!(minted.token));
+    if let Some(session_id) = &minted.record.session_id {
+        body.insert("sessionId".into(), json!(session_id));
+    }
+    body.insert("scopes".into(), json!(minted.record.scopes));
+    body.insert("expiresAt".into(), json!(minted.record.expires_at));
+    serde_json::Value::Object(body)
+}
 
 #[derive(Deserialize, Default)]
 struct ConnectTicketBody {
@@ -129,15 +143,7 @@ async fn redeem_connect_ticket(
             return internal(err);
         }
     }
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "token": minted.token,
-            "scopes": minted.record.scopes,
-            "expiresAt": minted.record.expires_at,
-        })),
-    )
-        .into_response()
+    (StatusCode::CREATED, Json(minted_token_body(&minted))).into_response()
 }
 
 /// Request body for minting a session token. Both fields are optional; the
@@ -201,16 +207,7 @@ async fn mint_session_token(
         &scope_refs(&scopes),
         ttl_ms,
     ));
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "token": minted.token,
-            "sessionId": minted.record.session_id,
-            "scopes": minted.record.scopes,
-            "expiresAt": minted.record.expires_at,
-        })),
-    )
-        .into_response()
+    (StatusCode::CREATED, Json(minted_token_body(&minted))).into_response()
 }
 
 /// Borrow a `Vec<String>` of scopes as `&[&str]` for [`TokenSpec`]. Minting from

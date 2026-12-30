@@ -79,8 +79,8 @@ pub fn is_nato_sibling(canonical: &str, name: &str) -> bool {
     let Some(rest) = name.strip_prefix(&format!("{canonical}-")) else {
         return false;
     };
-    let parts: Vec<&str> = rest.split('-').collect();
-    !parts.is_empty() && parts.iter().all(|part| SESSION_NAME_SERIES.contains(part))
+    rest.split('-')
+        .all(|part| SESSION_NAME_SERIES.contains(&part))
 }
 
 #[cfg(test)]

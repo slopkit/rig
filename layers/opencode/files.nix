@@ -170,6 +170,29 @@ let
         };
       '';
 
+  # OpenCode counts a turn's cost from `cost`, and compacts from
+  # `limit.context`. A model it does not know has neither: the turn then costs
+  # 0, and nothing that limits spending sees it. OpenCode has one price per
+  # model, so `peak` is left out and a call in the peak hours counts as the
+  # base price.
+  mapModel =
+    kind: m:
+    {
+      inherit (m) name;
+    }
+    // lib.optionalAttrs (m ? cost) {
+      cost = {
+        inherit (m.cost) input output;
+        cache = {
+          read = m.cost.cacheRead;
+          write = m.cost.cacheWrite;
+        };
+      };
+    }
+    // lib.optionalAttrs (kind != "anthropic" && m ? contextWindow) {
+      limit.context = m.contextWindow;
+    };
+
   # Native OpenCode 2.x provider config. The openai-compatible package is
   # built into OpenCode, so nothing is installed from npm at startup. An
   # `anthropic` provider names no package: OpenCode then takes its package,
@@ -192,7 +215,7 @@ let
     kindConfig
     // {
       inherit (p) name;
-      models = lib.mapAttrs (_: m: { inherit (m) name; }) p.models;
+      models = lib.mapAttrs (_: mapModel p.kind) p.models;
     }
     // lib.optionalAttrs (p.apiKeyEnv != null) { env = [ p.apiKeyEnv ]; }
     // lib.optionalAttrs (settings != { }) { inherit settings; };
