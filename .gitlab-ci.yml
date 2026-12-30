@@ -14,7 +14,7 @@ include:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
       environment_url: https://rig-runtime.slopkit.dev
-  # The docs and help the shared oracle answers from (layers/ask), packed and
+  # The docs and help the shared oracle answers from (slopkit/smartass), packed and
   # published with each release.
   - component: $CI_SERVER_FQDN/slopkit/smartass/snapshot@main
     inputs:

@@ -141,6 +141,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Removed
 
+- Layers that belong to one product moved to that product's repository, under `rig/layers/`, and are built from its source there: `hunt`, `decoy`, `jetlag`, `memory` and `memory-services` (slopkit/mem), `ask` (slopkit/smartass), `heckle-triggers` and `heckle-moderator` (slopkit/heckle). The agents `heckle-moderator`, `memory-ask` and `oracle` moved with them and keep their image names. Take a layer as the flake input `git+https://gitlab.techtailors.net/slopkit/<repository>?dir=rig/layers/<layer>` ([layers](docs/architecture/layers.md)).
 - Removed `rig runtime login`, `rig runtime switch` and `rig runtime list`; use `rig runner add`, `rig runner default` and `rig runner ls`.
 
 ### Fixed
