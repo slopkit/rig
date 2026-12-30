@@ -97,4 +97,18 @@ grep -q '^GIT_COMMIT=' "$root/deploy-image.env" &&
 grep -q '^RIG_DEPLOY_SKIPPED=0' "$root/deploy-image.env" ||
   fail "no artifact must still deploy"
 
+# 6. The live image is read with the app's own key when the project has one, and
+# with kubectl's default otherwise.
+cat >"$tmp/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+printf 'registry.example/slopkit-rig/relay:%s' "${KUBECONFIG:-kubectl-default}"
+EOF
+sees() {
+  env -u KUBECONFIG PATH="$tmp/bin:$PATH" "$@" bash "$root/scripts/deploy-gate.sh" |
+    sed -n 's/^deploy-gate: live image .*relay:\(.*\) -> .*/\1/p'
+}
+[ "$(sees PUSH_DEPLOY_KUBECONFIG_SLOPKIT_RIG=/app.kubeconfig)" = /app.kubeconfig ] ||
+  fail "the app's own key is not used"
+[ "$(sees)" = kubectl-default ] || fail "without an app key kubectl's default must be used"
+
 echo "deploy-gate test: ok"

@@ -61,6 +61,11 @@ if ! command -v kubectl >/dev/null 2>&1; then
   finish 0
 fi
 
+# The app's own deploy key when the project has one.
+if [ -n "${PUSH_DEPLOY_KUBECONFIG_SLOPKIT_RIG:-}" ]; then
+  export KUBECONFIG="$PUSH_DEPLOY_KUBECONFIG_SLOPKIT_RIG"
+fi
+
 live="$(
   kubectl -n "$namespace" get deployment "$deployment" \
     -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true
