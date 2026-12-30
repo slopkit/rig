@@ -14,6 +14,9 @@
 # wants to be live.
 set -euo pipefail
 
+# On main the job has the app's real key and the pipeline's own source.
+unset CI_PIPELINE_SOURCE KUBECONFIG PUSH_DEPLOY_KUBECONFIG_SLOPKIT_RIG
+
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -40,7 +43,7 @@ chmod +x "$tmp/bin/kubectl"
 
 run_gate() {
   rm -f "$root/deploy-image.env"
-  env -u CI_PIPELINE_SOURCE ${3:+"CI_PIPELINE_SOURCE=$3"} PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
+  env ${3:+"CI_PIPELINE_SOURCE=$3"} PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
     RIG_IMAGE_ARTIFACT="${2:-$root/dist/rig-runtime-linux-x64.gz}" \
     bash "$root/scripts/deploy-gate.sh" >/dev/null
   # shellcheck disable=SC1091
@@ -96,7 +99,7 @@ run_gate "$image:$fingerprint$digest" "" web
 
 # A skip ends the deploy job before the Push component builds the image again.
 job() {
-  (cd "$root" && env -u CI_PIPELINE_SOURCE PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
+  (cd "$root" && env PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
     bash -euc '. scripts/ci/deploy-gate-env.sh; echo "Push deploys $GIT_COMMIT"') | grep '^Push deploys' || true
 }
 [ -z "$(job "$image:$fingerprint$digest")" ] || fail "a skipped deploy still ran"
@@ -125,7 +128,7 @@ cat >"$tmp/bin/kubectl" <<'EOF'
 printf 'registry.example/slopkit-rig/relay:%s' "${KUBECONFIG:-kubectl-default}"
 EOF
 sees() {
-  env -u KUBECONFIG PATH="$tmp/bin:$PATH" "$@" bash "$root/scripts/deploy-gate.sh" |
+  env PATH="$tmp/bin:$PATH" "$@" bash "$root/scripts/deploy-gate.sh" |
     sed -n 's/^deploy-gate: live image .*relay:\(.*\) -> .*/\1/p'
 }
 [ "$(sees PUSH_DEPLOY_KUBECONFIG_SLOPKIT_RIG=/app.kubeconfig)" = /app.kubeconfig ] ||
