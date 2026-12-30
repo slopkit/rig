@@ -23,7 +23,7 @@
   version,
 }:
 let
-  analyticsHash = "sha256-77sCr3NR+OmorebRAmqw7CURmoGWhohATam8jEdLOjM=";
+  analyticsHash = "sha256-4BQd4jjBqKrv/FbV+tPV1hdH/SANthUTe1yLYdNQ9+k=";
   common = {
     inherit version src;
     nativeBuildInputs = [
@@ -63,7 +63,7 @@ in
       buildAndTestSubdir = "rig-cli";
       cargoLock = {
         lockFile = ../rig-cli/Cargo.lock;
-        outputHashes."slopkit-analytics-0.3.0" = analyticsHash;
+        outputHashes."slopkit-analytics-0.3.1" = analyticsHash;
       };
       postInstall = ''
         wrapProgram $out/bin/rig --suffix PATH : ${runtimePath}
@@ -87,7 +87,7 @@ in
       ];
       cargoLock = {
         lockFile = ../runtime-rs/Cargo.lock;
-        outputHashes."slopkit-analytics-0.3.0" = analyticsHash;
+        outputHashes."slopkit-analytics-0.3.1" = analyticsHash;
       };
       postInstall = ''
         wrapProgram $out/bin/rig-runtime --suffix PATH : ${runtimePath}
