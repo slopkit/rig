@@ -44,6 +44,7 @@ use rig_runtime_core::web::{
     directory_size_bytes, format_size, format_uptime_now, list_start_agent_options, read_cookie,
     sessions_rss_bytes, token_cookie_header, TOKEN_COOKIE,
 };
+use tower_http::compression::CompressionLayer;
 
 use crate::reject::unauthorized;
 use crate::AppState;
@@ -103,6 +104,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
             redeem_login_ticket,
         ))
         .layer(axum::middleware::from_fn(no_store_html))
+        // An open page fetches itself whole every few seconds. Only here, not
+        // for the whole router: compression would hold back the events of a
+        // stream, and an API answer can hold a token, which its compressed
+        // size could give away. No page does.
+        .layer(CompressionLayer::new())
 }
 
 /// Every server-rendered page must be fetched, not reused from the browser
@@ -2188,6 +2194,42 @@ GITLAB_HOST=gitlab.techtailors.net\n",
                 .and_then(|value| value.to_str().ok()),
             Some("no-store")
         );
+    }
+
+    /// A browser gets pages compressed; a client that does not ask, and every
+    /// route outside this module, plain.
+    #[tokio::test]
+    async fn pages_are_compressed_for_a_client_that_asks() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let fetch = |path: &str, encodings: Option<&str>| {
+            let mut request = get(path, None);
+            if let Some(encodings) = encodings {
+                request
+                    .headers_mut()
+                    .insert(header::ACCEPT_ENCODING, encodings.parse().unwrap());
+            }
+            let app = router(state.clone());
+            async move {
+                let response = app.oneshot(request).await.expect("router");
+                assert_eq!(response.status(), StatusCode::OK);
+                let gzip = response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .is_some_and(|value| value == "gzip");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (gzip, body)
+            }
+        };
+        let (gzip, plain) = fetch("/", None).await;
+        assert!(!gzip && plain.starts_with(b"<!"));
+        let (gzip, small) = fetch("/", Some("gzip, deflate, br")).await;
+        assert!(gzip && small.starts_with(&[0x1f, 0x8b]));
+        assert!(small.len() * 3 < plain.len(), "{}", small.len());
+        let (gzip, _) = fetch("/healthz", Some("gzip")).await;
+        assert!(!gzip);
     }
 
     /// Saving the token on a session page returns to that page.
