@@ -18,17 +18,23 @@ use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_create::spec_from_record;
 use crate::session_turn::run_and_settle;
 use crate::sessions::{LifecycleDefaults, SessionRegistry, ShutdownBudget};
+use crate::store::SessionStore;
 use rig_core::session_wire::SessionLifecycle;
 
+/// Remove a session's row: outright when no transcript is kept, else as a
+/// tombstone that keeps the transcript for the retention window.
+fn forget(db: &SessionStore, retention: Duration, id: &str) -> Result<bool, RigError> {
+    if retention.is_zero() {
+        db.delete(id)
+    } else {
+        db.tombstone(id, &now_rfc3339_millis())
+    }
+}
+
 impl SessionRegistry {
-    /// Remove a session's row: outright when no transcript is kept, else as a
-    /// tombstone that keeps the transcript for the retention window.
+    /// [`forget`] in this registry's store.
     pub(crate) fn forget(&self, id: &str) -> Result<bool, RigError> {
-        if self.transcript_retention().is_zero() {
-            self.db.delete(id)
-        } else {
-            self.db.tombstone(id, &now_rfc3339_millis())
-        }
+        forget(&self.db, self.transcript_retention(), id)
     }
 
     /// Ensure the session's runtime (its services) is up before delivering
@@ -277,7 +283,7 @@ impl SessionRegistry {
         let _runtime = if self.transcript_retention().is_zero() {
             None
         } else {
-            Some(runtime.lock().await)
+            Some(runtime.lock_owned().await)
         };
         if record.status == SessionStatus::Unbound {
             return self.forget(&record.id);
@@ -292,7 +298,15 @@ impl SessionRegistry {
             self.bridge.flush(&record.id);
         }
         self.bridge.clear(&record.id);
-        self.forget(&record.id)
+        // A long session has many rows to delete. The lock goes with it, for a
+        // caller that does not wait for the end.
+        let (db, retention) = (self.db.clone(), self.transcript_retention());
+        tokio::task::spawn_blocking(move || {
+            let _runtime = _runtime;
+            forget(&db, retention, &record.id)
+        })
+        .await
+        .map_err(|e| RigError::new(format!("cannot delete the session: {e}")))?
     }
 
     /// Delete a session that is still unbound. Under its create lock, so a
