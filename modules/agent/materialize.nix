@@ -332,20 +332,22 @@ let
   # Compiled here, so the runtime serves what the image holds and nothing else
   # builds. `chat-modules/` exists only in an image that has some.
   chatModuleBuilds = lib.concatStrings (
-    lib.imap0 (i: m: ''
-      mkdir -p "$out/chat-modules"
-      ${pkgs.esbuild}/bin/esbuild --loader=tsx --format=esm --target=es2022 --minify \
-        --jsx=transform --jsx-factory=createElement --jsx-fragment=Fragment \
-        < "${m.source}" > "$out/chat-modules/${lib.fixedWidthNumber 2 i}-${m.layer}.js"
-    '') (
-      lib.concatMap (
-        layer:
-        map (source: {
-          inherit source;
-          layer = layer.name;
-        }) (layer.chatModules or [ ])
-      ) composeLayers
-    )
+    lib.imap0
+      (i: m: ''
+        mkdir -p "$out/chat-modules"
+        ${pkgs.esbuild}/bin/esbuild --loader=tsx --format=esm --target=es2022 --minify \
+          --jsx=transform --jsx-factory=createElement --jsx-fragment=Fragment \
+          < "${m.source}" > "$out/chat-modules/${lib.fixedWidthNumber 2 i}-${m.layer}.js"
+      '')
+      (
+        lib.concatMap (
+          layer:
+          map (source: {
+            inherit source;
+            layer = layer.name;
+          }) (layer.chatModules or [ ])
+        ) composeLayers
+      )
   );
 
   escapeToml = s: lib.replaceStrings [ "\\" "\"" ] [ "\\\\" "\\\"" ] s;
