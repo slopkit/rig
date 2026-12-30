@@ -224,6 +224,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - A harness can no longer fill the runtime's memory with one endless line: a message over 32 MiB is dropped and logged.
 - A home token that its home no longer holds is revoked. A home that was deleted, stopped or updated while a login minted its token could leave a valid one behind, or lose the one it had.
 - Replacing a token (`POST /v1/tokens` with `replaces`) lost its personal home: the next login opened a new, empty one. The home now goes with the token.
+- `rig acp`, `attach`, `shell`, `exec` and `logs` give up after 15 seconds on a runtime that does not answer, as every other command does. They waited 133 seconds on a network that drops packets, and for good on a runtime that hangs.
 - A session whose token was revoked right after the request that created it could still start. It stays archived.
 - Fetching many versions of a home's artifact at once went past the limit on kept versions and could fill the runner's disk. The runtime fetches one version of a source at a time, and a home that asks for a second one meanwhile gets `429`.
 - A tokenless trigger's session came back as the runtime's operator, with the operator's secrets, after a restart recovered its create, after renewal from recycling, or after its agent was rebound: those recreates dropped `triggerKey`. They now keep the bag (jti), `creatorToken` and `triggerKey`.

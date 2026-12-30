@@ -166,16 +166,38 @@ pub(crate) async fn connect_ws_path(
             }
         }
     }
+    open_ws(endpoint, request, |e| connect_error_message(&e, endpoint)).await
+}
+
+/// How long a runtime may take to answer a WebSocket request, as for every other
+/// request of [`super::client::RuntimeClient`]. The answer waits for nothing
+/// there, and without a limit a network that drops packets holds an editor's
+/// `rig acp` for minutes, and a runtime that hangs holds it for good.
+const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn open_ws(
+    endpoint: &RuntimeEndpoint,
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    message: impl Fn(String) -> String,
+) -> Result<Ws, RigError> {
     let connector = Some(if endpoint.insecure_tls {
         insecure_connector()
     } else {
         secure_connector()?
     });
-    let (ws, _response) =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector)
-            .await
-            .map_err(|e| RigError::new(connect_error_message(&e.to_string(), endpoint)))?;
-    Ok(ws)
+    let open = tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector);
+    match tokio::time::timeout(OPEN_TIMEOUT, open).await {
+        Ok(Ok((ws, _response))) => Ok(ws),
+        Ok(Err(e)) => Err(RigError::new(message(e.to_string()))),
+        Err(_) => Err(RigError::with_hint(
+            format!(
+                "{} did not answer within {} seconds",
+                endpoint.base_url,
+                OPEN_TIMEOUT.as_secs()
+            ),
+            "is the runtime up? run `rig runtime start`",
+        )),
+    }
 }
 
 /// A TLS failure on a remote runtime is almost always a certificate the CLI does
@@ -245,16 +267,10 @@ async fn connect(
     let request = url
         .into_client_request()
         .map_err(|e| RigError::new(format!("invalid attach URL: {e}")))?;
-    let connector = Some(if endpoint.insecure_tls {
-        insecure_connector()
-    } else {
-        secure_connector()?
-    });
-    let (ws, _response) =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector)
-            .await
-            .map_err(|e| RigError::new(format!("attach websocket error: {e}")))?;
-    Ok(ws)
+    open_ws(endpoint, request, |e| {
+        format!("attach websocket error: {e}")
+    })
+    .await
 }
 
 /// Attach, returning the accumulated output (used by `--script`).
@@ -418,6 +434,25 @@ async fn interactive_mode(mut ws: Ws) -> Result<String, RigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runtime_that_never_answers_ends_the_wait() {
+        // Accepts the connection, and that is all.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = RuntimeEndpoint {
+            base_url: format!("http://{}", silent.local_addr().unwrap()),
+            token: "t".to_string(),
+            insecure_tls: false,
+        };
+        let limit = OPEN_TIMEOUT * 2;
+        let open = tokio::time::timeout(limit, connect_ws_path(&endpoint, "/v1/acp"));
+        let error = open.await.expect("no limit").unwrap_err();
+        assert!(
+            error.message.contains("did not answer within 15 seconds"),
+            "{}",
+            error.message
+        );
+    }
 
     #[test]
     fn resize_frame_is_five_bytes_big_endian() {
