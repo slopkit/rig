@@ -160,23 +160,24 @@ pub(crate) fn git_binary() -> Result<String, RigError> {
         .ok_or_else(|| RigError::new("git is not on PATH"))
 }
 
-/// Parse `git status --porcelain=v1` output (newline separated, one entry per
-/// changed path). Rename entries read `XY OLD -> NEW`; the destination is kept.
+/// Parse `git status --porcelain=v1 -z` output: NUL-separated `XY PATH` entries
+/// with the paths unquoted. A rename or copy is followed by its old path, which
+/// is dropped.
 pub fn parse_porcelain(output: &str) -> Vec<GitStatusEntry> {
     let mut entries = Vec::new();
-    for line in output.lines() {
-        if line.len() < 3 {
+    let mut fields = output.split_terminator('\0');
+    while let Some(field) = fields.next() {
+        let Some((status, path)) = field.split_at_checked(3) else {
             continue;
+        };
+        let status = status[..2].to_string();
+        if status.contains(['R', 'C']) {
+            fields.next();
         }
-        let status = line[..2].to_string();
-        let raw = line[3..].to_string();
-        let path = raw
-            .rsplit_once(" -> ")
-            .map(|(_, new)| new.to_string())
-            .unwrap_or(raw)
-            .trim_matches('"')
-            .to_string();
-        entries.push(GitStatusEntry { status, path });
+        entries.push(GitStatusEntry {
+            status,
+            path: path.to_string(),
+        });
     }
     entries
 }
@@ -193,7 +194,7 @@ pub fn git_status(workdir: &Path, user: Option<Identity>) -> Result<GitStatus, R
     let porcelain = run_git(
         workdir,
         user,
-        &["status", "--porcelain=v1", "--untracked-files=all"],
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
     let entries = parse_porcelain(&porcelain);
     Ok(GitStatus {
@@ -215,13 +216,17 @@ pub fn workdir_files(workdir: &Path, user: Option<Identity>, limit: usize) -> Ve
     if let Ok(output) = git_output(
         workdir,
         user,
-        &["ls-files", "--cached", "--others", "--exclude-standard"],
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
     ) {
         if output.status.success() {
             let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
+                .split_terminator('\0')
                 .map(str::to_string)
                 .collect();
             files.sort();
@@ -244,18 +249,13 @@ pub fn git_untracked(
     user: Option<Identity>,
     path: Option<&str>,
 ) -> Result<Vec<String>, RigError> {
-    let mut args = vec!["ls-files", "--others", "--exclude-standard"];
+    let mut args = vec!["ls-files", "-z", "--others", "--exclude-standard"];
     if let Some(path) = path {
         args.push("--");
         args.push(path);
     }
     let output = run_git(workdir, user, &args)?;
-    Ok(output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
+    Ok(output.split_terminator('\0').map(str::to_string).collect())
 }
 
 /// Working tree vs `HEAD`, with untracked files listed separately. A repository
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn parses_porcelain_codes_and_renames() {
-        let entries = parse_porcelain("?? new.txt\n M src/a.rs\nR  old.txt -> new.txt\n");
+        let entries = parse_porcelain("?? new.txt\0 M src/a.rs\0R  new.txt\0old.txt\0");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].status, "??");
         assert_eq!(entries[0].path, "new.txt");
@@ -383,6 +383,31 @@ mod tests {
         assert!(files.iter().any(|f| f == "sub/untracked.txt"));
         assert!(!files.iter().any(|f| f == "ignored.txt"));
         assert!(!files.iter().any(|f| f.starts_with(".git/")));
+    }
+
+    #[test]
+    fn names_git_would_quote_come_back_as_they_are() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let names = [" a -> b", "café.txt", "say \"hi\".txt"];
+        for name in names {
+            std::fs::write(path.join(name), "x\n").unwrap();
+        }
+        let status = git_status(path, None).unwrap();
+        let listed: Vec<&str> = status.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(listed, names);
+        assert_eq!(workdir_files(path, None, MAX_SESSION_PATHS), names);
+        assert_eq!(git_untracked(path, None, None).unwrap(), names);
     }
 
     #[test]

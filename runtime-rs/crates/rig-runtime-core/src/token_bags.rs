@@ -610,14 +610,16 @@ impl TokenBags {
             (None, wanted) => wanted,
         };
         let now = now_millis();
-        let mut expires_at = match (request.expires_at, request.ttl_ms) {
-            (Some(at), _) if at > 0 => at,
-            (_, Some(ttl)) if ttl > 0 => now.saturating_add(ttl),
-            _ => 0,
+        // Zero is no expiry; a time before now is refused, not read as none.
+        let wanted = match (request.expires_at, request.ttl_ms) {
+            (Some(at), _) if at != 0 => Some(at),
+            (_, Some(ttl)) if ttl != 0 => Some(now.saturating_add(ttl)),
+            _ => None,
         };
-        if expires_at != 0 && expires_at <= now {
+        if wanted.is_some_and(|at| at <= now) {
             return Err(TokenError::Invalid("the expiry is in the past".into()));
         }
+        let mut expires_at = wanted.unwrap_or(0);
         if minter.expires_at != 0 {
             if expires_at == 0 {
                 expires_at = minter.expires_at;
@@ -1255,6 +1257,37 @@ mod tests {
             scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
             ..MintRequest::default()
         }
+    }
+
+    #[test]
+    fn an_expiry_in_the_past_is_refused() {
+        let r = runner();
+        for (ttl_ms, expires_at) in [
+            (Some(-1), None),
+            (Some(i64::MIN), None),
+            (Some(-now_millis()), None),
+            (None, Some(-1)),
+            (None, Some(1)),
+        ] {
+            let minted = r.bags().mint(
+                &r.admin(),
+                MintRequest {
+                    ttl_ms,
+                    expires_at,
+                    ..request(&[scope::ACP])
+                },
+            );
+            assert!(
+                matches!(minted, Err(TokenError::Invalid(_))),
+                "{ttl_ms:?} {expires_at:?}"
+            );
+        }
+        // Zero is how a caller asks for no expiry.
+        let forever = MintRequest {
+            ttl_ms: Some(0),
+            ..request(&[scope::ACP])
+        };
+        assert_eq!(r.mint(&r.admin(), forever).1.expires_at, 0);
     }
 
     #[test]

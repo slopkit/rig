@@ -155,22 +155,21 @@ pub fn unusable_default(book: &RunnerBook) -> Option<&str> {
 }
 
 /// Save a runner. A pinned DID that changed is refused: the key behind that
-/// name is not the one first trusted. The first runner saved becomes the
+/// name is not the one first trusted. A runner saved without a DID keeps the
+/// pinned one: its identity could not be read this time. The first runner saved becomes the
 /// default, and `make_default` makes this one the default.
 pub fn add(
     paths: &Paths,
-    runner: SavedRunner,
+    mut runner: SavedRunner,
     make_default: bool,
 ) -> Result<SavedRunner, RigError> {
     if runner.token.trim().is_empty() && !crate::runtime::ssh::is_ssh_url(&runner.url) {
         return Err(RigError::new("a runner needs a non-empty token"));
     }
     let mut book = load(paths);
-    if let (Some(pinned), Some(seen)) = (
-        book.get(&runner.name).and_then(|r| r.did.clone()),
-        runner.did.as_deref(),
-    ) {
-        if pinned != seen {
+    if let Some(pinned) = book.get(&runner.name).and_then(|r| r.did.clone()) {
+        let seen = runner.did.get_or_insert_with(|| pinned.clone());
+        if pinned != *seen {
             return Err(RigError::with_hint(
                 format!(
                     "runner '{}' now presents {seen}, not the {pinned} it was added with",
@@ -278,6 +277,15 @@ mod tests {
             load(&paths).get("prod").unwrap().did.as_deref(),
             Some("did:key:zA")
         );
+    }
+
+    #[test]
+    fn saving_a_runner_without_a_did_keeps_the_pinned_one() {
+        let (_dir, paths) = paths();
+        add(&paths, runner("prod", Some("did:key:zA")), false).unwrap();
+        let saved = add(&paths, runner("prod", None), false).unwrap();
+        assert_eq!(saved.did.as_deref(), Some("did:key:zA"));
+        assert!(add(&paths, runner("prod", Some("did:key:zB")), false).is_err());
     }
 
     #[test]
