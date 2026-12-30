@@ -649,8 +649,15 @@ async fn run_pty(
 ) -> Result<u32, String> {
     let mut pty = PtyProcess::spawn(argv, guest_workdir, terminal.cols, terminal.rows)
         .map_err(|err| format!("no terminal: {err}"))?;
+    // Input the program has no room for yet; nothing more is taken until it has.
+    let mut typed: Option<Vec<u8>> = None;
     loop {
         tokio::select! {
+            room = pty.input.clone().reserve_owned(), if typed.is_some() => {
+                if let (Ok(room), Some(data)) = (room, typed.take()) {
+                    room.send(data);
+                }
+            }
             bytes = pty.output.recv() => match bytes {
                 Some(bytes) => {
                     if !write.send(0, &bytes).await {
@@ -660,8 +667,8 @@ async fn run_pty(
                 }
                 None => break,
             },
-            item = input.recv() => match item {
-                Some(Input::Data(data)) => pty.write(&data),
+            item = input.recv(), if typed.is_none() => match item {
+                Some(Input::Data(data)) => typed = Some(data),
                 Some(Input::Resize(cols, rows)) => pty.resize(cols, rows),
                 // A terminal has no half-close; the shell ends on its own.
                 Some(Input::Eof) => {}
