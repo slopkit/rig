@@ -273,6 +273,25 @@ publish-cli:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
+# Orange, never red: a page of https://rig.slopkit.dev names an older Rig than
+# the version just published; the log lists the pages. It stops nothing: update
+# slopkit/rig-website, then run the job again. The script is slopkit/cram's, the
+# one behind `cram:website-version` in the products that release through it.
+website:version:
+  tags:
+    - nix
+  stage: release
+  needs:
+    - set-version
+    - publish-cli
+  allow_failure: true
+  script:
+    - git clone --quiet --depth 1 "https://${CI_SERVER_HOST}/slopkit/cram.git" .cram-src
+    - nix shell --inputs-from ./.cram-src nixpkgs#perl -c bash .cram-src/templates/release/scripts/website-version.sh rig "$RIG_RELEASE_VERSION" https://rig.slopkit.dev
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *rig_code_changes
+
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
 # jobs; this job only compiles for tests/lints.
@@ -513,7 +532,7 @@ deploy:
   # Skip the rollout when the runtime image is byte-identical to the one that is
   # already running: a docs, CLI, layer or release-only commit must not restart
   # a session. `deploy-gate.sh` exports the content-addressed image tag and the
-  # skip flag the `wait` job reads.
+  # skip flag, which ends the job before the Push component's script.
   before_script:
     - !reference [.push:ci-before, before_script]
     # A child process cannot export into this shell, so the gate writes the
@@ -538,9 +557,6 @@ wait:
   needs:
     - job: deploy
       optional: true
-  script:
-    - . scripts/ci/wait-gate.sh
-    - !reference [.push:wait, script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
