@@ -36,4 +36,5 @@ ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "s
 url = "2"
 
 [dev-dependencies]
+rig-client = { path = "../rig-client", features = ["acp"] }
 tempfile = "3"
