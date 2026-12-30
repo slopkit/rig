@@ -125,7 +125,9 @@ picks the source: inventory first, registry only, or offline. Without it a diges
 resolves locally first, and a tag asks the registry first and falls back to the inventory
 when the registry is unreachable, so a pulled image runs offline.
 `nix copy` walks `narinfo` and stores each path once — two agents that share a
-layer, or two layers that share glibc, reuse the same cache object. The runtime
+layer, or two layers that share glibc, reuse the same cache object. Most nix versions
+walk one round trip at a time, so a second nix (`with_warm_narinfos`, a dry-run build)
+fills nix's narinfo cache beside it, eight requests at a time. It decides nothing. The runtime
 realizes into `$RIG_DATA_DIR/store` (on the relay PVC). Push credentials come from
 the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name:tag` walks
 `repositories` in the user-global config (`$XDG_CONFIG_HOME/rig/config.toml`). See
