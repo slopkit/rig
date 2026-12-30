@@ -5,13 +5,13 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::log::runtime_log;
-use crate::schemas::WorkdirSpec;
-use crate::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
-use crate::session_names::{allocate_from_base, image_name_base, is_nato_sibling};
+use crate::session_names::{image_name_base, is_nato_sibling};
 use crate::sessions::SessionRegistry;
 use crate::triggers::catalog::{TriggerDecl, TriggersFile};
 use crate::triggers::mustache::render_template;
+use rig_core::session_wire::{SessionWork, WorkdirSpec};
 
 /// Mustache render context: `{ payload, headers, query, body }`.
 #[derive(Debug, Clone, Default)]
@@ -126,18 +126,12 @@ pub fn trigger_env_key_allowed(key: &str) -> bool {
         || SUFFIXES.iter().any(|s| upper.ends_with(s)))
 }
 
-/// The image an agent ref names, as session names and triggers compare it:
-/// `repo.slopkit.dev/agency-developer:latest` and `agency-developer` are one.
-fn agent_base(agent: &str) -> String {
-    image_name_base(agent).unwrap_or_else(|_| agent.to_string())
-}
-
 /// A trigger's identity: `<agent>:<provider>:<route>` (the agent's image
 /// name, the provider id, the route path without slashes at either end).
 pub fn trigger_key(agent: &str, provider: &str, route: &str) -> String {
     format!(
         "{}:{provider}:{}",
-        agent_base(agent),
+        default_session_name(agent),
         route.trim_matches('/')
     )
 }
@@ -157,7 +151,7 @@ pub fn trigger_may_reuse(
     caller: Option<&crate::tokens::Token>,
     key: Option<&str>,
 ) -> bool {
-    if agent_base(&session.agent) != agent_base(agent) {
+    if default_session_name(&session.agent) != default_session_name(agent) {
         return false;
     }
     match caller {
@@ -171,6 +165,8 @@ pub fn trigger_may_reuse(
     }
 }
 
+/// The image an agent ref names, as session names and triggers compare it:
+/// `repo.slopkit.dev/agency-developer:latest` and `agency-developer` are one.
 pub fn default_session_name(agent: &str) -> String {
     image_name_base(agent).unwrap_or_else(|_| agent.to_string())
 }
@@ -312,7 +308,10 @@ pub async fn resolve_trigger_session(
 ) -> ResolvedTriggerSession {
     let canonical = &target.session_name;
     let caller = target.caller.as_ref();
-    let key = target.trigger.clone().unwrap_or_else(|| agent_base(agent));
+    let key = target
+        .trigger
+        .clone()
+        .unwrap_or_else(|| default_session_name(agent));
     let may_reuse =
         |session: &SessionRecord| trigger_may_reuse(session, agent, caller, Some(key.as_str()));
 
@@ -348,7 +347,7 @@ pub async fn resolve_trigger_session(
         .into_iter()
         .filter_map(|s| s.name)
         .collect();
-    let name = allocate_from_base(canonical, &taken);
+    let name = registry.free_name(canonical, taken).ok();
     create_trigger_session(registry, agent, target, name).await
 }
 
@@ -445,10 +444,12 @@ async fn create_trigger_session(
         home_seed: None,
         bag: target.bag.clone(),
         creator_token: target.creator_token.clone(),
-        trigger_key: target
-            .caller
-            .is_none()
-            .then(|| target.trigger.clone().unwrap_or_else(|| agent_base(agent))),
+        trigger_key: target.caller.is_none().then(|| {
+            target
+                .trigger
+                .clone()
+                .unwrap_or_else(|| default_session_name(agent))
+        }),
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {
@@ -568,6 +569,7 @@ pub async fn deliver_trigger_prompts(
                 SessionWork {
                     prompt: Some(prompt),
                     context,
+                    author: None,
                 },
             )
             .await

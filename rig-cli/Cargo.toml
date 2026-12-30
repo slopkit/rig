@@ -24,8 +24,6 @@ tokio = { version = "1", features = ["rt", "time", "macros", "signal", "sync", "
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rcgen = "0.13"
 crossterm = "0.28"
-sha2 = "0.10"
-hmac = "0.12"
 hex = "0.4"
 
 toml = "0.8"
@@ -52,7 +50,6 @@ secretspec = { version = "0.21", default-features = false }
 [dev-dependencies]
 assert_cmd = "2"
 tempfile = "3"
-predicates = "3"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
@@ -65,3 +62,10 @@ lto = "thin"
 codegen-units = 16
 panic = "abort"
 strip = true
+
+# Full debug info is most of target/. Panics keep file and line for our own code.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -151,6 +151,11 @@ async fn mint(
         return no_jwt();
     };
     let request = body.map(|Json(body)| body).unwrap_or_default();
+    // The keys log in as the new token at once, the home follows below.
+    let _handing_over = match request.replaces {
+        Some(_) => Some(crate::homes::HANDING_OVER.write().await),
+        None => None,
+    };
     match bags.mint(&token, request) {
         Ok(minted) => {
             // The minter always sees what it minted: a child descends from
@@ -165,6 +170,7 @@ async fn mint(
                 // The replaced token's sessions move first, so retiring its
                 // descendants' below never reaches them.
                 let moved = hand_over(&state, old, &minted.jti).await;
+                crate::ssh_server::recheck_logins();
                 let descendants: Vec<String> = minted
                     .revoked
                     .iter()
@@ -192,20 +198,15 @@ async fn mint(
 /// whose token was rotated keeps its threads. Returns how many moved; a store
 /// failure is logged and counts none.
 async fn hand_over(state: &AppState, old: &str, new: &str) -> usize {
-    let registry = state.registry.clone();
-    let (old, new) = (old.to_string(), new.to_string());
-    let moved = tokio::task::spawn_blocking(move || {
-        registry.transfer_token_sessions(&old, &new).map_err(|err| {
+    match state.registry.transfer_token_sessions(old, new).await {
+        Ok(ids) => ids.len(),
+        Err(err) => {
             tracing::warn!(
                 "token {new} replaces {old}: sessions not moved: {}",
                 err.message
             );
-        })
-    })
-    .await;
-    match moved {
-        Ok(Ok(ids)) => ids.len(),
-        _ => 0,
+            0
+        }
     }
 }
 
@@ -273,6 +274,7 @@ pub(crate) async fn retire_sessions(
     jtis: &[String],
     opaque_id: Option<&str>,
 ) -> Vec<String> {
+    crate::ssh_server::recheck_logins();
     let ids = match state.registry.sessions_created_by(jtis, opaque_id) {
         Ok(ids) => ids,
         Err(err) => {

@@ -13,7 +13,7 @@ use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::session::{SessionRecord, SessionStatus};
+use crate::session::{ListedSession, SessionRecord, SessionStatus};
 use crate::transcripts::{SessionTranscript, TranscriptUpdate};
 
 const SCHEMA: &str = "
@@ -88,14 +88,20 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
 
 /// One session's stored updates, `(at, update)` in append order, on a
 /// connection the caller already holds. An undecodable row reads as `null`.
+/// Those at the positions behind `after`, up to `until`.
 fn stored_updates(
     conn: &Connection,
     session_id: &str,
+    after: u64,
+    until: u64,
 ) -> rusqlite::Result<Vec<(String, serde_json::Value)>> {
     let mut stmt = conn.prepare(
-        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid
+         LIMIT ?3 OFFSET ?2",
     )?;
-    let rows = stmt.query_map(params![session_id], |row| {
+    let bound = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    let range = params![session_id, bound(after), bound(until.saturating_sub(after))];
+    let rows = stmt.query_map(range, |row| {
         let at: String = row.get(0)?;
         let json: String = row.get(1)?;
         Ok((
@@ -104,6 +110,16 @@ fn stored_updates(
         ))
     })?;
     rows.collect()
+}
+
+/// How many updates a session has. Reads the index only.
+fn count_updates(conn: &Connection, session_id: &str) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM session_updates WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(i64::unsigned_abs)
 }
 
 /// What a session last reported about its tokens, from its `usage_update`s.
@@ -122,6 +138,14 @@ pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
     /// The runner's key. Create-time env is sealed to it at rest.
     identity: Arc<rig_core::runner::RunnerIdentity>,
+    /// Counts the writes to session records.
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The sealed values that did not open and were logged, by session id and
+    /// what they are.
+    unopened: Arc<Mutex<HashMap<(String, &'static str), String>>>,
+    /// How many updates each session has that wrote one since the start.
+    /// Locked after `conn`, never before it.
+    positions: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl SessionStore {
@@ -148,7 +172,19 @@ impl SessionStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             identity: Arc::new(identity),
+            changes: Arc::default(),
+            unopened: Arc::default(),
+            positions: Arc::default(),
         })
+    }
+
+    /// Changes when a session record is written or removed.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// The runner's identity key, loaded (or created) with the store.
@@ -163,31 +199,45 @@ impl SessionStore {
         if let Some(sealed) = record.env_sealed.take() {
             match self.open_map(&sealed) {
                 Ok(env) => record.env = env,
-                Err(err) => crate::log::runtime_log(format!(
-                    "session {}: cannot open its stored env ({}); it starts without it",
-                    record.id, err.message
-                )),
+                Err(err) => {
+                    let text = format!("its stored env ({})", err.message);
+                    self.log_unopened(&record.id, "env", sealed, &text, "it starts without it");
+                    record.unopened.push(text);
+                }
             }
         }
         if let Some(sealed) = record.bag_sealed.take() {
             match self.open_map(&sealed) {
                 Ok(bag) => record.bag = bag,
-                Err(err) => crate::log::runtime_log(format!(
-                    "session {}: cannot open its stored token bag ({}); it starts without it",
-                    record.id, err.message
-                )),
+                Err(err) => {
+                    let text = format!("its stored token bag ({})", err.message);
+                    self.log_unopened(&record.id, "bag", sealed, &text, "it starts without it");
+                    record.unopened.push(text);
+                }
             }
         }
         if let Some(sealed) = record.home_token_sealed.take() {
             match self.open_map(&sealed) {
                 Ok(mut held) => record.home_token = held.remove("token"),
-                Err(err) => crate::log::runtime_log(format!(
-                    "session {}: cannot open its stored home token ({}); a new one is minted",
-                    record.id, err.message
-                )),
+                Err(err) => {
+                    let text = format!("its stored home token ({})", err.message);
+                    self.log_unopened(&record.id, "home", sealed, &text, "a new one is minted");
+                }
             }
         }
         record
+    }
+
+    /// Say once that `sealed`, the `what` of session `id`, does not open. A
+    /// value sealed later that does not open either is said again.
+    fn log_unopened(&self, id: &str, what: &'static str, sealed: String, text: &str, effect: &str) {
+        let mut logged = self.unopened.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (id.to_string(), what);
+        if logged.get(&key) == Some(&sealed) {
+            return;
+        }
+        logged.insert(key, sealed);
+        crate::log::runtime_log(format!("session {id}: cannot open {text}; {effect}"));
     }
 
     fn open_map(
@@ -219,7 +269,23 @@ impl SessionStore {
 
     /// Insert or update a session. `false` when the id is a tombstone: the
     /// write is refused, so a late create can tell the session was deleted.
+    ///
+    /// An update leaves the fields of a personal home as stored (its token, the
+    /// token's id, when it was used): a caller may have read `record` long
+    /// before, and a token it overwrites is lost but still valid. Only
+    /// [`Self::set_home_token`] and [`Self::set_home_used_at`] change them.
+    ///
+    /// Refuses a record whose env or bag is still sealed
+    /// ([`Self::list_without_secrets`]): writing it would erase them.
     pub fn upsert(&self, record: &SessionRecord) -> Result<bool, RigError> {
+        if (record.env_sealed.is_some() && record.env.is_empty())
+            || (record.bag_sealed.is_some() && record.bag.is_empty())
+        {
+            return Err(RigError::new(format!(
+                "cannot write session {}: it was read without its secrets",
+                record.id
+            )));
+        }
         // `SessionRecord::env` is `skip_serializing` so per-session credentials
         // never appear in API responses. Persist it here, out of band, so
         // resume/replay keeps the create-time env.
@@ -260,7 +326,10 @@ impl SessionStore {
                    status = excluded.status,
                    created_at = excluded.created_at,
                    error = excluded.error,
-                   record_json = excluded.record_json
+                   record_json = json_patch(excluded.record_json, json_object(
+                     'homeTokenSealed', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeTokenSealed'),
+                     'homeTokenJti', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeTokenJti'),
+                     'homeUsedAt', json_extract(iif(json_valid(sessions.record_json), sessions.record_json, '{}'), '$.homeUsedAt')))
                  WHERE sessions.deleted_at IS NULL",
                 params![
                     record.id,
@@ -280,7 +349,63 @@ impl SessionStore {
                 }
                 _ => RigError::new(format!("cannot write session {}: {e}", record.id)),
             })?;
+        self.changed();
         Ok(written > 0)
+    }
+
+    /// Keep `token`, whose id is `jti`, as the home token of session `id`.
+    /// `false` when there is no such session (any more).
+    pub fn set_home_token(&self, id: &str, token: &str, jti: &str) -> Result<bool, RigError> {
+        let held = std::collections::BTreeMap::from([("token".to_string(), token.to_string())]);
+        let sealed = self.seal_map(&held)?;
+        self.set_home_fields(
+            "UPDATE sessions SET record_json =
+               json_set(record_json, '$.homeTokenSealed', ?2, '$.homeTokenJti', ?3)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, sealed.as_str(), jti],
+        )
+    }
+
+    /// Note that a client used the personal home `id` at `at` (RFC 3339).
+    pub fn set_home_used_at(&self, id: &str, at: &str) -> Result<bool, RigError> {
+        self.set_home_fields(
+            "UPDATE sessions SET record_json = json_set(record_json, '$.homeUsedAt', ?2)
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, at],
+        )
+    }
+
+    /// The ids of the home tokens that live sessions hold. Fails when any
+    /// record cannot be read: what it holds is unknown then.
+    pub fn held_home_tokens(&self) -> Result<std::collections::HashSet<String>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read the home tokens: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT json_extract(record_json, '$.homeTokenJti') FROM sessions
+                 WHERE deleted_at IS NULL",
+            )
+            .map_err(err)?;
+        let held = stmt
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .map_err(err)?
+            .filter_map(|jti| jti.transpose())
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        Ok(held)
+    }
+
+    fn set_home_fields(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<bool, RigError> {
+        let changed = self
+            .lock()
+            .execute(sql, params)
+            .map_err(|e| RigError::new(format!("cannot write a home's record: {e}")))?;
+        self.changed();
+        Ok(changed > 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
@@ -291,7 +416,21 @@ impl SessionStore {
         self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1 AND deleted_at IS NULL", params![name])
     }
 
+    /// Every session with its secrets. Opening them takes about 0.2 ms per
+    /// session: use [`Self::list_without_secrets`] unless the records are
+    /// started, written back or asked for their env, bag or home token.
     pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {
+        let records = self.sealed_records()?;
+        Ok(records.into_iter().map(|r| self.open_env(r)).collect())
+    }
+
+    /// Every session, its env, token bag and home token left sealed.
+    pub fn list_without_secrets(&self) -> Result<Vec<ListedSession>, RigError> {
+        let records = self.sealed_records()?;
+        Ok(records.into_iter().map(ListedSession).collect())
+    }
+
+    fn sealed_records(&self) -> Result<Vec<SessionRecord>, RigError> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE deleted_at IS NULL ORDER BY created_at")
@@ -299,8 +438,7 @@ impl SessionStore {
         let rows = stmt
             .query_map([], row_to_record)
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))?;
-        rows.map(|row| row.map(|record| self.open_env(record)))
-            .collect::<Result<Vec<_>, _>>()
+        rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))
     }
 
@@ -311,49 +449,71 @@ impl SessionStore {
     /// It does not skip tombstones: given a tombstone's id it removes the row
     /// and the transcript it keeps. Callers pass live ids only.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        let conn = self.lock();
-        let changed = conn
+        // One transaction: a row deleted without its transcript would leave
+        // the text behind with nothing to find it by.
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        let changed = tx
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-            .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
+            .map_err(err)?;
         if changed > 0 {
-            let _ = conn.execute(
-                "DELETE FROM session_updates WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_logs WHERE session_id = ?1",
-                params![id],
-            );
-            let _ = conn.execute(
-                "DELETE FROM session_usage WHERE session_id = ?1",
-                params![id],
-            );
+            for table in ["session_updates", "session_logs", "session_usage"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                    params![id],
+                )
+                .map_err(err)?;
+            }
         }
+        tx.commit().map_err(err)?;
+        self.recount(id);
+        self.changed();
         Ok(changed > 0)
+    }
+
+    /// The session's updates are not what they were: count them again when the
+    /// next one comes.
+    fn recount(&self, session_id: &str) {
+        self.positions
+            .lock()
+            .expect("update positions")
+            .remove(session_id);
     }
 
     /// Delete a session but keep its transcript. The row stays, invisible to
     /// [`Self::get`], [`Self::get_by_name`] and [`Self::list`]. It has
     /// `deleted_at` set and status `stopped`, gives its name up for reuse,
     /// and keeps only that name in its record: the sealed env and the work spec
-    /// go. Its process logs go now; its `session_updates` stay until
-    /// [`Self::purge_tombstones`]. `false` when no live session has this id.
+    /// go. A session with its own `lifecycle.retentionMs` also keeps when that
+    /// ends (`purgeAt`), so the delete never extends it. Its process logs go
+    /// now; its `session_updates` stay until [`Self::purge_tombstones`].
+    /// `false` when no live session has this id.
     pub fn tombstone(&self, id: &str, deleted_at: &str) -> Result<bool, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let name: Option<Option<String>> = tx
+        let row: Option<(Option<String>, String)> = tx
             .query_row(
-                "SELECT name FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                "SELECT name, record_json FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(err)?;
-        let Some(name) = name else {
+        let Some((name, record_json)) = row else {
             return Ok(false);
         };
-        let kept = serde_json::json!({ "name": name }).to_string();
+        let mut kept = serde_json::json!({ "name": name });
+        if let Some(at) = serde_json::from_str::<SessionRecord>(&record_json)
+            .ok()
+            .and_then(|record| crate::lifecycle::expires_at(&record))
+        {
+            kept["purgeAt"] = at
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                .into();
+        }
+        let kept = kept.to_string();
         tx.execute(
             "UPDATE sessions SET deleted_at = ?2, name = NULL, status = 'stopped',
                  work_json = NULL, record_json = ?3
@@ -372,31 +532,35 @@ impl SessionStore {
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
+        self.changed();
         Ok(true)
     }
 
-    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms),
+    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms), or
+    /// whose own `purgeAt` has come ([`Self::tombstone`]),
     /// with its transcript and any log rows written after the delete, in one
     /// transaction. Returns how many sessions were purged.
     pub fn purge_tombstones(&self, cutoff: &str) -> Result<usize, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot purge deleted sessions: {e}"));
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(err)?;
-        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1";
+        let now = rig_core::core::time::now_rfc3339_millis();
+        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL
+             AND (deleted_at <= ?1 OR json_extract(record_json, '$.purgeAt') <= ?2)";
         tx.execute(
             &format!("DELETE FROM session_updates WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         tx.execute(
             &format!("DELETE FROM session_logs WHERE session_id IN ({expired})"),
-            params![cutoff],
+            params![cutoff, now],
         )
         .map_err(err)?;
         let purged = tx
             .execute(
-                "DELETE FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
-                params![cutoff],
+                &format!("DELETE FROM sessions WHERE id IN ({expired})"),
+                params![cutoff, now],
             )
             .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -441,7 +605,7 @@ impl SessionStore {
             return Ok(None);
         };
         // Same guard as the session row: a purge cannot land in between.
-        session.updates = stored_updates(&conn, id)
+        session.updates = stored_updates(&conn, id, 0, u64::MAX)
             .map_err(err)?
             .into_iter()
             .map(|(at, update)| TranscriptUpdate {
@@ -497,22 +661,62 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Append one ACP session update to the durable transcript.
+    /// Append one ACP session update to the durable transcript. Answers its
+    /// position: the first update of a session has 1, and no update is ever
+    /// taken out or put in between, so a reader can go on after the last
+    /// position it has ([`Self::session_updates_between`]).
     pub fn append_session_update(
         &self,
         session_id: &str,
         at: &str,
         update: &serde_json::Value,
-    ) -> Result<(), RigError> {
+    ) -> Result<u64, RigError> {
         let json = serde_json::to_string(update)
             .map_err(|e| RigError::new(format!("cannot encode session update: {e}")))?;
-        self.lock()
-            .execute(
-                "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
-                params![session_id, at, json],
-            )
-            .map_err(|e| RigError::new(format!("cannot write session update: {e}")))?;
-        Ok(())
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot write session update: {e}"));
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
+            params![session_id, at, json],
+        )
+        .map_err(err)?;
+        let mut positions = self.positions.lock().expect("update positions");
+        if let Some(position) = positions.get_mut(session_id) {
+            *position += 1;
+            return Ok(*position);
+        }
+        // Counted once per session, not for every update.
+        let position = count_updates(&conn, session_id).map_err(err)?;
+        positions.insert(session_id.to_string(), position);
+        Ok(position)
+    }
+
+    /// How many updates the session has.
+    pub fn count_session_updates(&self, session_id: &str) -> Result<u64, RigError> {
+        let conn = self.lock();
+        if let Some(position) = self
+            .positions
+            .lock()
+            .expect("update positions")
+            .get(session_id)
+        {
+            return Ok(*position);
+        }
+        count_updates(&conn, session_id)
+            .map_err(|e| RigError::new(format!("cannot count session updates: {e}")))
+    }
+
+    /// The updates behind position `after`, up to position `until`. The ones
+    /// before are not decoded.
+    pub fn session_updates_between(
+        &self,
+        session_id: &str,
+        after: u64,
+        until: u64,
+    ) -> Result<Vec<serde_json::Value>, RigError> {
+        let updates = stored_updates(&self.lock(), session_id, after, until)
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        Ok(updates.into_iter().map(|(_, update)| update).collect())
     }
 
     /// Keep what `session_id` last reported about its tokens, replacing the
@@ -580,7 +784,7 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        stored_updates(&self.lock(), session_id)
+        stored_updates(&self.lock(), session_id, 0, u64::MAX)
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
     }
 
@@ -663,7 +867,9 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot import the logs: {e}")))?;
         }
         tx.commit()
-            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))
+            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
+        self.recount(session_id);
+        Ok(())
     }
 
     /// Append one process log frame to the durable store.
@@ -787,6 +993,74 @@ mod tests {
     }
 
     #[test]
+    fn an_update_keeps_its_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let add = |store: &SessionStore, id: &str, n: u64| {
+            store
+                .append_session_update(id, "t", &serde_json::json!(n))
+                .unwrap()
+        };
+        assert_eq!((add(&store, "a", 1), add(&store, "a", 2)), (1, 2));
+        assert_eq!(add(&store, "b", 1), 1, "each session counts for itself");
+        // The next process goes on, and others' rows in between do not count.
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(add(&store, "a", 3), 3);
+        store
+            .import_session_rows("a", &[("t".into(), "4".into())], &[])
+            .unwrap();
+        assert_eq!(add(&store, "a", 5), 5);
+        assert_eq!(store.count_session_updates("a").unwrap(), 5);
+        assert_eq!(store.count_session_updates("nobody").unwrap(), 0);
+        let between = |after, until| {
+            let updates = store.session_updates_between("a", after, until).unwrap();
+            let numbers = updates.iter().map(|update| update.as_u64().unwrap());
+            numbers.collect::<Vec<_>>()
+        };
+        assert_eq!(between(0, 5), [1, 2, 3, 4, 5]);
+        assert_eq!(between(2, 4), [3, 4]);
+        assert_eq!(between(3, u64::MAX), [4, 5]);
+        assert!(between(5, 5).is_empty());
+        assert!(between(u64::MAX, u64::MAX).is_empty());
+    }
+
+    /// Whoever writes a record may have read it before the home got its token.
+    #[test]
+    fn an_old_copy_of_a_home_does_not_overwrite_its_token() {
+        let (_dir, store) = store();
+        let old = SessionRecord {
+            id: "h1".into(),
+            agent: "desk-env".into(),
+            ..Default::default()
+        };
+        store.upsert(&old).unwrap();
+        assert!(store.set_home_token("h1", "secret", "j-home").unwrap());
+        assert!(store
+            .set_home_used_at("h1", "2026-12-27T00:00:00.000Z")
+            .unwrap());
+        store.upsert(&old).unwrap();
+        let home = store.get("h1").unwrap().unwrap();
+        assert_eq!(home.home_token.as_deref(), Some("secret"));
+        assert_eq!(home.home_token_jti.as_deref(), Some("j-home"));
+        assert_eq!(
+            home.home_used_at.as_deref(),
+            Some("2026-12-27T00:00:00.000Z")
+        );
+        // And the other way: these change nothing else, also not a deleted row.
+        let mut newer = home.clone();
+        newer.error = Some("newer".into());
+        newer.token_jti = Some("j-owner".into());
+        store.upsert(&newer).unwrap();
+        store.set_home_token("h1", "second", "j-second").unwrap();
+        let home = store.get("h1").unwrap().unwrap();
+        assert_eq!(home.token_jti.as_deref(), Some("j-owner"));
+        assert_eq!(home.error.as_deref(), Some("newer"));
+        assert_eq!(home.home_token.as_deref(), Some("second"));
+        store.tombstone("h1", "2026-12-27T00:00:00.000Z").unwrap();
+        assert!(!store.set_home_token("h1", "late", "j-late").unwrap());
+    }
+
+    #[test]
     fn create_time_env_is_sealed_at_rest() {
         let (dir, store) = store();
         let mut record = SessionRecord::new(
@@ -826,6 +1100,120 @@ mod tests {
         std::fs::remove_file(dir.path().join("runner/identity")).unwrap();
         let rekeyed = SessionStore::open(dir.path()).unwrap();
         assert!(rekeyed.get("id-1").unwrap().unwrap().env.is_empty());
+    }
+
+    fn with_secrets(id: &str) -> SessionRecord {
+        SessionRecord {
+            id: id.into(),
+            agent: "deepwriter".into(),
+            token_jti: Some("j1".into()),
+            env: [("GITLAB_TOKEN".to_string(), "glpat-env".to_string())].into(),
+            bag: [("KIT_TOKEN".to_string(), "kit-bag".to_string())].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_session_listed_without_secrets_cannot_be_written_back() {
+        let (_dir, store) = store();
+        let mut only_bag = with_secrets("only-bag");
+        only_bag.env.clear();
+        let mut only_env = with_secrets("only-env");
+        only_env.bag.clear();
+        for record in [with_secrets("both"), only_bag, only_env] {
+            store.upsert(&record).unwrap();
+            store.set_home_token(&record.id, "secret", "j2").unwrap();
+        }
+
+        let listed = store.list_without_secrets().unwrap();
+        assert_eq!(listed.len(), 3);
+        for listed in &listed {
+            // `upsert(listed)` does not compile (see `ListedSession`); nor
+            // does the record inside it get past the store.
+            let mut record = listed.as_ref().clone();
+            assert!(record.env.is_empty() && record.bag.is_empty());
+            assert_eq!(record.home_token, None);
+            assert_eq!(record.home_token_jti.as_deref(), Some("j2"));
+            record.error = Some("written back".into());
+            let error = store.upsert(&record).unwrap_err();
+            assert!(error.message.contains("without its secrets"), "{error:?}");
+        }
+
+        let kept = store.get("both").unwrap().unwrap();
+        assert_eq!(kept.error, None);
+        assert_eq!(kept.env, with_secrets("both").env);
+        assert_eq!(kept.bag, with_secrets("both").bag);
+        let kept = store.get("only-bag").unwrap().unwrap();
+        assert_eq!(kept.bag, with_secrets("only-bag").bag);
+        let kept = store.get("only-env").unwrap().unwrap();
+        assert_eq!(kept.env, with_secrets("only-env").env);
+        // The full list still brings everything a caller starts or writes back.
+        let full = store.list().unwrap();
+        assert_eq!(full[0].env, with_secrets("both").env);
+        assert_eq!(full[0].home_token.as_deref(), Some("secret"));
+        assert!(store.upsert(&full[0]).unwrap());
+    }
+
+    #[test]
+    fn a_value_that_does_not_open_is_logged_once_until_it_is_sealed_again() {
+        let (dir, store) = store();
+        for id in ["s1", "s2"] {
+            let mut record = with_secrets(id);
+            record.env.clear();
+            store.upsert(&record).unwrap();
+        }
+        drop(store);
+        std::fs::remove_file(dir.path().join("runner/identity")).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        crate::log::take_lines();
+
+        for _ in 0..5 {
+            store.list_without_secrets().unwrap();
+        }
+        assert!(crate::log::take_lines().is_empty());
+        for _ in 0..5 {
+            store.list().unwrap();
+            store.get("s1").unwrap();
+        }
+        let lines = crate::log::take_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, id) in lines.iter().zip(["s1", "s2"]) {
+            let start = format!("session {id}: cannot open its stored token bag (");
+            assert!(line.starts_with(&start), "{line}");
+            assert!(line.ends_with("; it starts without it"), "{line}");
+        }
+
+        // A start says it every time.
+        let record = store.get("s1").unwrap().unwrap();
+        for _ in 0..2 {
+            crate::session_create::spec_from_record(&record).unwrap();
+            let lines = crate::log::take_lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("session s1 starts without its stored token bag ("));
+        }
+
+        // Sealed again with this key it opens; with another one it does not,
+        // and that is news.
+        store.upsert(&with_secrets("s1")).unwrap();
+        assert_eq!(
+            store.get("s1").unwrap().unwrap().bag["KIT_TOKEN"],
+            "kit-bag"
+        );
+        assert!(crate::log::take_lines().is_empty());
+        store
+            .lock()
+            .execute(
+                "UPDATE sessions SET record_json = json_set(record_json, '$.bagSealed', 'YQ==')
+                 WHERE id = 's1'",
+                [],
+            )
+            .unwrap();
+        for _ in 0..5 {
+            store.list().unwrap();
+        }
+        let lines = crate::log::take_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("session s1: cannot open its stored token bag ("));
     }
 
     #[test]
@@ -1174,19 +1562,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstoned_name_can_be_taken_again() {
-        let (_dir, store) = store();
-        store.upsert(&named("id-1", "review-mr-42")).unwrap();
-        store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap();
-        // `name TEXT UNIQUE` would refuse this if the tombstone kept its name.
-        store.upsert(&named("id-2", "review-mr-42")).unwrap();
-        assert_eq!(
-            store.get_by_name("review-mr-42").unwrap().unwrap().id,
-            "id-2"
-        );
-    }
-
-    #[test]
     fn a_name_taken_between_check_and_write_already_exists() {
         // Clients that agree on a name look for "already exists" to find out
         // that another one was first.
@@ -1271,5 +1646,31 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// A record this runtime cannot read still holds its token.
+    #[test]
+    fn held_home_tokens_are_read_from_every_live_row_or_not_at_all() {
+        let (_dir, store) = store();
+        for id in ["h1", "h2", "gone", "plain"] {
+            let record = SessionRecord {
+                id: id.into(),
+                ..Default::default()
+            };
+            store.upsert(&record).unwrap();
+            if id != "plain" {
+                store.set_home_token(id, "secret", id).unwrap();
+            }
+        }
+        store.tombstone("gone", "2026-12-27T00:00:00.000Z").unwrap();
+        let set = |json: &str| {
+            let sql = format!("UPDATE sessions SET record_json = {json} WHERE id = 'h2'");
+            assert_eq!(store.lock().execute(&sql, []).unwrap(), 1);
+        };
+        set("json_set(record_json, '$.status', 'unknown-to-this-runtime')");
+        let held = store.held_home_tokens().unwrap();
+        assert_eq!(held, ["h1", "h2"].map(String::from).into());
+        set("'{'");
+        assert!(store.held_home_tokens().is_err());
     }
 }

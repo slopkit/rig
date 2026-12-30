@@ -12,14 +12,20 @@ use std::time::Duration;
 
 use rig_core::core::error::RigError;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::oneshot;
 
+use crate::lines::next_line;
 use crate::log::runtime_log;
 use crate::version::runtime_version;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+
+/// What each MCP server adds to the limit of `session/new` and `session/load`.
+/// OpenCode answers them only after it has started the servers, one after the
+/// other, and gives up on a hung one after about 37 seconds.
+const MCP_SERVER_START_MS: u64 = 45_000;
 
 pub type UpdateCallback = Arc<dyn Fn(&Value) + Send + Sync>;
 
@@ -163,9 +169,19 @@ struct UpdateSlot {
     on_update: Option<UpdateCallback>,
 }
 
+/// Replace the models the session knows while keeping the one the harness
+/// started with: a bare agent pick goes back to it after a switch.
+fn update_models(inner: &Inner, fresh: HarnessModels) {
+    let mut slot = inner.models.lock().expect("acp models");
+    let initial = slot.as_ref().and_then(|known| known.initial.clone());
+    *slot = Some(HarnessModels { initial, ..fresh });
+}
+
 struct Inner {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    /// Requests waiting for a reply. `None` once the harness's stdout has
+    /// ended: no reply can come any more.
+    pending: Mutex<Option<HashMap<u64, oneshot::Sender<Value>>>>,
     updates: Mutex<Option<UpdateSlot>>,
     permission_ids: Mutex<HashSet<u64>>,
     session_id: Mutex<String>,
@@ -228,9 +244,7 @@ impl AcpWorkClient {
         }
         // A set_config_option answer carries the full option set again.
         if let Some(fresh) = HarnessModels::from_result(&answer["result"]) {
-            let mut slot = self.inner.models.lock().expect("acp models");
-            let initial = slot.as_ref().and_then(|known| known.initial.clone());
-            *slot = Some(HarnessModels { initial, ..fresh });
+            update_models(&self.inner, fresh);
         }
         runtime_log(format!("ACP harness model set to {model} via {method}"));
         Ok(())
@@ -280,14 +294,18 @@ impl AcpWorkClient {
         }
     }
 
+    /// The reply to request `id`. Fails at once when the harness is gone.
+    fn expect_reply(&self, id: u64) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(pending) = self.inner.pending.lock().expect("acp pending").as_mut() {
+            pending.insert(id, tx);
+        }
+        rx
+    }
+
     async fn request(&self, method: &str, params: Value) -> (u64, oneshot::Receiver<Value>) {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .pending
-            .lock()
-            .expect("acp pending")
-            .insert(id, tx);
+        let rx = self.expect_reply(id);
         self.write_line(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await;
         (id, rx)
@@ -312,12 +330,13 @@ impl AcpWorkClient {
         &self,
         previous: &str,
         guest_workdir: &str,
+        mcp_servers: &[Value],
         timeout: u64,
     ) -> Result<Option<(String, Value)>, RigError> {
         let (_id, rx) = self
             .request(
                 "session/load",
-                json!({"sessionId": previous, "cwd": guest_workdir, "mcpServers": []}),
+                json!({"sessionId": previous, "cwd": guest_workdir, "mcpServers": mcp_servers}),
             )
             .await;
         let loaded = AcpWorkClient::await_response(rx, timeout).await?;
@@ -348,12 +367,7 @@ impl AcpWorkClient {
             updates: Vec::new(),
             on_update,
         });
-        let (tx, rx) = oneshot::channel();
-        self.inner
-            .pending
-            .lock()
-            .expect("acp pending")
-            .insert(id, tx);
+        let rx = self.expect_reply(id);
         let session_id = self.session_id();
         self.write_line(&json!({
             "jsonrpc": "2.0",
@@ -390,7 +404,9 @@ impl AcpWorkClient {
         };
 
         let mut updates = self.take_updates();
-        self.inner.pending.lock().expect("acp pending").remove(&id);
+        if let Some(pending) = self.inner.pending.lock().expect("acp pending").as_mut() {
+            pending.remove(&id);
+        }
         self.inner
             .permission_ids
             .lock()
@@ -447,16 +463,20 @@ impl AcpWorkClient {
 /// restarted harness (deploy, crash, resume) continues the agent's context
 /// rather than silently beginning a new conversation. A harness without the
 /// capability, or a load the harness refuses, falls back to `session/new`.
+///
+/// `mcp_servers` goes with both calls ([`crate::session_mcp::acp_mcp_servers`]):
+/// a harness keeps no server of a conversation it loads.
 pub async fn connect_acp_work(
     stdin: ChildStdin,
     stdout: ChildStdout,
     handshake_timeout_ms: Option<u64>,
     guest_workdir: &str,
+    mcp_servers: &[Value],
     resume: Option<&str>,
 ) -> Result<AcpWorkClient, RigError> {
     let inner = Arc::new(Inner {
         stdin: tokio::sync::Mutex::new(Some(stdin)),
-        pending: Mutex::new(HashMap::new()),
+        pending: Mutex::new(Some(HashMap::new())),
         updates: Mutex::new(None),
         permission_ids: Mutex::new(HashSet::new()),
         session_id: Mutex::new(String::new()),
@@ -494,12 +514,13 @@ pub async fn connect_acp_work(
         ));
     }
 
+    let timeout = timeout + MCP_SERVER_START_MS * mcp_servers.len() as u64;
     let can_load = initialize["result"]["agentCapabilities"]["loadSession"]
         .as_bool()
         .unwrap_or(false);
     let resumed = match resume.map(str::trim).filter(|id| !id.is_empty()) {
         Some(previous) if can_load => client
-            .load_session(previous, guest_workdir, timeout)
+            .load_session(previous, guest_workdir, mcp_servers, timeout)
             .await
             .unwrap_or_else(|err| {
                 runtime_log(format!(
@@ -525,7 +546,7 @@ pub async fn connect_acp_work(
     let (_id, rx) = client
         .request(
             "session/new",
-            json!({"cwd": guest_workdir, "mcpServers": []}),
+            json!({"cwd": guest_workdir, "mcpServers": mcp_servers}),
         )
         .await;
     let created = match AcpWorkClient::await_response(rx, timeout).await {
@@ -549,19 +570,25 @@ pub async fn connect_acp_work(
     Ok(client)
 }
 
+/// Longest message a harness may send. It runs what the session's user wants,
+/// so the runtime does not hold more of it than this.
+const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+
 fn spawn_reader(inner: Arc<Inner>, stdout: ChildStdout) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.trim().is_empty() {
+        let mut stdout = BufReader::new(stdout);
+        while let Ok(Some(line)) = next_line(&mut stdout, MAX_MESSAGE_BYTES).await {
+            if line.cut {
+                runtime_log(format!(
+                    "a harness sent a message over {MAX_MESSAGE_BYTES} bytes; dropped it"
+                ));
                 continue;
             }
-            if let Ok(message) = serde_json::from_str::<Value>(&line) {
+            if let Ok(message) = serde_json::from_slice::<Value>(&line.bytes) {
                 dispatch(&inner, message).await;
             }
         }
-        let mut pending = inner.pending.lock().expect("acp pending");
-        pending.clear();
+        inner.pending.lock().expect("acp pending").take();
     });
 }
 
@@ -582,9 +609,7 @@ async fn dispatch(inner: &Arc<Inner>, message: Value) {
             // Keep the models current and leave the update out of the turn.
             if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
                 if let Some(fresh) = HarnessModels::from_result(&update) {
-                    let mut slot = inner.models.lock().expect("acp models");
-                    let initial = slot.as_ref().and_then(|known| known.initial.clone());
-                    *slot = Some(HarnessModels { initial, ..fresh });
+                    update_models(inner, fresh);
                 }
                 return;
             }
@@ -643,7 +668,13 @@ async fn dispatch(inner: &Arc<Inner>, message: Value) {
         return;
     }
     if let Some(id) = id {
-        if let Some(tx) = inner.pending.lock().expect("acp pending").remove(&id) {
+        let waiting = inner
+            .pending
+            .lock()
+            .expect("acp pending")
+            .as_mut()
+            .and_then(|pending| pending.remove(&id));
+        if let Some(tx) = waiting {
             let _ = tx.send(message);
         }
     }
@@ -753,6 +784,23 @@ mod tests {
     /// One ACP agent on a real child process: it answers `initialize`, then
     /// either `session/load` or `session/new` depending on `script`.
     async fn connect(script: &str, resume: Option<&str>) -> (AcpWorkClient, tokio::process::Child) {
+        connect_with(script, &[], resume).await
+    }
+
+    async fn connect_with(
+        script: &str,
+        mcp_servers: &[Value],
+        resume: Option<&str>,
+    ) -> (AcpWorkClient, tokio::process::Child) {
+        connect_within(5_000, script, mcp_servers, resume).await
+    }
+
+    async fn connect_within(
+        timeout_ms: u64,
+        script: &str,
+        mcp_servers: &[Value],
+        resume: Option<&str>,
+    ) -> (AcpWorkClient, tokio::process::Child) {
         let mut child = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -763,9 +811,16 @@ mod tests {
             .expect("spawn stub ACP agent");
         let stdin = child.stdin.take().expect("stub stdin");
         let stdout = child.stdout.take().expect("stub stdout");
-        let client = connect_acp_work(stdin, stdout, Some(5_000), "/home/agent/workdir", resume)
-            .await
-            .expect("connect");
+        let client = connect_acp_work(
+            stdin,
+            stdout,
+            Some(timeout_ms),
+            "/home/agent/workdir",
+            mcp_servers,
+            resume,
+        )
+        .await
+        .expect("connect");
         (client, child)
     }
 
@@ -829,6 +884,86 @@ done
         let (client, _child) = connect(AGENT_REFUSES_LOAD, Some("previous-1")).await;
         assert_eq!(client.session_id(), "fresh");
         client.close();
+    }
+
+    #[tokio::test]
+    async fn the_mcp_servers_go_with_a_new_and_a_loaded_conversation() {
+        // Refuses the load, so one connection makes both calls; keeps them.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("requests");
+        let script = AGENT_REFUSES_LOAD.replace(
+            "do\n",
+            &format!("do\n  printf '%s\\n' \"$line\" >> '{}'\n", log.display()),
+        );
+        let servers =
+            [json!({"name": "diagram", "command": "/bin/diagram", "args": ["-u"], "env": []})];
+        let (client, _child) = connect_with(&script, &servers, Some("previous-1")).await;
+        client.close();
+        let requests: Vec<Value> = std::fs::read_to_string(&log)
+            .expect("requests")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        for method in ["session/load", "session/new"] {
+            let request = requests
+                .iter()
+                .find(|request| request["method"] == method)
+                .unwrap_or_else(|| panic!("no {method}"));
+            assert_eq!(request["params"]["mcpServers"], json!(servers), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_harness_that_dies_in_the_handshake_fails_at_once() {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *) exit 1 ;;
+  esac
+done
+"#;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn stub ACP agent");
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let started = std::time::Instant::now();
+        let connected = connect_acp_work(
+            stdin,
+            stdout,
+            None,
+            "/home/agent/workdir",
+            &[],
+            Some("previous-1"),
+        )
+        .await;
+        assert!(connected.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_slow_mcp_server_does_not_cost_the_conversation() {
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *'"method":"session/load"'*) sleep 3; printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+  esac
+done
+"#;
+        let servers = [json!({"name": "slow", "command": "/bin/slow", "args": [], "env": []})];
+        // The load takes longer than the handshake limit, not than the server's.
+        for (servers, expected) in [(&servers[..], "previous-1"), (&[], "fresh")] {
+            let (client, _child) = connect_within(2_000, script, servers, Some("previous-1")).await;
+            assert_eq!(client.session_id(), expected);
+            client.close();
+        }
     }
 
     /// Offers two models in a `model` select and accepts a switch to either;

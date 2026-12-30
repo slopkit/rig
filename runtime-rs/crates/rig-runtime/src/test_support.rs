@@ -125,7 +125,7 @@ pub(crate) const DEAD_REPOSITORY: &str = "repositories = [\"http://127.0.0.1:1\"
 
 pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
     dead_repository_config();
-    let registry = SessionRegistry::new(
+    let mut registry = SessionRegistry::new(
         dir,
         dir,
         LifecycleDefaults {
@@ -134,6 +134,10 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         },
     )
     .expect("registry");
+    registry.own_bridge();
+    registry.set_homes(
+        rig_runtime_core::homes::HomeLogins::parse("desk=desk-env").expect("home logins"),
+    );
     let tokens = open_tokens("global-token", dir, &registry).expect("tokens");
     AppState {
         token: Arc::new("global-token".to_string()),
@@ -588,4 +592,24 @@ fn a_test_dir_removes_read_only_store_paths() {
     std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
     drop(dir);
     assert!(!path.exists(), "{} was left behind", path.display());
+}
+
+/// A create of `agent` with nothing else said.
+pub(crate) fn spec_named(agent: &str) -> rig_runtime_core::session::SessionSpec {
+    rig_runtime_core::session::SessionSpec {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: None,
+        agent: agent.to_string(),
+        backend: "nix".to_string(),
+        work: None,
+        workdir: None,
+        guest_workdir: None,
+        env: Default::default(),
+        workspace: None,
+        pull: Default::default(),
+        home_seed: None,
+        bag: None,
+        creator_token: None,
+        trigger_key: None,
+    }
 }

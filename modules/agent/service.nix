@@ -55,5 +55,24 @@
       );
       default = null;
     };
+    turns = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.submodule {
+          options.settleMs = lib.mkOption {
+            type = lib.types.ints.positive;
+            default = 5000;
+            description = "How long the end of a turn waits for this service to settle it.";
+          };
+        }
+      );
+      default = null;
+      description = ''
+        The runtime tells the service about the session's turns: one JSON object
+        per line on its stdin when a turn starts, for what a harness says of each
+        tool call, and when the turn ended. The service answers the end with
+        `{"settled":"<turnId>"}` on stdout. It runs beside the agent and can
+        neither stop nor fail a turn (docs/architecture/sessions.md).
+      '';
+    };
   };
 }

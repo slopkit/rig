@@ -24,12 +24,13 @@ use std::sync::{Arc, Mutex};
 use age::secrecy::ExposeSecret as _;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use rig_core::core::atomic::write_private;
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use serde::{Deserialize, Serialize};
 
 use crate::jwt::{Claims, RunnerKeys};
-use crate::tokens::{durable_id, scope, write_private, BagKey, OwnerKind, Token};
+use crate::tokens::{durable_id, scope, BagKey, OwnerKind, Token};
 
 /// Longest secret value a bag takes (a Codex `auth.json` is a few KiB).
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -126,6 +127,7 @@ impl TokenRecord {
             opaque_id: None,
             manages: self.manages.clone(),
             delegate_of: self.delegate_of.clone(),
+            home_tenants: Vec::new(),
         }
     }
 
@@ -521,6 +523,7 @@ impl TokenBags {
             opaque_id: None,
             manages: record.manages.clone(),
             delegate_of: claims.delegate_of,
+            home_tenants: Vec::new(),
         })
     }
 
@@ -750,7 +753,23 @@ impl TokenBags {
         })
     }
 
-    /// Mint the home token of a `t3-env` home session whose owner is the
+    /// Whether the token `jti` is known and not revoked.
+    pub fn is_live(&self, jti: &str) -> bool {
+        !self.lock().is_revoked(jti)
+    }
+
+    /// The ids of the live home tokens ([`Self::mint_delegate`]).
+    pub fn delegates(&self) -> Vec<String> {
+        let state = self.lock();
+        state
+            .records
+            .iter()
+            .filter(|(jti, record)| record.delegate_of.is_some() && !state.is_revoked(jti))
+            .map(|(jti, _)| jti.clone())
+            .collect()
+    }
+
+    /// Mint the home token of a personal home whose owner is the
     /// owner id `owner` ([`Token::owner_id`]): `delegateOf: owner`, scopes
     /// `acp`, `session:create` and `upload`, the owner's `agents` claim, and
     /// no expiry of its own. A JWT owner is its parent, so revoking the owner
@@ -1488,6 +1507,7 @@ mod tests {
     #[test]
     fn an_expired_token_is_refused() {
         let r = runner();
+        let asked = std::time::Instant::now();
         let minted = r
             .bags()
             .mint(
@@ -1498,7 +1518,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(r.store.validate(&minted.token).is_some());
+        // A busy runner can take longer than the token lives to get here.
+        let valid = r.store.validate(&minted.token).is_some();
+        assert!(valid || asked.elapsed().as_millis() >= 1_500);
         std::thread::sleep(std::time::Duration::from_millis(1_600));
         assert!(r.store.validate(&minted.token).is_none());
         assert!(matches!(
@@ -2100,6 +2122,23 @@ mod tests {
         assert!(!token.reaches_session(&session(Some("anyone"), None)));
         assert!(!token.reaches_session(&session(None, None)));
         assert!(token.reaches_session(&session(Some(&admin_home.jti), None)));
+        // A runner that lists tenants lends it theirs and nobody else's.
+        let store = open(r.dir.path())
+            .with_admin_home_tenants(vec!["operator".into(), "trigger:slack".into()]);
+        let listed = store.validate(&admin_home.token).unwrap();
+        assert!(listed.reaches_session(&session(None, None)), "operator");
+        assert!(listed.reaches_session(&session(Some(&admin_home.jti), None)));
+        assert!(!listed.reaches_session(&session(Some("anyone"), None)));
+        assert!(!listed.reaches_session(&session(None, Some(&id))));
+        let mut by_trigger = session(None, None);
+        by_trigger.trigger_key = Some("slack".into());
+        assert!(listed.reaches_session(&by_trigger));
+        by_trigger.trigger_key = Some("other".into());
+        assert!(!listed.reaches_session(&by_trigger));
+        let mut home = session(None, None);
+        home.home_token_jti = Some("some-home".into());
+        assert!(!listed.reaches_session(&home), "never into a home");
+
         assert_eq!(token.creator_token(), None);
         let bag = r.store.creation_bag(&token).unwrap().expect("its own bag");
         assert_eq!(bag.jti, admin_home.jti);

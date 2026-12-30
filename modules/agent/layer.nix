@@ -1,6 +1,6 @@
 # Layer submodule — one composable agent capability pack.
 { lib }:
-{ name, config, ... }:
+{ ... }:
 {
   options = {
     description = lib.mkOption {
@@ -35,6 +35,16 @@
       description = ''
         The harness's interactive terminal (`rig attach`). Later compose
         entries win. Without one, attach follows the transcript read-only.
+      '';
+    };
+
+    home = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./home.nix { inherit lib; }));
+      default = null;
+      description = ''
+        What the runtime does for a session of this agent as its owner's
+        personal home. It takes effect only on a runner whose operator opened
+        the agent to logins. Later compose entries win.
       '';
     };
 
@@ -108,7 +118,7 @@
     services = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule (import ./service.nix { inherit lib; }));
       default = { };
-      description = "Session services this layer contributes. Collected like mcp. Same-name services merge: env is unioned (later keys win); command/ready/work take the later non-null value.";
+      description = "Session services this layer contributes. Collected like mcp. Same-name services merge: env is unioned (later keys win); command/ready/work/turns take the later non-null value.";
     };
 
     skillLinks = lib.mkOption {
@@ -159,7 +169,7 @@
     privileged = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Process ids (`harness:`/`service:`/`mcp:`) that get real secret env. Only `agent.layers.secret-guard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
+      description = "Process ids (`harness:`/`service:`) that get real secret env. Only `agent.layers.secret-guard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
     };
 
     sandbox = {

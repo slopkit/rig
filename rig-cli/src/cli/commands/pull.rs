@@ -71,11 +71,7 @@ fn pull_oci_image(reference: &str, out: &Output, started: Instant) -> i32 {
             emit_success(&pulled.image, image_kind(pulled.card.kind), None, started);
             0
         }
-        Err(err) => {
-            emit_failure(reference, AgentKind::Agent, &err, started);
-            out.error(&err);
-            1
-        }
+        Err(err) => fail_pull(reference, AgentKind::Agent, out, &err, started),
     }
 }
 
@@ -84,33 +80,21 @@ fn pull_published_image(reference: &str, cfg: &KitConfig, out: &Output, started:
         Ok(system) => system,
         Err(err) => {
             let err = RigError::from(err);
-            emit_failure(reference, AgentKind::Agent, &err, started);
-            out.error(&err);
-            return 1;
+            return fail_pull(reference, AgentKind::Agent, out, &err, started);
         }
     };
     let paths = Paths::from_env();
     let result = match pull_image(reference, cfg, system) {
         Ok(result) => result,
-        Err(err) => {
-            emit_failure(reference, AgentKind::Agent, &err, started);
-            out.error(&err);
-            return 1;
-        }
+        Err(err) => return fail_pull(reference, AgentKind::Agent, out, &err, started),
     };
     if let Err(err) = realize_pulled_image(&result, &paths.data_dir().join("store")) {
-        emit_failure(reference, AgentKind::Agent, &err, started);
-        out.error(&err);
-        return 1;
+        return fail_pull(reference, AgentKind::Agent, out, &err, started);
     }
 
     let mut db = match open_rig_db(paths.data_dir()) {
         Ok(db) => db,
-        Err(err) => {
-            emit_failure(reference, AgentKind::Agent, &err, started);
-            out.error(&err);
-            return 1;
-        }
+        Err(err) => return fail_pull(reference, AgentKind::Agent, out, &err, started),
     };
     if let Err(err) = record_pulled_image(
         &mut db,
@@ -121,9 +105,7 @@ fn pull_published_image(reference: &str, cfg: &KitConfig, out: &Output, started:
             materialize_store_path: result.materialize_store_path.clone(),
         },
     ) {
-        emit_failure(reference, AgentKind::Agent, &err, started);
-        out.error(&err);
-        return 1;
+        return fail_pull(reference, AgentKind::Agent, out, &err, started);
     }
 
     emit_success(
@@ -148,12 +130,20 @@ fn pull_flake_layer(reference: &str, cfg: &KitConfig, out: &Output, started: Ins
             out.human(&dest.to_string_lossy());
             0
         }
-        Err(err) => {
-            emit_failure(reference, AgentKind::Layer, &err, started);
-            out.error(&err);
-            1
-        }
+        Err(err) => fail_pull(reference, AgentKind::Layer, out, &err, started),
     }
+}
+
+fn fail_pull(
+    reference: &str,
+    kind: AgentKind,
+    out: &Output,
+    err: &RigError,
+    started: Instant,
+) -> i32 {
+    emit_failure(reference, kind, err, started);
+    out.error(err);
+    1
 }
 
 /// Map the card's image kind onto the analytics kind.

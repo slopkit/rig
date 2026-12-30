@@ -1,7 +1,7 @@
 {
   description = "SlopKit Rig monorepo";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  outputs = { self, nixpkgs }:
+  outputs = { nixpkgs, ... }:
     let
       engine = (import ./modules/agent/flake.nix).outputs { self = ./modules/agent; inherit nixpkgs; };
       bundledRig = engine // {
@@ -25,6 +25,31 @@
         let
           pkgs = nixpkgs.legacyPackages.${system};
           catalog = workspace.rig.catalog;
+          marketingLayer = workspace.rig.layers."marketing-skills";
+          marketingSkillFields = s: {
+            inherit (s) name repo skill rev hash;
+          };
+          expectedMarketingSkills = map (name: {
+            inherit name;
+            repo = "coreyhaines31/marketingskills";
+            skill = name;
+            rev = "52e78c716af775e50b80f72025413872aa0b09b5";
+            hash = "sha256-BRvCSVklxa6rcq8IwlAZpbAPdPUCBP292KlNfepitaU=";
+          }) [
+            "product-marketing"
+            "copywriting"
+            "copy-editing"
+            "seo-audit"
+            "ai-seo"
+            "schema"
+            "site-architecture"
+            "launch"
+          ];
+          marketingAgents = lib.filter (
+            a: lib.elem "marketing-skills" a.compose
+          ) (lib.attrValues catalog.agents);
+          openrouterGlm =
+            workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free";
         in {
           bundled-layer-compose = pkgs.runCommand "rig-bundled-layer-compose" { } ''
             test "${workspace.rig.layers.git.name}" = git
@@ -131,7 +156,7 @@
             ''
               test -f "$agent/runtime.json"
               jq -e '.lifecycle.idleTimeoutMs == 900000' "$agent/runtime.json" >/dev/null
-              jq -e '.lifecycle.recycleAfterMs == 82800000' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.recycleAfterMs == 82800000 and (.lifecycle | has("retentionMs") | not)' "$agent/runtime.json" >/dev/null
               jq -e '.lifecycle.keepPaths | type == "array"' "$agent/runtime.json" >/dev/null
               # The claude harness contributes its conversation-state paths to
               # every agent; the opencode layer contributes its data dir.
@@ -246,6 +271,229 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          bundled-cinetic-layer = pkgs.runCommand "rig-bundled-cinetic-layer" { } ''
+            test "${workspace.rig.layers.cinetic.name}" = cinetic
+            test "${builtins.concatStringsSep "," workspace.rig.layers.cinetic.compose}" = node
+            test "${toString (builtins.length workspace.rig.layers.cinetic.packages)}" -gt 0
+            test "${toString (builtins.length workspace.rig.layers.cinetic.skills)}" = 2
+            test "${builtins.concatStringsSep "," (map (s: s.name) workspace.rig.layers.cinetic.skills)}" = "cinetic,cinetic-studio"
+            test "${builtins.concatStringsSep "," (map (s: s.repo) workspace.rig.layers.cinetic.skills)}" = "Leonxlnx/cinetic,Leonxlnx/cinetic"
+            test "${builtins.concatStringsSep "," (map (s: s.rev) workspace.rig.layers.cinetic.skills)}" = "3f7836b6b7b49f09c4b9768d8930b1ca8004164b,3f7836b6b7b49f09c4b9768d8930b1ca8004164b"
+            test "${builtins.concatStringsSep "," (map (s: s.skill) workspace.rig.layers.cinetic.skills)}" = "cinetic,cinetic-studio"
+            test -n "${workspace.rig.layers.cinetic.secrets.CINETIC_BROWSER.default}"
+            test -n "${workspace.rig.layers.cinetic.secrets.CINETIC_NODE_MODULES.default}"
+            hosts="${builtins.concatStringsSep "," (map (n: n.domain) workspace.rig.layers.cinetic.sandbox.networkAllow)}"
+            test "$hosts" = "assets.mixkit.co,mixkit.co,cdn.coverr.co,coverr.co,isorepublic.com,burst.shopifycdn.com,opengameart.org,kenney.nl,incompetech.com,api.svgl.app,svgl.app,cdn.jsdelivr.net"
+            case "$hosts" in *"*"*) echo "wildcard egress host in cinetic: $hosts" >&2; exit 1;; esac
+            test "${builtins.concatStringsSep "," catalog.agents.cinetic-demo.compose}" = "base,node,cinetic,opencode,openrouter"
+            test "${catalog.agents.cinetic-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+            test "${catalog.agents.cinetic-demo.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
+            test "${builtins.concatStringsSep "," (lib.filter (n: builtins.elem "cinetic" catalog.agents.${n}.compose) (builtins.attrNames catalog.agents))}" = "cinetic-demo"
+            touch "$out"
+          '';
+          # Ponytail is skills, one AGENTS.md line and command files: it grants
+          # nothing, and only its demo composes it. The demo's model is set on
+          # the agent, so openrouter's other agents keep theirs. Then OpenCode
+          # in the demo's home, offline, offers each command with its command
+          # file's description: a skill of the same name would carry its own.
+          bundled-ponytail-layer =
+            let
+              ponytail = workspace.rig.layers.ponytail;
+              skillNames = [ "ponytail" "ponytail-review" "ponytail-audit" "ponytail-debt" ];
+              composers = builtins.filter
+                (n: builtins.elem "ponytail" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              onFreeModel = builtins.filter
+                (n: catalog.agents.${n}.models.default == "openrouter/z-ai/glm-5.3:free")
+                (builtins.attrNames catalog.agents);
+            in
+            pkgs.runCommand "rig-bundled-ponytail-layer"
+              {
+                agent = workspace.packages.${system}.agents-ponytail-demo;
+                nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," ponytail.compose}" = git
+                test '${builtins.toJSON (map (s: s.name) ponytail.skills)}' = '${builtins.toJSON skillNames}'
+                test "${builtins.toJSON (builtins.all (s: s.skill == s.name && s.repo == "DietrichGebert/ponytail"
+                  && s.rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                  && s.hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8=") ponytail.skills)}" = true
+                test '${builtins.toJSON { inherit (ponytail) packages hooks mcp secrets services tools privileged; }}' \
+                  = '{"hooks":[],"mcp":{},"packages":[],"privileged":[],"secrets":{},"services":{},"tools":{}}'
+                test '${builtins.toJSON ponytail.sandbox}' = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name}" = "GLM 5.3 (OpenRouter, free)"
+                test "${builtins.concatStringsSep "," composers}" = ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,pile-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
+                test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
+                test ! -e "$agent/.claude/commands"
+
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                cp -a "$agent/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+                export PATH="$agent/packages/bin:$PATH" OPENROUTER_API_KEY=sk-fake
+                cd "$HOME"
+                python3 -I ${./tests/opencode/acp-commands.py} .opencode/command ${builtins.concatStringsSep " " skillNames}
+                touch "$out"
+              '';
+          # The pile layer's three commands as an image has them, offline: git's
+          # password for Pile alone and from the file as it is now, the MCP
+          # server that a harness can start before there is a token, and the
+          # service that settles a turn at once where there is no Pile. A whole
+          # session needs a sandbox: scripts/test-pile-layer.sh.
+          bundled-pile-layer = pkgs.runCommand "rig-bundled-pile-layer"
+            {
+              agent = workspace.packages.${system}.agents-pile-demo;
+              nativeBuildInputs = [ pkgs.jq ];
+              # As the runtime sets it in a session.
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.pile-demo.compose}" = "base,shell,git,pile,opencode,openrouter"
+              jq -e '.services.pile == { command: ["pile-session", "turns"], env: {}, privileged: false, turns: { settleMs: 5000 } }' "$agent/services.json" >/dev/null
+              jq -e '.services.opencode | has("turns") | not' "$agent/services.json" >/dev/null
+              jq -e '.mcpServers.pile | .command == "pile-session" and .args == ["mcp"]
+                and (.env | keys == ["PILE_MCP", "PILE_ORG", "PILE_THREAD", "PILE_TOKEN_FILE", "PILE_URL"])' "$agent/mcp.json" >/dev/null
+
+              export HOME="$TMPDIR/home" PATH="$agent/packages/bin:$PATH"
+              mkdir -p "$HOME/.config/git"
+              cp "$agent/.config/git/config" "$HOME/.config/git/config"
+              cd "$HOME"
+              # No Pile: nothing is held up, and git gets no answer.
+              test "$(printf '%s\n' '{"event":"turnStarted","turnId":"t1"}' '{"event":"turnEnded","turnId":"t1","stopReason":"end_turn"}' \
+                | timeout 10 pile-session turns 2>/dev/null)" = '{"settled":"t1"}'
+
+              export PILE_URL=http://127.0.0.1:9 PILE_ORG=acme PILE_THREAD=t PILE_MCP=http://127.0.0.1:9/mcp/acme PILE_TOKEN_FILE="$HOME/token"
+              password() { printf 'url=%s\n' "$1" | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n 's/^password=//p'; }
+              for token in one two; do
+                echo "$token" > token
+                test "$(password http://127.0.0.1:9/acme/shop.git)" = "$token"
+              done
+              test -z "$(password https://example.com/acme/shop.git)"
+              rm token
+
+              # A harness starts it with the session, before the first token.
+              { printf '%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rig","version":"0"}}}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'; sleep 2; } | timeout 20 pile-session mcp > reply
+              jq -se 'any(.id == 1 and .result.capabilities.tools.listChanged) and any(.id == 2 and .result.tools == [])' reply >/dev/null \
+                || { cat reply >&2; exit 1; }
+              touch "$out"
+            '';
+          # Diagram-design declares its own Python, one pinned skill, the MCP
+          # server from the same tree and the two Google Fonts hosts, and only
+          # its demo composes it. Then the MCP entry, run as mcp.json says,
+          # answers tools/list, and OpenCode calls it; and the store paths the config text names (the
+          # browsers default, the MCP args' tree) are in the closure of the
+          # root a remote runtime copies, not only on the build host.
+          bundled-diagram-design-layer =
+            let
+              dd = workspace.rig.layers.diagram-design;
+              skill = builtins.head dd.skills;
+              server = dd.mcp.diagram-design;
+              composers = builtins.filter
+                (n: builtins.elem "diagram-design" catalog.agents.${n}.compose)
+                (builtins.attrNames catalog.agents);
+              root = workspace.packages.${system}.agents-diagram-design-demo-root;
+            in
+            pkgs.runCommand "rig-bundled-diagram-design-layer"
+              {
+                agent = workspace.packages.${system}.agents-diagram-design-demo;
+                closure = pkgs.closureInfo { rootPaths = [ root ]; };
+                nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+              }
+              ''
+                test "${toString (builtins.length dd.packages)}" -gt 0
+                test "${toString (builtins.length dd.skills)}" = 1
+                test '${builtins.toJSON { inherit (skill) name repo rev hash; skill = skill.skill; }}' \
+                  = '{"hash":"sha256-rWbYda9aQUssgVOplubY/MIyKg6yhypVV5dS2iOspgA=","name":"diagram-design","repo":"cathrynlavery/diagram-design","rev":"aadb0331b392a43329d6bae45f5976e22a519a24","skill":"diagram-design"}'
+                test '${builtins.toJSON (builtins.attrNames dd.mcp)}' = '["diagram-design"]'
+                case "${builtins.concatStringsSep " " server.args}" in
+                  /nix/store/*-source/skills/diagram-design/scripts/mcp_server.py) ;;
+                  *) echo "unexpected MCP args: ${builtins.concatStringsSep " " server.args}" >&2; exit 1 ;;
+                esac
+                test '${builtins.toJSON (builtins.attrNames dd.secrets)}' \
+                  = '["PLAYWRIGHT_BROWSERS_PATH","PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"]'
+                test "${builtins.toJSON (builtins.any (s: s.required) (builtins.attrValues dd.secrets))}" = false
+                test '${builtins.toJSON dd.sandbox}' \
+                  = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[{"domain":"fonts.googleapis.com"},{"domain":"fonts.gstatic.com"}],"networkDeny":[]}'
+                test "${builtins.concatStringsSep "," composers}" = diagram-design-demo
+                test "${builtins.concatStringsSep "," catalog.agents.diagram-design-demo.compose}" = "base,diagram-design,opencode,openrouter"
+                test "${catalog.agents.diagram-design-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+
+                # tools/list on the declared entry, offline.
+                command=$(jq -r '.mcpServers."diagram-design".command' "$agent/mcp.json")
+                mapfile -t args < <(jq -r '.mcpServers."diagram-design".args[]' "$agent/mcp.json")
+                printf '%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rig","version":"0"}}}' \
+                  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+                  | timeout 30 env -i HOME="$TMPDIR" "$command" "''${args[@]}" > reply
+                jq -c 'select(.id == 2)' reply
+                if ! jq -se 'map(select(.id == 2))[0].result.tools
+                  | map(.name)
+                  | (index("check") != null) and (index("render") != null) and (index("export") != null)' reply >/dev/null; then
+                  echo "tools/list did not name check, render and export:" >&2
+                  cat reply >&2
+                  exit 1
+                fi
+
+                # The browsers store the default names, and the tree the MCP
+                # args name, ride in the root's closure.
+                browsers=$(grep '^PLAYWRIGHT_BROWSERS_PATH = ' "$agent/secrets/diagram-design.secretspec.toml" | head -1 | sed 's/.*default = "\([^"]*\)".*/\1/')
+                tree=''${args[0]%/skills/diagram-design/scripts/mcp_server.py}
+                for path in "$browsers" "$tree"; do
+                  case "$path" in /nix/store/*) ;; *) echo "not a store path: $path" >&2; exit 1 ;; esac
+                  grep -qx "$path" "$closure/store-paths" || { echo "$path is not in the root's closure" >&2; exit 1; }
+                  echo "in root closure: $path"
+                done
+
+                # OpenCode, handed the entry as the runtime hands it over, calls
+                # the server's check in a turn.
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME"
+                cp -a "$agent/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+                export PATH="$agent/packages/bin:$PATH" OPENROUTER_API_KEY=sk-fake
+                port=18558
+                jq --arg url "http://127.0.0.1:$port/v1" '.providers.openrouter.settings.baseURL = $url' \
+                  "$agent/opencode.json" > "$HOME/opencode.json"
+                cd "$HOME"
+                # A server OpenCode also finds in its config would start twice.
+                opencode api --standalone GET /api/config > config.json
+                jq -e 'length > 0 and ([.[].info.mcp.servers? // empty] == [])' config.json >/dev/null \
+                  || { cat config.json >&2; exit 1; }
+                python3 -I ${./tests/opencode/acp-mcp.py} "$port" \
+                  "$HOME/skills/diagram-design/assets/example-architecture.html" "$(command -v bash)"
+
+                # `rig attach`: the terminal's OpenCode has the server too, on
+                # top of the home's config. A stub asks it instead of the TUI.
+                mkdir "$TMPDIR/stub"
+                printf '#!%s\nexec %s api --standalone GET /api/config\n' \
+                  "$(command -v bash)" "$agent/packages/bin/opencode" > "$TMPDIR/stub/opencode"
+                chmod +x "$TMPDIR/stub/opencode"
+                # A variable the session sets beats the server's own value.
+                # What the sandbox itself sets (PATH) does not, and the
+                # session's own inline config stays.
+                jq '.mcp.servers."diagram-design".environment = {FROM_SESSION: "layer", FROM_LAYER: "layer", PATH: "/layer"}' \
+                  "$agent/harness/opencode/tty.json" > "$HOME/harness/opencode/tty.json"
+                OPENCODE_CONFIG_CONTENT='{"model":"openrouter/inline"}' FROM_SESSION=session \
+                  PATH="$TMPDIR/stub:$PATH" bash "$HOME/harness/opencode/tty.sh" > tty.json
+                jq -e '[.[].info.mcp.servers? // empty | ."diagram-design".environment] == [{FROM_LAYER: "layer", PATH: "/layer"}]
+                  and any(.[]; .info.model?.model? == "inline")' tty.json >/dev/null \
+                  || { cat tty.json >&2; exit 1; }
+                jq -e --arg command "$command" --arg arg "''${args[0]}" \
+                  '[.[].info.mcp.servers? // empty | ."diagram-design".command] == [[$command, $arg]]' tty.json >/dev/null \
+                  || { cat tty.json >&2; exit 1; }
+                jq -e 'any(.[]; .info.providers.openrouter? != null)' tty.json >/dev/null
+                touch "$out"
+              '';
           # The memory-services layer's scripts (the service env and the ask
           # service), the memory layer's composition, and the memory-ask
           # agent: no tool may be allowed, since the agent only answers from
@@ -254,7 +502,7 @@
             {
               src = ./layers/memory-services;
               agent = workspace.packages.${system}.agents-memory-ask;
-              nativeBuildInputs = [ pkgs.nodejs pkgs.bash pkgs.jq ];
+              nativeBuildInputs = [ pkgs.nodejs_26 pkgs.bash pkgs.jq ];
             }
             ''
               export HOME="$TMPDIR"
@@ -330,14 +578,72 @@
               python3 ${./tests/opencode/oracle-turns.py} "$port" "$TMPDIR"
               touch "$out"
             '';
+          # The moderator's service against a fake model and a fake Heckle,
+          # offline: injection, malformed verdicts, the signed callback, its
+          # one retry and the origin check.
+          bundled-heckle-moderator-agent = pkgs.runCommand "rig-bundled-heckle-moderator-agent"
+            {
+              agent = workspace.packages.${system}.agents-heckle-moderator;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.heckle-moderator.compose}" = "base,deepseek,heckle-triggers,heckle-moderator"
+              jq -e '.providers.heckle.auth == { env: "HECKLE_WEBHOOK_SECRET", header: null, hmac: {
+                header: "x-heckle-signature", algorithm: "sha256", prefix: "sha256=",
+                message: "{{headers.x-heckle-timestamp}}.{{body}}",
+                timestamp: { header: "x-heckle-timestamp", toleranceSeconds: 300 } } }' "$agent/trigger-providers.json" >/dev/null
+              jq -e '.providers.heckle.kinds.comment_held.dedup.header == "x-heckle-signature"' "$agent/trigger-providers.json" >/dev/null
+              jq -e '.services == { "heckle-moderator": {
+                command: ["python3", "-I", "./harness/heckle-moderator/moderate.py"],
+                env: { HECKLE_ORIGIN: "https://heckle.slopkit.dev" }, privileged: false, work: { kind: "acp" } } }' "$agent/services.json" >/dev/null
+              jq -e '.mcpServers == {}' "$agent/mcp.json" >/dev/null
+              jq -e '.lifecycle | .idleTimeoutMs == 60000 and .recycleAfterMs == 60000 and .retentionMs == 2592000000 and (.persistentHome | not)' "$agent/runtime.json" >/dev/null
+              test "$(cat "$agent/triggers/prompts/moderate.md")" = '{{body}}'
+
+              cp -a "$agent" home
+              chmod -R u+w home
+              port=18557
+              jq --arg url "http://127.0.0.1:$port/v1" '.baseURL = $url' \
+                "$agent/harness/heckle-moderator/model.json" > model.json
+              mv -f model.json home/harness/heckle-moderator/model.json
+              cd home
+              python3 ${./tests/heckle-moderator/verdicts.py} "$port"
+              touch "$out"
+            '';
           # Evaluation only: building the layer's browser takes about an hour.
           bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
             test "${workspace.rig.layers.hunt.name}" = hunt
             test "${builtins.concatStringsSep "," workspace.rig.layers.hunt.compose}" = "node,agent-browser"
-            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 1
+            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 2
+            # agent-browser writes .mp4 through libx264 and .webm through libvpx.
+            ffmpeg="${builtins.elemAt workspace.rig.layers.hunt.packages 1}/bin/ffmpeg"
+            "$ffmpeg" -hide_banner -encoders > encoders
+            grep -q ' libx264 ' encoders
+            grep -q ' libvpx ' encoders
             test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
             test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
             test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
+            touch "$out"
+          '';
+          bundled-marketing-skills-layer = pkgs.runCommand "rig-bundled-marketing-skills-layer" { } ''
+            test "${marketingLayer.name}" = marketing-skills
+            test "${builtins.concatStringsSep "," marketingLayer.compose}" = node
+            test "${toString (builtins.length marketingLayer.packages)}" = 0
+            test "${toString (builtins.length marketingLayer.hooks)}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.mcp))}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.secrets))}" = 0
+            test "${toString (builtins.length (lib.attrNames marketingLayer.tools))}" = 0
+            test "${toString (builtins.length marketingLayer.sandbox.networkAllow)}" = 0
+            test "${toString (builtins.length marketingLayer.sandbox.networkDeny)}" = 0
+            test "${toString (builtins.length marketingLayer.skills)}" = 8
+            test ${lib.escapeShellArg (builtins.toJSON (map marketingSkillFields marketingLayer.skills))} = ${lib.escapeShellArg (builtins.toJSON expectedMarketingSkills)}
+
+            test "${builtins.concatStringsSep "," catalog.agents.marketing-skills-demo.composeDeclared}" = "marketing-skills,opencode,openrouter"
+            test "${builtins.concatStringsSep "," catalog.agents.marketing-skills-demo.compose}" = "base,node,marketing-skills,opencode,openrouter"
+            test "${catalog.agents.marketing-skills-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+            test "${openrouterGlm.name}" = "GLM 5.3 (OpenRouter, free)"
+            test "${toString (builtins.length marketingAgents)}" = 1
+            test "${(builtins.head marketingAgents).name}" = marketing-skills-demo
             touch "$out"
           '';
           # Evaluation of the pinned decoy and jetlag sources; the packages
@@ -353,6 +659,14 @@
             test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
             touch "$out"
           '';
+          # T3's launch script against the t3-env layer's `t3` stand-in, and the
+          # parts of the session view that need no T3.
+          t3-env-launcher = pkgs.runCommand "rig-t3-env-launcher" { nativeBuildInputs = [ pkgs.curl pkgs.jq pkgs.nodejs-slim_26 pkgs.procps pkgs.python3 ]; } ''
+            cp -r ${./layers/t3-env} t3-env
+            bash t3-env/test-t3.sh
+            node --test t3-env/test-view.mjs
+            touch "$out"
+          '';
         };
       lib = nixpkgs.lib;
       linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
@@ -366,18 +680,25 @@
             version = lib.trim (builtins.readFile ./VERSION);
             src = lib.fileset.toSource {
               root = ./.;
-              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ];
+              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ./layers/t3-env/box ];
             };
           };
         in {
           rig = rigPackages.rig;
           rig-runtime = rigPackages.runtime;
-          t3code = pkgs.callPackage ./nix/t3code.nix { };
+          t3code = pkgs.callPackage ./layers/t3-env/box/t3code.nix { };
         };
       packages = builtins.mapAttrs
         (system: packages: packages // lib.optionalAttrs (builtins.elem system linuxSystems) (boxPackages system))
         workspace.packages;
       rigBoxModule = import ./nix/rig-box/module.nix { rigPackages = packages; };
+      # The box with an add-on beside the runtime: T3 Code.
+      rigBoxT3Module = {
+        imports = [
+          rigBoxModule
+          (import ./layers/t3-env/box/module.nix { rigPackages = packages; })
+        ];
+      };
       # The VM test's agent workspace: this repo cut down to the echo agent.
       # Its echo outputs are the same store paths as this flake's.
       boxTestWorkspace = lib.fileset.toSource {
@@ -393,14 +714,50 @@
           ./agents/echo
         ];
       };
+      # The homes test runs the real T3 home beside echo. `rig` in it is built
+      # from the Rust trees, so they come along.
+      homesTestWorkspace = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./flake.nix
+          ./flake.lock
+          ./VERSION
+          ./modules
+          ./nix
+          ./layers/base
+          ./layers/echo
+          ./layers/fhs-loader
+          ./layers/git
+          ./layers/node
+          ./layers/shell
+          ./layers/t3-env
+          ./layers/unix-tools
+          ./agents/echo
+          ./agents/t3-env
+          ./rig-cli
+          ./runtime-rs
+        ];
+      };
       boxChecks = {
         x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
-          rigModule = rigBoxModule;
+          rigModule = rigBoxT3Module;
           nixpkgsSrc = nixpkgs.outPath;
           workspaceSrc = boxTestWorkspace;
           echoAgent = packages.x86_64-linux.agents-echo;
           echoRoot = packages.x86_64-linux.agents-echo-root;
+        };
+        x86_64-linux.homes = import ./nix/homes/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          runtime = packages.x86_64-linux.rig-runtime;
+          nixpkgsSrc = nixpkgs.outPath;
+          workspaceSrc = homesTestWorkspace;
+          agents = with packages.x86_64-linux; [
+            agents-echo
+            agents-echo-root
+            agents-t3-env
+            agents-t3-env-root
+          ];
         };
       };
     in {
@@ -410,6 +767,7 @@
       rig = workspace.rig;
       inherit packages;
       nixosModules.rig-box = rigBoxModule;
+      nixosModules.rig-box-t3-env = rigBoxT3Module;
       cross = builtins.listToAttrs (map
         (target: {
           name = target;

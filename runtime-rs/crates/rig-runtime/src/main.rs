@@ -23,6 +23,9 @@ use serde_json::json;
 
 mod acp_transport;
 mod auth;
+mod cut_stream;
+mod home_service;
+mod homes;
 mod minting;
 mod overlay;
 mod prompt_stream;
@@ -30,11 +33,11 @@ mod reject;
 mod runner;
 mod session_data;
 mod session_listeners;
+mod session_view;
 mod sessions;
 mod spool;
 mod ssh_server;
 mod store_push;
-mod t3_home;
 #[cfg(test)]
 mod test_support;
 mod token_routes;
@@ -103,15 +106,15 @@ struct TokenUpkeepSets {
 /// The upkeep sets from the session list, or its error: a failed list must
 /// never read as "no sessions".
 fn token_upkeep_sets(
-    sessions: Result<Vec<rig_runtime_core::session::SessionRecord>, RigError>,
+    sessions: Result<Vec<impl AsRef<rig_runtime_core::session::SessionRecord>>, RigError>,
 ) -> Result<TokenUpkeepSets, RigError> {
     let mut sets = TokenUpkeepSets::default();
-    for session in sessions? {
+    for session in sessions?.iter().map(AsRef::as_ref) {
         if session.status.is_live() || matches!(session.status, SessionStatus::Archived) {
             sets.live.insert(session.id.clone());
         }
-        if let Some(jti) = session.token_jti {
-            sets.held.insert(jti);
+        if let Some(jti) = &session.token_jti {
+            sets.held.insert(jti.clone());
         }
     }
     Ok(sets)
@@ -185,6 +188,10 @@ async fn serve(config: RuntimeConfig) {
     registry.set_stopped_archive_after(std::time::Duration::from_millis(
         config.session_stopped_archive_after_ms,
     ));
+    match rig_runtime_core::homes::HomeLogins::from_env() {
+        Ok(homes) => registry.set_homes(homes),
+        Err(err) => exit_with(format!("{SERVICE}: {}", err.message)),
+    }
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -200,7 +207,7 @@ async fn serve(config: RuntimeConfig) {
 
     // Resume persisted sessions in the background, before serving.
     let recover = registry.clone();
-    tokio::spawn(async move { recover.recover().await });
+    let recovered = tokio::spawn(async move { recover.recover().await });
 
     let transcript_dist = rig_core::core::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
@@ -232,7 +239,9 @@ async fn serve(config: RuntimeConfig) {
         plain: config.plain,
         acp_http: Default::default(),
     };
-    t3_home::set_runtime_url(config.plain, config.port);
+    homes::set_runtime_url(config.plain, config.port);
+    session_view::start(&state);
+    home_service::start(&state, recovered);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;
@@ -260,7 +269,7 @@ async fn serve(config: RuntimeConfig) {
             // their chain (the first tick runs at start). Both need the
             // session list: when it cannot be read, an empty one would drop
             // every live session's tokens and chains, so skip this tick.
-            match token_upkeep_sets(reaper.list()) {
+            match token_upkeep_sets(reaper.list_without_secrets()) {
                 Ok(sets) => {
                     reaper_tokens.retain_sessions(|id| sets.live.contains(id));
                     if let Err(err) = reaper_tokens.prune_expired(&sets.held) {
@@ -279,7 +288,7 @@ async fn serve(config: RuntimeConfig) {
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ =
-                    tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await;
+                    tokio::task::spawn_blocking(move || registry.gc_tick(grace, retention)).await;
             });
         }
     });
@@ -478,7 +487,8 @@ fn open_tokens(
         TokenStore::DEFAULT_SESSION_TTL_MS,
         &runner_dir.join("tokens.json"),
     )?
-    .with_jwt(bags))
+    .with_jwt(bags)
+    .with_admin_home_tenants(rig_runtime_core::tokens::admin_home_tenants()?))
 }
 
 fn exit_with(message: String) -> ! {
@@ -496,6 +506,8 @@ fn router(state: AppState) -> Router {
         // `/v1/tokens`: administrative, or a JWT acting on itself and its
         // descendants; checked in the handlers.
         .merge(token_routes::routes())
+        // A home's own token; checked in the handler.
+        .merge(homes::routes())
         .merge(
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
@@ -567,7 +579,8 @@ mod token_upkeep_tests {
     fn a_failed_session_list_skips_the_token_upkeep() {
         // An empty set here would revoke every session's tokens and prune
         // the chains they need.
-        assert!(token_upkeep_sets(Err(RigError::new("disk gone"))).is_err());
+        let failed: Result<Vec<SessionRecord>, _> = Err(RigError::new("disk gone"));
+        assert!(token_upkeep_sets(failed).is_err());
     }
 
     #[test]

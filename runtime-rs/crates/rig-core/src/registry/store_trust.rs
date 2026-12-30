@@ -31,7 +31,8 @@
 //! existed have none and fail closed on a conflict; an operator removes them.
 //! A trusted pull marks every closure path it checked trusted (an untrusted
 //! record with the same content is upgraded); an untrusted install records
-//! only the paths it copied, and never downgrades a record.
+//! only the paths it copied. A path it reuses keeps its record; one it copies
+//! in was absent, so an older record of that name is replaced.
 
 use std::path::{Path, PathBuf};
 
@@ -204,10 +205,12 @@ impl StoreTarget {
         let deleted =
             rig_nix::cache::delete_with_referrers(&format!("local?root={}", root.display()), paths)
                 .map_err(|e| RigError::new(e.message))?;
-        if let Some(db) = self.sources_db()? {
+        if let Some(mut db) = self.sources_db()? {
+            let tx = db.transaction()?;
             for path in &deleted {
-                db.execute("DELETE FROM path_source WHERE path = ?", [path])?;
+                tx.execute("DELETE FROM path_source WHERE path = ?", [path])?;
             }
+            tx.commit()?;
         }
         Ok(deleted)
     }
@@ -215,14 +218,15 @@ impl StoreTarget {
     /// Record who installed `paths`. Trusted marks every path trusted
     /// (upgrading an untrusted record); untrusted adds a record only where
     /// there is none, never downgrading one. A store without records (an
-    /// overlay) records nothing.
+    /// overlay) records nothing. One transaction: all of `paths` or none, and
+    /// one disk sync instead of one per path.
     pub fn record<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a str>,
         source: PathSource,
         label: &str,
     ) -> Result<(), RigError> {
-        let Some(db) = self.sources_db()? else {
+        let Some(mut db) = self.sources_db()? else {
             return Ok(());
         };
         let sql = match source {
@@ -234,11 +238,60 @@ impl StoreTarget {
                 "INSERT OR IGNORE INTO path_source (path, trusted, source) VALUES (?1, 0, ?2)"
             }
         };
+        let tx = db.transaction()?;
         for path in paths {
             let logical = format!("/nix/store/{}", basename(path));
-            db.execute(sql, [logical.as_str(), label])?;
+            tx.execute(sql, [logical.as_str(), label])?;
         }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Mark what an install is about to copy as untrusted: a path the store
+    /// does not hold gets new content, so whatever was recorded for an earlier
+    /// one of that name no longer applies. Every installer calls it before its
+    /// copy, so one cut short never leaves its content under an older trusted
+    /// record; a trusted pull upgrades its paths afterwards ([`Self::record`]).
+    /// A path the store holds is reused and keeps its record.
+    pub fn claim_untrusted<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        label: &str,
+    ) -> Result<(), RigError> {
+        let Some(mut db) = self.sources_db()? else {
+            return Ok(());
+        };
+        let tx = db.transaction()?;
+        for path in paths {
+            if self.registered(path) {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO path_source (path, trusted, source) VALUES (?1, 0, ?2)
+                 ON CONFLICT(path) DO UPDATE SET trusted = 0, source = excluded.source",
+                [&format!("/nix/store/{}", basename(path)), label],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The image ref whose trusted pull installed `store_path`; `None` when
+    /// anything else did, or nothing is recorded.
+    pub fn trusted_pull(&self, store_path: &str) -> Result<Option<String>, RigError> {
+        if !self.sources.as_ref().is_some_and(|path| path.is_file()) {
+            return Ok(None);
+        }
+        let Some(db) = self.sources_db()? else {
+            return Ok(None);
+        };
+        Ok(db
+            .query_row(
+                "SELECT source FROM path_source WHERE path = ? AND trusted = 1",
+                [&format!("/nix/store/{}", basename(store_path))],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Who installed `store_path`, when the store recorded it.
@@ -267,6 +320,31 @@ impl StoreTarget {
                 PathSource::Trusted
             }
         }))
+    }
+
+    /// Forget who installed every path the store no longer holds. An
+    /// untrusted install never downgrades a record, so a trusted one that
+    /// outlives its path would vouch for whatever is put there next. Call it
+    /// with no install running (the runtime's GC pass). Returns how many
+    /// records went.
+    pub fn forget_absent(&self) -> Result<usize, RigError> {
+        if !self.sources.as_ref().is_some_and(|path| path.is_file()) {
+            return Ok(0);
+        }
+        let Some(mut db) = self.sources_db()? else {
+            return Ok(0);
+        };
+        let recorded = db
+            .prepare("SELECT path FROM path_source")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let tx = db.transaction()?;
+        let mut forgotten = 0;
+        for path in recorded.iter().filter(|path| !self.exists(path)) {
+            forgotten += tx.execute("DELETE FROM path_source WHERE path = ?", [path])?;
+        }
+        tx.commit()?;
+        Ok(forgotten)
     }
 
     fn sources_db(&self) -> Result<Option<Connection>, RigError> {
@@ -461,6 +539,130 @@ pub(crate) mod tests {
             .record([path], PathSource::Untrusted, "upload")
             .unwrap();
         assert_eq!(store.source(path).unwrap(), Some(PathSource::Trusted));
+    }
+
+    fn many_paths(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| format!("/nix/store/{i:032}-path"))
+            .collect()
+    }
+
+    #[test]
+    fn a_changed_label_reaches_every_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreTarget::chroot(dir.path());
+        let paths = many_paths(50);
+        for image in ["https://repo/a", "https://repo/b"] {
+            store
+                .record(paths.iter().map(String::as_str), PathSource::Trusted, image)
+                .unwrap();
+            for path in &paths {
+                assert_eq!(store.trusted_pull(path).unwrap().as_deref(), Some(image));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_record_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreTarget::chroot(dir.path());
+        let paths = many_paths(3);
+        // The store refuses the last path only.
+        let db = store.sources_db().unwrap().unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON path_source WHEN NEW.path = '{}'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            paths[2]
+        ))
+        .unwrap();
+        for source in [PathSource::Untrusted, PathSource::Trusted] {
+            let err = store
+                .record(paths.iter().map(String::as_str), source, "https://repo")
+                .unwrap_err();
+            assert!(err.message.contains("refused"), "{}", err.message);
+            for path in &paths {
+                assert_eq!(store.source(path).unwrap(), None, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_records_both_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreTarget::chroot(dir.path());
+        let paths = many_paths(100);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for image in ["https://repo/a", "https://repo/b"] {
+                let (store, paths, start) = (&store, &paths, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..5 {
+                        store
+                            .record(paths.iter().map(String::as_str), PathSource::Trusted, image)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        // One transaction each: the last one names every path.
+        let last = store.trusted_pull(&paths[0]).unwrap();
+        assert!(last.is_some());
+        for path in &paths {
+            assert_eq!(store.trusted_pull(path).unwrap(), last, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_record_does_not_outlive_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-kept";
+        let gone = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-gone";
+        fake_store(dir.path(), &[(kept, A)]);
+        let store = StoreTarget::chroot(dir.path());
+        assert_eq!(store.forget_absent().unwrap(), 0, "nothing recorded yet");
+        store
+            .record([kept, gone], PathSource::Trusted, "https://repo")
+            .unwrap();
+        assert_eq!(store.forget_absent().unwrap(), 1);
+        assert_eq!(store.source(kept).unwrap(), Some(PathSource::Trusted));
+        // What an upload then puts there is the upload's.
+        store
+            .record([gone], PathSource::Untrusted, "upload")
+            .unwrap();
+        assert_eq!(store.source(gone).unwrap(), Some(PathSource::Untrusted));
+        assert_eq!(store.trusted_pull(gone).unwrap(), None);
+        assert_eq!(
+            store.trusted_pull(kept).unwrap().as_deref(),
+            Some("https://repo")
+        );
+    }
+
+    #[test]
+    fn a_path_an_install_copies_in_loses_an_older_trusted_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-home";
+        let held = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-held";
+        fake_store(dir.path(), &[(held, A)]);
+        let store = StoreTarget::chroot(dir.path());
+        store
+            .record([path, held], PathSource::Trusted, "https://repo")
+            .unwrap();
+        store.claim_untrusted([path, held], "upload").unwrap();
+        // What the store holds is reused, not copied: its record stays.
+        assert_eq!(store.source(held).unwrap(), Some(PathSource::Trusted));
+        assert_eq!(store.source(path).unwrap(), Some(PathSource::Untrusted));
+        assert_eq!(store.trusted_pull(path).unwrap(), None);
+        // An untrusted pull's own record afterwards changes nothing; a
+        // trusted one vouches for the path again.
+        store
+            .record([path], PathSource::Untrusted, "https://other")
+            .unwrap();
+        assert_eq!(store.trusted_pull(path).unwrap(), None);
+        store
+            .record([path], PathSource::Trusted, "https://repo")
+            .unwrap();
+        assert!(store.trusted_pull(path).unwrap().is_some());
     }
 
     #[test]

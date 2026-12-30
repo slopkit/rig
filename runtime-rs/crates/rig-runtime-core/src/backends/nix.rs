@@ -2,7 +2,7 @@
 //!
 //! Ported from `runtime/src/backends/nix.ts`. Resolves the agent's materialize
 //! tree and session root (from a registry image or the workspace catalog),
-//! prepares the session home, and starts MCP + service processes.
+//! prepares the session home, and starts its services.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,21 +24,18 @@ use rig_nix::build::build_out_path;
 use rig_nix::eval::eval_catalog;
 use rig_nix::system::host_nix_system;
 
-use crate::backends::{Backend, Capabilities, Fetch};
+use crate::backends::{ensure_suspendable, Backend, Capabilities, Fetch};
 use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
-use crate::schemas::WorkdirSpec;
 use crate::secret_guard::stop_secret_guard_socket;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_fs::{prepare_session_fs_deferred, PrepareInput, SessionFs};
 use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
-use crate::session_processes::{
-    session_has_processes, start_session_processes, stop_session_processes,
-};
 use crate::session_services::{
     session_has_agent_process, start_session_services, stop_session_services, StartServicesOpts,
 };
+use rig_core::session_wire::WorkdirSpec;
 
 pub struct NixBackend {
     pub workspace_root: PathBuf,
@@ -364,6 +361,7 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
+        session.log_missing_secrets();
         // Its network before any of its processes: public addresses for the
         // operator's names, and the rules scoped to its image and tenant.
         crate::session_net::refresh_public_hosts(false).await;
@@ -427,7 +425,6 @@ impl NixBackend {
         if let Some(fs) = session.fs.as_ref() {
             prepare_dev_env(&self.data_dir, &session.id, fs).await;
         }
-        let process_env = layered.clone();
         let mut service_env = layered;
         if let Some(fs) = session.fs.as_ref() {
             let home = Path::new(&fs.home_dir);
@@ -453,8 +450,7 @@ impl NixBackend {
             );
         }
 
-        let processes = start_session_processes(session, &process_env);
-        let services = start_session_services(
+        start_session_services(
             session,
             StartServicesOpts {
                 env: service_env,
@@ -462,10 +458,7 @@ impl NixBackend {
                 logs: None,
             },
         )
-        .await;
-        processes?;
-        services?;
-        Ok(())
+        .await
     }
 }
 
@@ -478,7 +471,7 @@ async fn prepare_dev_env(data_dir: &Path, session_id: &str, fs: &crate::session_
         // runtime evaluates nothing there.
         note_process(
             session_id,
-            "[rig-runtime] no workspace environment: the workdir is a T3 home mapping",
+            "[rig-runtime] no workspace environment: the workdir is a home mapping",
         );
         return;
     }
@@ -704,7 +697,6 @@ impl Backend for NixBackend {
                 .and_then(|result| result);
             if let Err(err) = cloned {
                 // The server is up over a workdir it can never use.
-                stop_session_processes(&record);
                 stop_session_services(&record).await;
                 stop_secret_guard_socket(&record.id);
                 crate::session_ns::stop_session_namespace(&record.id);
@@ -716,12 +708,7 @@ impl Backend for NixBackend {
     }
 
     async fn suspend(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        if !matches!(record.status, SessionStatus::Running | SessionStatus::Idle) {
-            return Err(RigError::new(format!(
-                "cannot suspend session in status {}",
-                record.status.as_str()
-            )));
-        }
+        ensure_suspendable(record)?;
         // No RAM snapshot — park as idle.
         record.status = SessionStatus::Idle;
         Ok(())
@@ -734,8 +721,7 @@ impl Backend for NixBackend {
                 record.status.as_str()
             )));
         }
-        if !session_has_processes(&record.id) && !session_has_agent_process(&record.id) {
-            stop_session_processes(record);
+        if !session_has_agent_process(&record.id) {
             stop_session_services(record).await;
             self.start_runtime(record).await?;
         }
@@ -748,7 +734,7 @@ impl Backend for NixBackend {
         if record.fs.is_none() {
             return Ok(());
         }
-        if !session_has_processes(&record.id) && !session_has_agent_process(&record.id) {
+        if !session_has_agent_process(&record.id) {
             self.start_runtime(record).await?;
             record.status = SessionStatus::Running;
         }
@@ -756,7 +742,6 @@ impl Backend for NixBackend {
     }
 
     async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        stop_session_processes(record);
         stop_session_services(record).await;
         stop_secret_guard_socket(&record.id);
         crate::session_ns::stop_session_namespace(&record.id);
@@ -765,7 +750,6 @@ impl Backend for NixBackend {
     }
 
     async fn park(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        stop_session_processes(record);
         stop_session_services(record).await;
         stop_secret_guard_socket(&record.id);
         crate::session_ns::stop_session_namespace(&record.id);

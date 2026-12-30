@@ -76,6 +76,25 @@ pub fn verify_hmac(provider: &TriggerProvider, secret: &str, ctx: &AuthContext) 
     constant_time::eq(header, &expected)
 }
 
+/// Whether the request was signed recently enough, for a provider that dates
+/// its signatures (`auth.hmac.timestamp`). A missing or unreadable time fails.
+/// Only meaningful once [`verify_hmac`] passed: the engine makes the message
+/// sign the header.
+fn verify_timestamp(provider: &TriggerProvider, ctx: &AuthContext, now_seconds: i64) -> bool {
+    let Some(timestamp) = provider
+        .auth
+        .hmac
+        .as_ref()
+        .and_then(|hmac| hmac.timestamp.as_ref())
+    else {
+        return true;
+    };
+    ctx.headers
+        .get(&timestamp.header.to_ascii_lowercase())
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|signed_at| now_seconds.abs_diff(signed_at) <= timestamp.tolerance_seconds)
+}
+
 pub fn verify_token(provider: &TriggerProvider, secret: &str, ctx: &AuthContext) -> bool {
     let Some(header_name) = &provider.auth.header else {
         return true;
@@ -94,6 +113,9 @@ pub fn verify_provider_auth(provider: &TriggerProvider, secret: &str, ctx: &Auth
     if !verify_hmac(provider, secret, ctx) {
         return false;
     }
+    if !verify_timestamp(provider, ctx, chrono::Utc::now().timestamp()) {
+        return false;
+    }
     if !verify_token(provider, secret, ctx) {
         return false;
     }
@@ -103,7 +125,7 @@ pub fn verify_provider_auth(provider: &TriggerProvider, secret: &str, ctx: &Auth
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::triggers::catalog::{HmacAuth, ProviderAuth};
+    use crate::triggers::catalog::{HmacAuth, HmacTimestamp, ProviderAuth};
 
     fn ctx() -> AuthContext {
         let mut headers = std::collections::BTreeMap::new();
@@ -133,6 +155,7 @@ mod tests {
                     algorithm: Some("sha256".into()),
                     prefix: "sha256=".into(),
                     message: "{{body}}".into(),
+                    timestamp: None,
                 }),
             },
             routes: vec![],
@@ -147,5 +170,79 @@ mod tests {
         assert!(verify_provider_auth(&provider, "s", &c));
         c.headers.insert("x-token".into(), "wrong".into());
         assert!(!verify_provider_auth(&provider, "s", &c));
+    }
+
+    fn dated_provider() -> TriggerProvider {
+        TriggerProvider {
+            id: "p".into(),
+            auth: ProviderAuth {
+                env: "S".into(),
+                header: None,
+                hmac: Some(HmacAuth {
+                    header: "X-Sig".into(),
+                    algorithm: None,
+                    prefix: "sha256=".into(),
+                    message: "{{headers.X-Time}}.{{body}}".into(),
+                    timestamp: Some(HmacTimestamp {
+                        header: "X-Time".into(),
+                        tolerance_seconds: 300,
+                    }),
+                }),
+            },
+            routes: vec![],
+            kinds: Default::default(),
+        }
+    }
+
+    fn dated(time: &str) -> AuthContext {
+        let mut c = ctx();
+        let message = format!("{time}.{}", c.body);
+        c.headers.insert("x-time".into(), time.into());
+        c.headers.insert(
+            "x-sig".into(),
+            format!("sha256={}", hmac_sha256_hex(b"s", message.as_bytes())),
+        );
+        c
+    }
+
+    #[test]
+    fn a_signature_is_good_for_its_tolerance_only() {
+        let provider = dated_provider();
+        let now = 1_800_000_000;
+        for (signed_at, good) in [
+            (0, true),
+            (-300, true),
+            (300, true),
+            (-301, false),
+            (301, false),
+        ] {
+            let c = dated(&(now + signed_at).to_string());
+            assert!(verify_hmac(&provider, "s", &c));
+            assert_eq!(verify_timestamp(&provider, &c, now), good, "{signed_at}");
+        }
+        for unreadable in ["", "soon", "1800000000.5", "99999999999999999999"] {
+            let c = dated(unreadable);
+            assert!(verify_hmac(&provider, "s", &c));
+            assert!(!verify_timestamp(&provider, &c, now), "{unreadable}");
+        }
+        let mut missing = dated("1800000000");
+        missing.headers.remove("x-time");
+        assert!(!verify_timestamp(&provider, &missing, now));
+    }
+
+    #[test]
+    fn a_dated_provider_refuses_old_and_redated_requests() {
+        let provider = dated_provider();
+        let now = chrono::Utc::now().timestamp();
+        assert!(verify_provider_auth(
+            &provider,
+            "s",
+            &dated(&now.to_string())
+        ));
+        let mut old = dated(&(now - 3600).to_string());
+        assert!(!verify_provider_auth(&provider, "s", &old));
+        // The time is signed, so a replay cannot freshen it.
+        old.headers.insert("x-time".into(), now.to_string());
+        assert!(!verify_provider_auth(&provider, "s", &old));
     }
 }

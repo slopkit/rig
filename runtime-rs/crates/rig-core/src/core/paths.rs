@@ -91,17 +91,19 @@ impl Paths {
     pub fn runtime_log_path(&self) -> PathBuf {
         self.config.join("runtime.log")
     }
+    /// The user-global rig config: `$RIG_USER_CONFIG` / `$KIT_USER_CONFIG`,
+    /// else `<config_dir>/config.toml`.
+    pub fn user_config_path(&self) -> PathBuf {
+        env_first(&["RIG_USER_CONFIG", "KIT_USER_CONFIG"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.join("config.toml"))
+    }
     pub fn runtime_bin_cache_dir(&self, version: &str) -> PathBuf {
         self.cache.join("runtime").join(version)
     }
     pub fn analytics_install_id_path(&self) -> PathBuf {
         self.data.join("analytics-install-id")
     }
-}
-
-/// Process-wide paths resolved from the environment. Later phases read this.
-pub fn paths() -> Paths {
-    Paths::from_env()
 }
 
 /// Resolve `.` and `..` lexically, without touching the filesystem.

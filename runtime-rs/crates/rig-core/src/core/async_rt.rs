@@ -2,6 +2,7 @@ use std::future::Future;
 use std::sync::OnceLock;
 
 use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
 
 /// The process-wide tokio runtime.
 ///
@@ -24,4 +25,14 @@ fn runtime() -> &'static Runtime {
 /// trivial commands never pay tokio startup.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     runtime().block_on(future)
+}
+
+/// Start a future on the shared runtime and return at once. It stops where it
+/// is when the process exits, so wait on the handle for work that has to finish.
+pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime().spawn(future)
 }

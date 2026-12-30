@@ -71,12 +71,6 @@ pub fn allocate_from_base(base: &str, taken: &HashSet<String>) -> Option<String>
     }
 }
 
-pub fn allocate_session_name(image: &str, taken: &HashSet<String>) -> Result<String, String> {
-    let base = image_name_base(image)?;
-    allocate_from_base(&base, taken)
-        .ok_or_else(|| format!("could not allocate a session name for '{base}'"))
-}
-
 /// `canonical` or `canonical-alpha` / `canonical-alpha-bravo` / …
 pub fn is_nato_sibling(canonical: &str, name: &str) -> bool {
     if name == canonical {
@@ -85,8 +79,8 @@ pub fn is_nato_sibling(canonical: &str, name: &str) -> bool {
     let Some(rest) = name.strip_prefix(&format!("{canonical}-")) else {
         return false;
     };
-    let parts: Vec<&str> = rest.split('-').collect();
-    !parts.is_empty() && parts.iter().all(|part| SESSION_NAME_SERIES.contains(part))
+    rest.split('-')
+        .all(|part| SESSION_NAME_SERIES.contains(&part))
 }
 
 #[cfg(test)]

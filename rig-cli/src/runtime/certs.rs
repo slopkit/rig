@@ -21,7 +21,7 @@ pub fn generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError
 
     crate::core::atomic::write(&cert, generated.cert.pem())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", cert.display())))?;
-    crate::core::atomic::write(&key, generated.key_pair.serialize_pem())
+    crate::core::atomic::write_private(&key, generated.key_pair.serialize_pem())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", key.display())))?;
     Ok(CertPaths { cert, key })
 }

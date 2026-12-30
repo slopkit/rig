@@ -11,9 +11,9 @@ use crate::core::async_rt::block_on;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::BUILD_INFO;
-use crate::runtime::endpoint::{self, RuntimeEndpoint};
-use crate::runtime::session::WorkdirSpec;
+use crate::runtime::endpoint;
 use crate::runtime::supervisor;
+use rig_core::session_wire::WorkdirSpec;
 
 pub fn run(
     out: &Output,
@@ -23,7 +23,7 @@ pub fn run(
     workdir: Option<WorkdirSpec>,
 ) -> i32 {
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -70,14 +70,6 @@ pub fn run(
     }
 }
 
-/// `--runtime` is a URL or a saved name, resolved like every other command's.
-fn resolve_endpoint(
-    paths: &Paths,
-    runtime: Option<&str>,
-) -> Result<RuntimeEndpoint, crate::core::error::RigError> {
-    endpoint::resolve_flag(paths, runtime)
-}
-
 /// `rig acp --ticket`: the step a `rig://acp?…` link performs. Redeem the ticket,
 /// save the runtime so later commands find it, and leave the editor configured.
 pub fn connect(
@@ -88,7 +80,7 @@ pub fn connect(
     editor: Option<&str>,
 ) -> i32 {
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -237,7 +229,7 @@ pub fn rsh(out: &Output, session: &str, runtime: Option<&str>, argv: &[String]) 
         return 1;
     };
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -313,7 +305,7 @@ mod tests {
             workdir_from_flag(Some("clone:https://git.example/app#main"), Some(0)).expect("clone"),
             Some(WorkdirSpec::Clone {
                 url: "https://git.example/app".to_string(),
-                r#ref: Some("main".to_string()),
+                git_ref: Some("main".to_string()),
                 depth: Some(0),
             })
         );
@@ -365,11 +357,5 @@ mod tests {
             remote_argv("sh -c 'uname -m'"),
             vec!["/bin/sh", "-c", "sh -c 'uname -m'"]
         );
-    }
-
-    #[test]
-    fn a_url_runtime_wins_over_saved_names() {
-        let value = "https://rig-runtime.example";
-        assert!(value.contains("://"));
     }
 }

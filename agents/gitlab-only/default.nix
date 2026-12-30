@@ -1,5 +1,5 @@
 # GitLab-only agent composition.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "gitlab-only";

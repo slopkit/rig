@@ -23,6 +23,7 @@ use crate::session_logs::{
     session_log_store, LogAppend, LogCategory, ProcessChannel, SessionLogStore,
 };
 use crate::tty::session_identity_env;
+use crate::turn_watch::TurnWatch;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -56,6 +57,10 @@ pub struct SessionService {
     pub ready: Option<ReadyTcp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<ServiceWork>,
+    /// The service is told about the session's turns ([`crate::turn_watch`]).
+    /// It helps the agent's process and is none itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<TurnWatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,9 +68,37 @@ pub struct ServicesFile {
     pub services: BTreeMap<String, SessionService>,
 }
 
-fn pids() -> &'static Mutex<HashMap<String, HashSet<u32>>> {
-    static PIDS: OnceLock<Mutex<HashMap<String, HashSet<u32>>>> = OnceLock::new();
+/// The processes of a session's services.
+#[derive(Default)]
+struct ServicePids {
+    agent: HashSet<u32>,
+    /// Services that only watch turns.
+    watching: HashSet<u32>,
+    /// The session has no other services.
+    only_watching: bool,
+}
+
+impl ServicePids {
+    fn all(&self) -> impl Iterator<Item = u32> + '_ {
+        self.agent.iter().chain(&self.watching).copied()
+    }
+}
+
+fn pids() -> &'static Mutex<HashMap<String, ServicePids>> {
+    static PIDS: OnceLock<Mutex<HashMap<String, ServicePids>>> = OnceLock::new();
     PIDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The process ended, and `child` is reaped.
+fn forget_pid_when_done(session_id: &str, pid: u32, mut child: tokio::process::Child) {
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        if let Some(set) = pids().lock().expect("service pids").get_mut(&session_id) {
+            set.agent.remove(&pid);
+            set.watching.remove(&pid);
+        }
+    });
 }
 
 /// Every tracked service pid across sessions, for a graceful shutdown drain.
@@ -74,7 +107,7 @@ pub fn tracked_pids() -> Vec<u32> {
         .lock()
         .expect("service pids")
         .values()
-        .flat_map(|set| set.iter().copied())
+        .flat_map(ServicePids::all)
         .collect()
 }
 
@@ -115,12 +148,15 @@ pub fn cancel_acp_work(session_id: &str) {
     }
 }
 
+/// Whether the session's agent runs. A service that only watches turns does not
+/// count beside others: when the harness died, the next prompt has to start it
+/// again.
 pub fn session_has_agent_process(session_id: &str) -> bool {
     pids()
         .lock()
         .expect("service pids")
         .get(session_id)
-        .is_some_and(|set| !set.is_empty())
+        .is_some_and(|set| !set.agent.is_empty() || (set.only_watching && !set.watching.is_empty()))
 }
 
 pub async fn write_agent_stdin(session_id: &str, data: &[u8]) -> bool {
@@ -145,10 +181,14 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
     Ok(Some(parsed))
 }
 
+/// The agent's materialized `runtime.json`, or `None` when the session has
+/// none or it is not valid JSON.
+pub(crate) fn read_runtime_json(home_dir: &Path) -> Option<serde_json::Value> {
+    crate::beneath::read_home_json(home_dir, "runtime.json")
+}
+
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|e| RigError::new(format!("services.json: {e}")))?;
-    write_home_file(home_dir, "services.json", format!("{json}\n").as_bytes())
+    write_home_json(home_dir, "services.json", file)
 }
 
 /// File the runtime keeps in the session home with the ACP conversation its
@@ -170,14 +210,18 @@ pub struct AcpSessionFile {
 }
 
 pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
-    let text = crate::beneath::read_home_text(Path::new(home_dir), ACP_SESSION_FILE).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::beneath::read_home_json(Path::new(home_dir), ACP_SESSION_FILE)
 }
 
 pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
-    let json = serde_json::to_string_pretty(file)
-        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))?;
-    write_home_file(home_dir, ACP_SESSION_FILE, format!("{json}\n").as_bytes())
+    write_home_json(home_dir, ACP_SESSION_FILE, file)
+}
+
+/// Write `value` as pretty JSON plus a newline to `name` in the session home.
+fn write_home_json<T: Serialize>(home_dir: &str, name: &str, value: &T) -> Result<(), RigError> {
+    let json =
+        serde_json::to_string_pretty(value).map_err(|e| RigError::new(format!("{name}: {e}")))?;
+    write_home_file(home_dir, name, format!("{json}\n").as_bytes())
 }
 
 /// Replace `name` in the session home by descriptor: never through a link the
@@ -477,11 +521,19 @@ async fn start_services_now(
         }
     }
     let bound = rebind_services(&declared, &ports)?;
-    pids()
-        .lock()
-        .expect("service pids")
-        .entry(session.id.clone())
-        .or_default();
+    // A watcher that outlived the agent's process would hear every turn twice.
+    crate::turn_watch::unregister(&session.id);
+    let only_watching = bound
+        .services
+        .values()
+        .all(|service| service.turns.is_some());
+    let left = {
+        let mut pids = pids().lock().expect("service pids");
+        let entry = pids.entry(session.id.clone()).or_default();
+        entry.only_watching = only_watching;
+        std::mem::take(&mut entry.watching)
+    };
+    stop_pids(&left.into_iter().collect::<Vec<_>>());
 
     let mut started: Vec<u32> = Vec::new();
     let result = start_each(session, &bound, opts, &logs, &mut started).await;
@@ -505,6 +557,7 @@ fn rollback_services(session_id: &str, started: &[u32]) {
         client.close();
     }
     unregister_acp_work(session_id);
+    crate::turn_watch::unregister(session_id);
     stop_pids(started);
     pids().lock().expect("service pids").remove(session_id);
     stdins().lock().expect("service stdins").remove(session_id);
@@ -537,6 +590,7 @@ async fn start_each(
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     for (name, service) in &bound.services {
         let env = service_env(session, &opts.env, service);
+        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
@@ -546,6 +600,12 @@ async fn start_each(
             env: env.into_iter().collect(),
             raw: false,
         })?;
+        let mcp_servers = if is_acp {
+            let harness_env = guard.env.iter().cloned().collect();
+            crate::session_mcp::acp_mcp_servers(&fs.home_dir, &harness_env)
+        } else {
+            Vec::new()
+        };
         let session_ns = guard.session_ns(&session.id);
         let net_session = guard.net_session(&session.id);
         let no_workspace_env = guard.privileged;
@@ -593,14 +653,22 @@ async fn start_each(
         let pid = child.id().unwrap_or(0);
         started.push(pid);
         if let Some(set) = pids().lock().expect("service pids").get_mut(&session.id) {
-            set.insert(pid);
+            if service.turns.is_some() {
+                set.watching.insert(pid);
+            } else {
+                set.agent.insert(pid);
+            }
         }
 
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
 
+        if let Some(turns) = service.turns.as_ref().filter(|_| !is_acp) {
+            if let (Some(stdin), Some(stdout)) = (stdin.take(), stdout.take()) {
+                crate::turn_watch::register(&session.id, name, turns, stdin, stdout, logs.clone());
+            }
+        }
         // Non-ACP: stdout is a plain process stream.
         if !is_acp {
             if let Some(stdout) = stdout.take() {
@@ -668,24 +736,11 @@ async fn start_each(
                 }
                 Ok(None) => {
                     // ready; reap in the background and clean up the pid.
-                    let session_id = session.id.clone();
-                    tokio::spawn(async move {
-                        let _ = child.wait().await;
-                        if let Some(set) = pids().lock().expect("service pids").get_mut(&session_id)
-                        {
-                            set.remove(&pid);
-                        }
-                    });
+                    forget_pid_when_done(&session.id, pid, child);
                 }
             }
         } else {
-            let session_id = session.id.clone();
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-                if let Some(set) = pids().lock().expect("service pids").get_mut(&session_id) {
-                    set.remove(&pid);
-                }
-            });
+            forget_pid_when_done(&session.id, pid, child);
         }
 
         if is_acp {
@@ -706,6 +761,7 @@ async fn start_each(
                 stdout,
                 opts.acp_handshake_timeout_ms,
                 &guest_workdir,
+                &mcp_servers,
                 resume.as_deref(),
             )
             .await?;
@@ -772,10 +828,11 @@ pub async fn stop_session_services(session: &SessionRecord) {
         client.close();
     }
     unregister_acp_work(&session.id);
+    crate::turn_watch::unregister(&session.id);
     let removed = pids().lock().expect("service pids").remove(&session.id);
     stdins().lock().expect("service stdins").remove(&session.id);
     if let Some(pids) = removed {
-        stop_pids(&pids.into_iter().collect::<Vec<_>>());
+        stop_pids(&pids.all().collect::<Vec<_>>());
     }
 }
 

@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ lib, ... }:
 { self, rig, nixpkgs, ... }@args:
 let
   root = if builtins.isAttrs self && self ? outPath then self.outPath else self;
@@ -15,13 +15,14 @@ let
     else
       { };
   # Give every assembled layer its own source directory. Layers never
-  # enumerate siblings; the workspace injects the dir each module came from
-  # (and a layer may override `source` itself).
+  # enumerate siblings; the workspace injects the dir each module came from.
+  # A module that already names its `source` keeps it: `base` comes from the rig
+  # workspace, and this workspace has no `layers/base` to publish it from.
   withSource = dir: module:
     if builtins.isFunction module
     then { imports = [ module ]; source = lib.mkDefault dir; }
     else if builtins.isAttrs module
-    then module // { source = lib.mkDefault dir; }
+    then { source = lib.mkDefault dir; } // module
     else throw "layer must be a Nix module (got ${builtins.typeOf module})";
   localLayers = readModules (root + "/layers");
   localLayerModules = lib.mapAttrs
@@ -131,7 +132,7 @@ let
       })
     layerModules;
   catalogAgents = lib.mapAttrs
-    (name: module:
+    (_name: module:
       (engineFor "x86_64-linux").eval {
         inherit layerModules layerDirs;
         agentModules = [ module ];

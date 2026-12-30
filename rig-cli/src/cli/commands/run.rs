@@ -24,8 +24,9 @@ use crate::render::Renderer;
 use crate::runtime::client::{RuntimeClient, TurnEnd};
 use crate::runtime::endpoint::{self, is_local_url, resolve_flag, RuntimeEndpoint};
 use crate::runtime::logs::{read_logs, wants_frame};
-use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
+use crate::runtime::session::RuntimeSession;
 use crate::runtime::supervisor;
+use rig_core::session_wire::{CreateSessionRequest, WorkdirSpec};
 
 /// Exit codes shared by `run`, `session prompt` and `logs`.
 pub const EXIT_OK: i32 = 0;
@@ -112,7 +113,7 @@ pub fn parse_workdir(raw: &str, clone_depth: Option<u32>) -> Result<WorkdirSpec,
             };
             Ok(WorkdirSpec::Clone {
                 url: url.to_string(),
-                r#ref: reference,
+                git_ref: reference,
                 depth: clone_depth,
             })
         }
@@ -649,18 +650,19 @@ fn ensure_session(
         Some(workdir) => (workdir, None),
         None => default_workdir(local),
     };
-    let body = CreateSession {
+    let mut body = CreateSessionRequest {
         // `--new` lets the runtime take the next free suffix.
         name: if args.new { None } else { wanted },
-        image: Some(pushed.clone().unwrap_or_else(|| image.to_string())),
         agent: pushed.clone().unwrap_or_else(|| resolved.agent.clone()),
         backend: Some(args.backend.unwrap_or("nix").to_string()),
         work: None,
-        workdir: Some(workdir),
+        workdir: None,
         guest_workdir,
+        env: None,
         workspace,
         pull: args.pull,
     };
+    body.set_workdir(Some(workdir));
     out.progress(&format!("starting {image}"));
     let created = block_on(client.create_session(&body)).map_err(failed)?;
     let id = created.id.clone();
@@ -987,6 +989,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_built_workdir_json_keeps_todays_keys() {
+        let clone = parse_workdir("clone:https://gitlab.com/a/b.git#main", Some(1)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&clone).unwrap(),
+            serde_json::json!({
+                "kind": "clone",
+                "url": "https://gitlab.com/a/b.git",
+                "ref": "main",
+                "depth": 1
+            })
+        );
+    }
+
+    #[test]
     fn workdir_kinds_parse() {
         assert_eq!(
             parse_workdir("persistent:notes", None).unwrap(),
@@ -998,7 +1014,7 @@ mod tests {
             parse_workdir("clone:https://gitlab.com/a/b.git#main", Some(0)).unwrap(),
             WorkdirSpec::Clone {
                 url: "https://gitlab.com/a/b.git".into(),
-                r#ref: Some("main".into()),
+                git_ref: Some("main".into()),
                 depth: Some(0),
             }
         );
@@ -1006,7 +1022,7 @@ mod tests {
             parse_workdir("clone:git@gitlab.com:a/b.git", None).unwrap(),
             WorkdirSpec::Clone {
                 url: "git@gitlab.com:a/b.git".into(),
-                r#ref: None,
+                git_ref: None,
                 depth: None,
             }
         );

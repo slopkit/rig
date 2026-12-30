@@ -1,0 +1,5 @@
+# `pile-session` answers only for the server in PILE_URL. With useHttpPath it
+# is told which repository is asked for.
+[credential]
+	helper = "!pile-session credential"
+	useHttpPath = true

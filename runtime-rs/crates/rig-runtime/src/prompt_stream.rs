@@ -11,6 +11,7 @@
 //! ```
 //!
 //! Closing the response cancels the turn, the same as ACP `session/cancel`.
+//! `author` in the body says who wrote the prompt (`{id, name}`).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use rig_core::session_wire::PromptAuthor;
 use rig_runtime_core::acp::update_turn_id;
 use rig_runtime_core::session::SessionStatus;
 use rig_runtime_core::sessions::SessionRegistry;
@@ -32,6 +34,8 @@ use crate::AppState;
 #[derive(Debug, Deserialize)]
 pub(crate) struct PromptBody {
     pub prompt: String,
+    #[serde(default)]
+    pub author: Option<PromptAuthor>,
 }
 
 pub(crate) async fn prompt_session(
@@ -58,7 +62,13 @@ pub(crate) async fn prompt_session(
             .into_response();
     }
     let (tx, rx) = mpsc::channel::<Bytes>(256);
-    tokio::spawn(run_turn(state.registry.clone(), session, body.prompt, tx));
+    tokio::spawn(run_turn(
+        state.registry.clone(),
+        session,
+        body.prompt,
+        body.author,
+        tx,
+    ));
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|line| (Ok::<_, Infallible>(line), rx))
     });
@@ -90,6 +100,7 @@ async fn run_turn(
     registry: Arc<SessionRegistry>,
     session: rig_runtime_core::session::SessionRecord,
     prompt: String,
+    author: Option<PromptAuthor>,
     tx: mpsc::Sender<Bytes>,
 ) {
     let session_id = session.id.clone();
@@ -103,7 +114,8 @@ async fn run_turn(
             .then(|| line(json!({ "update": update })))
     };
 
-    let mut turn = Box::pin(registry.run_turn_and_wait_with_turn(session, prompt, Some(&turn_id)));
+    let mut turn =
+        Box::pin(registry.run_turn_and_wait_with_turn(session, prompt, author, Some(&turn_id)));
     let result = loop {
         tokio::select! {
             result = &mut turn => break Some(result),
@@ -123,12 +135,10 @@ async fn run_turn(
     };
 
     let Some(result) = result else {
-        // The client went away: cancel like ACP `session/cancel`.
-        let was_active = bridge.active_turn(&session_id).as_deref() == Some(turn_id.as_str());
-        drop(turn);
-        if was_active {
-            rig_runtime_core::session_services::cancel_acp_work(&session_id);
-            bridge.clear_active_turn(&session_id);
+        // The client went away: cancel like ACP `session/cancel`. A turn that
+        // runs ends itself; one that waits in the queue never starts.
+        if bridge.cancel_turn(&session_id, &turn_id) {
+            turn.await;
         }
         return;
     };

@@ -1,6 +1,6 @@
 {
   description = "rig layer: chromium — slim Chromium package for browser agents";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

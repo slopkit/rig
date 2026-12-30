@@ -51,41 +51,85 @@ impl Drop for TempTree {
 
 type Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-/// A stub S3 on loopback: one object map, read by HEAD and GET, written by PUT.
-/// Object paths carry the bucket (`/repo/<key>`).
+/// Another publisher's write: when the first path is next put, the second path
+/// gets these bytes too.
+type Interleaved = Arc<Mutex<Option<(String, String, Vec<u8>)>>>;
+
+/// A `ListObjectsV2` answer over the objects whose key starts with `prefix`.
+fn listing(objects: &HashMap<String, Vec<u8>>, query: &str) -> String {
+    let prefix = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == "prefix")
+        .map(|(_, value)| value.into_owned())
+        .unwrap_or_default();
+    let mut keys: Vec<_> = objects
+        .iter()
+        .filter_map(|(path, bytes)| Some((path.strip_prefix("/repo/")?, bytes)))
+        .filter(|(key, _)| key.starts_with(&prefix))
+        .collect();
+    keys.sort();
+    let contents: String = keys
+        .into_iter()
+        .map(|(key, bytes)| {
+            let etag = rig_core::core::digest::sha256_hex(bytes);
+            format!("<Contents><Key>{key}</Key><ETag>{etag}</ETag></Contents>")
+        })
+        .collect();
+    format!("<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>")
+}
+
+/// A stub S3 on loopback: one object map, read by HEAD, GET and LIST, written
+/// by PUT and DELETE. Object paths carry the bucket (`/repo/<key>`).
 pub(crate) struct StubS3 {
     pub(crate) client: S3Client,
     objects: Objects,
+    interleaved: Interleaved,
     server: tokio::task::JoinHandle<()>,
 }
 
 impl StubS3 {
     pub(crate) fn start() -> Self {
         async fn serve(
-            State(objects): State<Objects>,
+            State((objects, interleaved)): State<(Objects, Interleaved)>,
             method: Method,
             uri: Uri,
             body: axum::body::Bytes,
         ) -> Response {
             let path = uri.path().to_string();
             match method {
+                Method::GET if path == "/repo/" => {
+                    let query = uri.query().unwrap_or_default();
+                    listing(&objects.lock().unwrap(), query).into_response()
+                }
                 Method::HEAD | Method::GET => match objects.lock().unwrap().get(&path) {
                     Some(bytes) => Response::new(Body::from(bytes.clone())),
                     None => StatusCode::NOT_FOUND.into_response(),
                 },
                 Method::PUT => {
-                    objects.lock().unwrap().insert(path, body.to_vec());
+                    let mut objects = objects.lock().unwrap();
+                    let mut interleaved = interleaved.lock().unwrap();
+                    if interleaved.as_ref().is_some_and(|(on, ..)| *on == path) {
+                        let (_, key, bytes) = interleaved.take().expect("checked is_some");
+                        objects.insert(key, bytes);
+                    }
+                    objects.insert(path, body.to_vec());
                     StatusCode::OK.into_response()
+                }
+                Method::DELETE => {
+                    objects.lock().unwrap().remove(&path);
+                    StatusCode::NO_CONTENT.into_response()
                 }
                 _ => StatusCode::NOT_IMPLEMENTED.into_response(),
             }
         }
 
         let objects = Objects::default();
+        let interleaved = Interleaved::default();
         let (address, server) = block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let app = Router::new().fallback(serve).with_state(objects.clone());
+            let app = Router::new()
+                .fallback(serve)
+                .with_state((objects.clone(), interleaved.clone()));
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             (address, server)
         });
@@ -105,8 +149,18 @@ impl StubS3 {
         Self {
             client,
             objects,
+            interleaved,
             server,
         }
+    }
+
+    /// Write `key` as another publisher would, while `on` is being put.
+    pub(crate) fn on_next_put(&self, on: &str, key: &str, text: &str) {
+        *self.interleaved.lock().unwrap() = Some((
+            format!("/repo/{on}"),
+            format!("/repo/{key}"),
+            text.as_bytes().to_vec(),
+        ));
     }
 
     pub(crate) fn objects(&self) -> MutexGuard<'_, HashMap<String, Vec<u8>>> {

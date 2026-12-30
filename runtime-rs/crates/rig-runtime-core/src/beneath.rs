@@ -128,7 +128,7 @@ impl Root {
 
     /// The directory `rel` beneath the root as an `O_PATH` descriptor, with
     /// no symlink followed anywhere on the way: what a bind by descriptor
-    /// mounts (a T3 home mapping).
+    /// mounts (a home mapping).
     pub fn open_dir(&self, rel: &Path) -> io::Result<OwnedFd> {
         self.open_at(rel, libc::O_PATH | libc::O_DIRECTORY, false)
     }
@@ -232,7 +232,9 @@ impl Root {
         };
         let mut stack: Vec<(OwnedFd, String)> = vec![(top, String::new())];
         while let Some((dir, prefix)) = stack.pop() {
-            let Ok(names) = list(&dir) else { continue };
+            let Ok(names) = list_dir_names(&dir) else {
+                continue;
+            };
             for name in names {
                 if out.len() >= limit {
                     break;
@@ -344,8 +346,10 @@ fn open_beneath(dir: i32, rel: &Path, flags: i32, follow: bool) -> io::Result<Ow
     )
 }
 
-/// The names in the directory `dir` (not `.` and `..`).
-fn list(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+/// The names in the directory `dir` (not `.` and `..`). The copied stream is
+/// rewound before reading, so every caller starts from the directory's first
+/// entry whichever way its descriptor was opened.
+pub(crate) fn list_dir_names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     // SAFETY: dup of an open descriptor; fdopendir takes the copy and
     // closedir closes it; each entry is copied before the next readdir.
     unsafe {
@@ -455,7 +459,7 @@ fn remove_in(dir: &OwnedFd, name: &CStr, depth: usize) -> io::Result<()> {
             // SAFETY: fchmod on an open directory.
             unsafe { libc::fchmod(sub.as_raw_fd(), (stat.st_mode & 0o7777) | 0o700) };
         }
-        for child in list(&sub)? {
+        for child in list_dir_names(&sub)? {
             remove_in(&sub, &child, depth + 1)?;
         }
         // SAFETY: unlinkat(AT_REMOVEDIR) of a name in an open directory.
@@ -546,7 +550,7 @@ fn copy_entry(entry: &OwnedFd, dst_dir: &OwnedFd, name: &CStr, depth: usize) -> 
                 libc::O_RDONLY | libc::O_DIRECTORY,
                 0,
             )?;
-            for child in list(&from)? {
+            for child in list_dir_names(&from)? {
                 let sub =
                     match open_at(from.as_raw_fd(), &child, libc::O_PATH | libc::O_NOFOLLOW, 0) {
                         Ok(fd) => fd,
@@ -695,6 +699,13 @@ pub fn read_home_file(home: &Path, rel: &Path, limit: u64) -> io::Result<Vec<u8>
 pub fn read_home_text(home: &Path, rel: &str) -> io::Result<String> {
     let bytes = read_home_file(home, Path::new(rel), 16 << 20)?;
     String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// [`read_home_text`] parsed as JSON; `None` when the file is missing,
+/// unreadable or not valid JSON.
+pub(crate) fn read_home_json<T: serde::de::DeserializeOwned>(home: &Path, rel: &str) -> Option<T> {
+    let text = read_home_text(home, rel).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// `name` as an `OsString`, for callers that list.

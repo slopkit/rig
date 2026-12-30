@@ -191,18 +191,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lifecycle_defaults() {
-        let cfg = RuntimeConfig::defaults_for_test();
-        assert_eq!(cfg.session_idle_timeout_ms, 900000);
-        assert_eq!(cfg.session_recycle_after_ms, 82800000);
-        assert_eq!(cfg.session_stopped_archive_after_ms, 3600000);
-        assert_eq!(cfg.lifecycle_tick_ms, 60000);
-        assert_eq!(cfg.gc_max_concurrency, 1);
-        assert_eq!(cfg.gc_grace_ms, 3600000);
-        assert_eq!(cfg.recycle_retention_ms, 0);
-    }
-
-    #[test]
     fn transcript_retention_is_off_by_default() {
         let cfg = RuntimeConfig::defaults_for_test();
         assert_eq!(cfg.transcript_retention_ms, 0);

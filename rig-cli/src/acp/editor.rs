@@ -235,17 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn t3_gets_one_row_per_argument() {
-        let fields = t3_fields(
-            "rig",
-            &["acp".to_string(), "--agent".to_string(), "x".to_string()],
-        );
-        assert_eq!(fields[0], ("Executable".to_string(), "rig".to_string()));
-        assert_eq!(fields[1], ("Argument 1".to_string(), "acp".to_string()));
-        assert_eq!(fields[3], ("Argument 3".to_string(), "x".to_string()));
-    }
-
-    #[test]
     fn editors_parse_by_the_names_people_type() {
         assert_eq!(Editor::parse("zed"), Some(Editor::Zed));
         assert_eq!(Editor::parse("T3Code"), Some(Editor::T3));

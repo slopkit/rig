@@ -13,7 +13,7 @@ addresses are `rig://<runner>/sessions/<name>` and
 ## S3 image repos
 
 `rig publish s3://bucket[/prefix]/{agents|layers}/name:tag` or
-`rig publish repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
+`rig publish repo.slopkit.dev/<name>:latest` (`--path DIR`; otherwise cwd is searched for
 agent/layer config) uploads a **Nix binary cache** at `$repo/cache/` plus business
 cards and a repo home page. `rig publish --all <repo>` covers the whole catalog,
 minus a layer or agent that sets `publish = false`, and minus every agent that
@@ -138,9 +138,10 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
 
 ## Store integrity and GC
 
-- **Image provenance and store integrity** (`registry/local_images.rs`, `registry/store_trust.rs`): every `images` row has a `source`: `pull` (a registry: HTTPS key `https://<host>/agents/<name>/tags/<tag>`, repository `<host>/<name>`; an OCI pull's repository is its `host/path`), `import` (a local `rig agent import`, key `name:tag`) or `upload:<tenant>` (`POST /v1/images`, key `upload/<tenant>/<name>:<tag>`, card digest pinned to the verified one). Name and tag lookups (`find_local_agent`, offline fallback, the webhook fast path) read only `pull` and `import` rows, and a ref with a `/` matches only the `pull` row for exactly that registry key, so an upload never answers a registry ref. `store:write` is minted only for the administrative token in practice. Store copies run with `require-sigs false`, so `StoreTarget::reuse` is the integrity gate: a path already present (chroot store or a session overlay) is reused only when its `ValidPaths.hash` equals the incoming narHash, otherwise the install fails; HTTPS pulls check the closure's hashes (`closure_nar_hashes`) before `copy_from_cache`. `nix/var/rig/path-sources.sqlite` records each installed path as trusted (an HTTPS pull from a host in `RIG_TRUSTED_REGISTRIES`, default `repo.slopkit.dev`) or untrusted (uploads, imports, OCI pulls, other registries). A trusted pull that meets a present untrusted path with another hash evicts it and its referrers (`delete_with_referrers`: `--query --referrers-closure`, then `--delete --ignore-liveness`) and fetches the real one; untrusted copies never evict or downgrade a path, and every other conflict fails closed. The pull checks every present path of the closure, not only the roots.
+- **Image provenance and store integrity** (`registry/local_images.rs`, `registry/store_trust.rs`): every `images` row has a `source`: `pull` (a registry: HTTPS key `https://<host>/agents/<name>/tags/<tag>`, repository `<host>/<name>`; an OCI pull's repository is its `host/path`), `import` (a local `rig agent import`, key `name:tag`) or `upload:<tenant>` (`POST /v1/images`, key `upload/<tenant>/<name>:<tag>`, card digest pinned to the verified one). Name and tag lookups (`find_local_agent`, offline fallback, the webhook fast path) read only `pull` and `import` rows, and a ref with a `/` matches only the `pull` row for exactly that registry key, so an upload never answers a registry ref. `store:write` is minted only for the administrative token in practice. Store copies run with `require-sigs false`, so `StoreTarget::reuse` is the integrity gate: a path already present (chroot store or a session overlay) is reused only when its `ValidPaths.hash` equals the incoming narHash, otherwise the install fails; HTTPS pulls check the closure's hashes (`closure_nar_hashes`) before `copy_from_cache`. `nix/var/rig/path-sources.sqlite` records each installed path as trusted (an HTTPS pull from a host in `RIG_TRUSTED_REGISTRIES`, default `repo.slopkit.dev`) or untrusted (uploads, imports, OCI pulls, other registries). A trusted pull that meets a present untrusted path with another hash evicts it and its referrers (`delete_with_referrers`: `--query --referrers-closure`, then `--delete --ignore-liveness`) and fetches the real one; an untrusted install never evicts a path or downgrades one it reuses, while a path any install copies in was absent and loses its older record before the copy (`claim_untrusted`; a trusted pull vouches for it again afterwards), and every other conflict fails closed. The pull checks every present path of the closure, not only the roots. A session's repository (`LayerOrigin::of_root`, which `RIG_AGENT_RUNTIME_SECRETS` and scoped network rules match) comes from the `pull` row naming its materialized home or, once the tag has moved on, from the `image_digests` card that named it, and then only from the repository whose trusted pull `path-sources.sqlite` records for the path. So a session of a replaced version from a registry outside `RIG_TRUSTED_REGISTRIES` loses its grants. Each store GC pass drops the records of paths the store no longer holds, so a trusted record never vouches for what is installed there next.
 - **Who may pull from where** (`backends::Fetch`, `backends/nix.rs` `untrusted_pull_refusal`): a root runtime fetches cards and closures as itself on the pod network, so only the operator's sessions (the `operator` tenant) pull from any registry. Every other session's ref must resolve to `https://` hosts in `RIG_TRUSTED_REGISTRIES` only, and an OCI ref is refused; an image already in the store still runs. The other fetches of client-supplied data are covered elsewhere: workspaces and flake builds are admin-only, HTTP work goes through the session's relay, SSH `direct-tcpip` reaches only the session's loopback, and trigger handlers run sandboxed.
-- **Store GC** (`sessions.rs` `closure_basenames`): the closure of the referenced roots (session roots, every `images` and `units` row) is read from the Nix databases themselves: the shared store's and each `sessions/<id>/nix/state/db`, since a fork's root lives in its overlay and needs paths of the shared lower store. A root that no store holds (an index entry for a path never realized here, such as a layer card's root) is skipped and logged. A root in the shared store that no database registers, or a shared database that cannot be read, still makes the pass keep every path.
+- **Store GC** (`gc.rs` `closure_basenames`): the closure of the referenced roots (each session's root and materialized home, every `images` and `units` row) is read from the Nix databases themselves: the shared store's and each `sessions/<id>/nix/state/db`, since a fork's root lives in its overlay and needs paths of the shared lower store. A root that no store holds (an index entry for a path never realized here, such as a layer card's root) is skipped and logged. A root in the shared store that no database registers, or a shared database that cannot be read, still makes the pass keep every path.
+- **How often** (`gc_tick`): the reaper runs a GC pass every `RIG_LIFECYCLE_TICK_MS` (one minute), but its store part, which copies every session's Nix database under the store lock, at most every 30 minutes (`STORE_GC_INTERVAL`) and on the first pass after start. A store part skipped because the lock was busy is tried again on the next tick. The other parts (orphan and expired sessions, recycled overlays, tombstones, the artifact cache) run on every tick. `POST /v1/gc` (`gc_pass`) always does the store too.
 - **One store lock** (`gc::store_lock`, a tokio `RwLock`): pulls and resolves (`resolve_agent_materialize`/`resolve_agent_root`) and an image import or push (`store_push::import`, after spooling) hold it for reading around the install. A create holds it only while it installs and records the image's outputs, not through the clone or the runtime start: it then holds its roots (`gc::hold_roots`) until `run_create_locked` writes the record that names them (`gc::HeldRoots` releases them on every return), and a pass keeps every held root (`gc::in_flight_roots`) however old. GC takes the write lock with `try_write` for up to 30 s (`STORE_LOCK_WAIT`) and skips its store pass when it cannot, because a queued writer would block every new create. Take it once per entry point, never nested: a reader waiting behind a queued writer deadlocks.
 - **Age** is the path's `registrationTime` from the shared database (Nix sets every store mtime to 1), an unregistered entry's ctime; a registered path younger than `grace` is a root with its closure. Dot entries (`.links`) and `*.lock` are never touched.
 - **Deletion** (`local_images::delete_store_paths`, also behind `rig agent remove`) drops the `ValidPaths`, `Refs` and `DerivationOutputs` rows in one transaction, keeps any path a survivor still references, then removes the directories.
@@ -153,14 +154,24 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
 
 - Artifacts may carry **any tags**.
 - Prefer **`name:latest`** as the default moving tag; content digests (`name#sha256:…`) remain the source of truth for pulls when pinned.
-- A requested tag is **authoritative**. `rig publish …:v1` publishes and probes `:v1` only — it never mirrors to `:latest`. Move the moving tag with `--tag latest` (`--all` writes every requested tag and treats the first as the primary ref).
+- A requested tag is **authoritative**. `rig publish …:v1` publishes and probes `:v1` only — it never mirrors to `:latest`. Move the moving tag with `--tag latest`.
+- `--tag` repeats, for named images and for `--all`. Named images get **every** requested tag: a tag that already carries this image stays, the others are written. With `--all` the **first** tag decides whether an image changed, so a commit tag is written only for the images that commit changed.
 
 ## Publish skips work it has already done
 
+- One `rig publish` evaluates the workspace once and builds every package together, however many
+  images and tags it was given. A layer that several agents compose is published once, before
+  them. Images are then published several at a time, and one that fails does not stop the others:
+  the command names each failure and exits 1. Prefer one call with many refs to many calls, since
+  each call pays for the evaluation again.
 - `rig publish` reuses `$XDG_CACHE_HOME/rig/nix-cache` and skips `nix copy` when the closure
   is already there. It skips the cache upload and the new card when the remote `card.json`
-  for the tag being published already carries this `storePath` (package-less: when that card
-  exists).
+  for the tag being published already carries this image. An agent is the same when its root
+  and home store paths are: the home holds the text and settings of every composed layer. A
+  layer is the same when its `storePath` is (package-less: none) **and** `flake.narHash` is the
+  hash of the source this publish would ship, because skills, `AGENTS.md` lines, models and
+  egress rules are in no package. That hash is `nix hash path` of the layer directory: the
+  same source gives the same hash on every machine and system.
 - An unchanged image still gets its page re-rendered from its stored card, so a page follows
   the current renderer: the tag being published and the tag the home page links to, once per
   run. For the linked tag only the HTML page is written, never its `card.json`. Pages of older
@@ -169,17 +180,26 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
   local cache: that directory keeps every image built on the machine, and walking it re-PUT
   thousands of unrelated narinfos per publish.
 - A narinfo or `nix-cache-info` is PUT only when the remote object is missing or its size
-  differs, so an unchanged republish uploads nothing and a stale narinfo is still replaced.
+  differs, so an unchanged republish uploads nothing and a stale narinfo is still replaced,
+  unless a card already names its closure (below).
 - One run memoizes the keys it ensured, so a layer published before the agents that compose
   it is not probed again.
+- A card is written after its closure is uploaded, so the store path in a card is the checksum
+  both sides share. The closures named by the cards publish reads anyway (the tags it is asked
+  for) are never probed; only what a new image adds to them is. An object someone deleted from
+  `cache/` by hand is therefore not repaired while a card still names it: remove the image with
+  `rig repo remove` and publish it again.
 - Publish writes exactly the requested tags: no implicit `:latest`, no added SHA tags.
 
 ## `repo.slopkit.dev`
 
 The default named registry is `repo.slopkit.dev`, a Garage website bucket.
-`load_catalog` (`rig-cli/src/registry/publish.rs`) reads `catalog.json` over anonymous
-HTTPS before S3, so a publish never wipes the home page's entries from other publishers;
-publish leaves third-party entries on the home page alone. The bucket, its ingress and CORS
+Several projects publish to it, often at the same time, so no publisher edits `catalog.json`.
+Each image owns one object, `catalog/{agents|layers}/<name>.json`, and `catalog.json` and the
+home page are built from all of them (`rig-cli/src/registry/catalog_store.rs`). Garage has no
+conditional writes to lock with, so a publisher lists the entries again after it wrote the
+catalog and starts over when one changed: whoever writes last has seen every entry. Two
+publishers of the *same* image still race for its tags, and the last one wins. The bucket, its ingress and CORS
 headers are the Push static app `deploy/repo/deploy.nix` (jobs `deploy:repo` / `wait:repo`,
 `staticUpload = false`: Push uploads nothing). `rig publish` in CI uses the Push-created key
 from Secret `slopkit-rig-repo/slopkit-rig-repo-s3`, copied into the masked `AWS_*` CI

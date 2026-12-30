@@ -107,7 +107,7 @@ impl BlobStore {
         let descriptor = Descriptor::of(media_type, bytes);
         let path = self.blob_path(&descriptor.digest);
         if !path.is_file() {
-            write_atomic(&path, |file| io::Write::write_all(file, bytes))?;
+            crate::core::atomic::write(&path, bytes)?;
         }
         Ok(descriptor)
     }
@@ -125,32 +125,41 @@ impl BlobStore {
             .join(format!("{base}.json"))
     }
 
-    /// The layer for one store path, encoding it only when no valid cached
-    /// blob exists. `source` is where the path's files are on disk.
-    pub fn layer(&self, store_path: &str, source: &Path) -> io::Result<EncodedLayer> {
-        let base = store_path_base(store_path)?.to_string();
-        let entry = self.path_entry(&base);
-        if let Ok(text) = fs::read_to_string(&entry) {
-            if let Ok(cached) = serde_json::from_str::<CachedLayer>(&text) {
-                let blob = self.blob_path(&cached.digest);
-                if fs::metadata(&blob).map(|m| m.len()).ok() == Some(cached.size) {
-                    return Ok(EncodedLayer {
-                        digest: cached.digest,
-                        size: cached.size,
-                        diff_id: cached.diff_id,
-                    });
-                }
-            }
+    /// A cached layer record, when its blob is still present at that size.
+    fn cached_layer(&self, entry: &Path) -> Option<EncodedLayer> {
+        let text = fs::read_to_string(entry).ok()?;
+        let cached = serde_json::from_str::<CachedLayer>(&text).ok()?;
+        let blob = self.blob_path(&cached.digest);
+        if fs::metadata(blob).map(|m| m.len()).ok() != Some(cached.size) {
+            return None;
         }
-        let encoded = self.put_layer(&base, |out| encode_store_path(source, store_path, out))?;
+        Some(EncodedLayer {
+            digest: cached.digest,
+            size: cached.size,
+            diff_id: cached.diff_id,
+        })
+    }
+
+    /// Record a layer under its cache entry.
+    fn write_cached(&self, entry: &Path, encoded: &EncodedLayer) -> io::Result<()> {
         let cached = CachedLayer {
             digest: encoded.digest.clone(),
             size: encoded.size,
             diff_id: encoded.diff_id.clone(),
         };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
+        crate::core::atomic::write(entry, serde_json::to_vec(&cached).expect("json"))
+    }
+
+    /// The layer for one store path, encoding it only when no valid cached
+    /// blob exists. `source` is where the path's files are on disk.
+    pub fn layer(&self, store_path: &str, source: &Path) -> io::Result<EncodedLayer> {
+        let base = store_path_base(store_path)?.to_string();
+        let entry = self.path_entry(&base);
+        if let Some(cached) = self.cached_layer(&entry) {
+            return Ok(cached);
+        }
+        let encoded = self.put_layer(&base, |out| encode_store_path(source, store_path, out))?;
+        self.write_cached(&entry, &encoded)?;
         Ok(encoded)
     }
 
@@ -171,44 +180,29 @@ impl BlobStore {
                 "{}.json",
                 sha256_digest(key.as_bytes()).trim_start_matches("sha256:")
             ));
-        if let Ok(text) = fs::read_to_string(&entry) {
-            if let Ok(cached) = serde_json::from_str::<CachedLayer>(&text) {
-                if fs::metadata(self.blob_path(&cached.digest))
-                    .map(|m| m.len())
-                    .ok()
-                    == Some(cached.size)
-                {
-                    return Ok(EncodedLayer {
-                        digest: cached.digest,
-                        size: cached.size,
-                        diff_id: cached.diff_id,
-                    });
-                }
-            }
+        if let Some(cached) = self.cached_layer(&entry) {
+            return Ok(cached);
         }
         let encoded = self.put_layer(label, encode)?;
-        let cached = CachedLayer {
-            digest: encoded.digest.clone(),
-            size: encoded.size,
-            diff_id: encoded.diff_id.clone(),
-        };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
+        self.write_cached(&entry, &encoded)?;
         Ok(encoded)
     }
 
     /// Encode a layer into a staging file named after `label`, then move it
-    /// under its digest.
+    /// under its digest. The staging name is unique per call: images encoded at
+    /// the same time share store paths, and two writers of one file would leave
+    /// the second without anything to move.
     pub fn put_layer(
         &self,
         label: &str,
         encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<EncodedLayer>,
     ) -> io::Result<EncodedLayer> {
-        let staging = self
-            .root
-            .join("tmp")
-            .join(format!("{label}.{}", std::process::id()));
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let staging = self.root.join("tmp").join(format!(
+            "{label}.{}.{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -226,25 +220,6 @@ impl BlobStore {
         fs::rename(&staging, &blob)?;
         Ok(encoded)
     }
-}
-
-fn write_atomic(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
-    let parent = path.parent().expect("blob path has a parent");
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        write(&mut file)?;
-        file.sync_all()?;
-    }
-    fs::rename(tmp, path)
 }
 
 /// Where a store path's files are: under `real_root` for a chroot store
@@ -419,6 +394,30 @@ mod tests {
         assert!(blobs.has_blob(&manifest_digest(&a)));
         assert!(blobs.has_blob(&a.config.digest));
         assert!(a.layers.iter().all(|l| blobs.has_blob(&l.digest)));
+    }
+
+    #[test]
+    fn images_encoded_at_once_may_share_store_paths() {
+        let (store, infos) = store_with_paths(&["shared", "other"]);
+        let cache = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::new(cache.path());
+        let shared = &infos[0].store_path;
+        let source = store_path_source(Some(store.path()), shared);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    // Every thread is past the "is it cached" check before the
+                    // first one moves its file into place.
+                    blobs
+                        .put_layer("shared", |out| {
+                            start.wait();
+                            encode_store_path(&source, shared, out)
+                        })
+                        .unwrap();
+                });
+            }
+        });
     }
 
     #[test]

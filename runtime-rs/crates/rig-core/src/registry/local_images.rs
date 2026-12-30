@@ -265,6 +265,61 @@ pub fn pulls_of_materialize(
     Ok(out)
 }
 
+/// The registry pulls that installed `materialize_store_path` as a version
+/// their tag has since moved on from: `images` holds only the newest one,
+/// `image_digests` the card of each. Every entry carries only the digests of
+/// cards that name the path. What a card says of a path is not what the store
+/// holds under that name now, so a caller that grants something on it also
+/// asks who installed the path (`StoreTarget::trusted_pull`).
+pub fn replaced_pulls_of_materialize(
+    db: &Connection,
+    materialize_store_path: &str,
+) -> Result<Vec<PulledFrom>, RigError> {
+    if materialize_store_path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT i.image, d.digest, d.card_json FROM image_digests d
+         JOIN images i ON i.id = d.image_id
+         WHERE i.source = 'pull' AND i.materialize_store_path IS NOT ?1
+           AND instr(d.card_json, ?1) > 0
+         ORDER BY i.id, d.id",
+    )?;
+    let rows = stmt
+        .query_map([materialize_store_path], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out: Vec<PulledFrom> = Vec::new();
+    for (image, digest, card) in rows {
+        // The text match only narrows the rows; the card's own fields decide.
+        let Ok(card) = serde_json::from_str::<ArtifactCard>(&card) else {
+            continue;
+        };
+        let named =
+            card.materialize_store_path.as_deref() == Some(materialize_store_path)
+                || card.systems.iter().flatten().any(|(_, c)| {
+                    c.materialize_store_path.as_deref() == Some(materialize_store_path)
+                });
+        let Some(repository) = pulled_repository(&image).filter(|_| named) else {
+            continue;
+        };
+        match out.iter_mut().find(|p| p.repository == repository) {
+            Some(pull) if pull.digests.contains(&digest) => {}
+            Some(pull) => pull.digests.push(digest),
+            None => out.push(PulledFrom {
+                repository,
+                digests: vec![digest],
+            }),
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LocalAgent {
     pub id: i64,
@@ -688,11 +743,29 @@ pub fn replacement_of_retired(db: &Connection, raw: &str) -> Result<Option<Strin
         .optional()?)
 }
 
+const SELECT_LOCAL_IMAGE: &str = "SELECT id, kind, name, tag, image, store_path FROM images";
+
+fn agent_by_name_tag(
+    db: &Connection,
+    name: &str,
+    tag: &str,
+) -> Result<Option<LocalImage>, RigError> {
+    query_local_image(
+        db,
+        &format!(
+            "{SELECT_LOCAL_IMAGE}
+             WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
+               AND {NOT_RETIRED} ORDER BY id"
+        ),
+        rusqlite::params![name, tag],
+    )
+}
+
 pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigError> {
     let trimmed = raw.trim();
     if let Some(row) = query_local_image(
         db,
-        "SELECT id, kind, name, tag, image, store_path FROM images WHERE image = ?",
+        &format!("{SELECT_LOCAL_IMAGE} WHERE image = ?"),
         [trimmed],
     )? {
         return Ok(row);
@@ -702,15 +775,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         if at > 0 && !trimmed[at..].contains('/') {
             let name = &trimmed[..at];
             let tag = &trimmed[at + 1..];
-            if let Some(row) = query_local_image(
-                db,
-                &format!(
-                    "SELECT id, kind, name, tag, image, store_path FROM images
-                     WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
-                       AND {NOT_RETIRED} ORDER BY id"
-                ),
-                rusqlite::params![name, tag],
-            )? {
+            if let Some(row) = agent_by_name_tag(db, name, tag)? {
                 return Ok(row);
             }
         }
@@ -724,8 +789,10 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
             let key = crate::core::image_ref::format_image_ref(&reference);
             if let Some(row) = query_local_image(
                 db,
-                "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND source = 'pull' AND image = ?",
+                &format!(
+                    "{SELECT_LOCAL_IMAGE}
+                     WHERE kind = 'agent' AND source = 'pull' AND image = ?"
+                ),
                 [&key],
             )? {
                 return Ok(row);
@@ -734,15 +801,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         return Err(RigError::new(format!("pulled agent not found: {trimmed}")));
     }
     if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
-        if let Some(row) = query_local_image(
-            db,
-            &format!(
-                "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
-                   AND {NOT_RETIRED} ORDER BY id"
-            ),
-            rusqlite::params![reference.name, reference.tag],
-        )? {
+        if let Some(row) = agent_by_name_tag(db, &reference.name, &reference.tag)? {
             return Ok(row);
         }
     }
@@ -750,7 +809,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
     let matches = query_local_images(
         db,
         &format!(
-            "SELECT id, kind, name, tag, image, store_path FROM images
+            "{SELECT_LOCAL_IMAGE}
              WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ?
                AND {NOT_RETIRED} ORDER BY tag, id"
         ),

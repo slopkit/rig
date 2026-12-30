@@ -1,7 +1,6 @@
 //! Trigger provider catalog reader (`trigger-providers.json`, `triggers.json`).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,6 +13,16 @@ pub struct HmacAuth {
     pub algorithm: Option<String>,
     pub prefix: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<HmacTimestamp>,
+}
+
+/// The signed header that dates a request, and how far it may be from now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmacTimestamp {
+    pub header: String,
+    pub tolerance_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,16 +122,14 @@ fn normalize_providers(value: &Value) -> Option<Vec<TriggerProvider>> {
 }
 
 pub fn read_trigger_providers(home: &str) -> Option<TriggerProvidersFile> {
-    let raw = crate::beneath::read_home_text(Path::new(home), "trigger-providers.json").ok()?;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let parsed: Value =
+        crate::beneath::read_home_json(std::path::Path::new(home), "trigger-providers.json")?;
     let providers = normalize_providers(parsed.get("providers")?)?;
     Some(TriggerProvidersFile { providers })
 }
 
 pub fn read_triggers(home: &str) -> Option<TriggersFile> {
-    let raw = crate::beneath::read_home_text(Path::new(home), "triggers.json").ok()?;
-    let parsed: TriggersFile = serde_json::from_str(&raw).ok()?;
-    Some(parsed)
+    crate::beneath::read_home_json(std::path::Path::new(home), "triggers.json")
 }
 
 /// Match a remaining path against provider routes (`:param` segments allowed).

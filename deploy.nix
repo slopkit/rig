@@ -30,6 +30,9 @@ in
         # Reported by `/healthz` instead of a version baked into the binary, so a
         # release bump alone does not change the image (see `scripts/deploy-gate.sh`).
         RIG_RELEASE_VERSION = variables.RIG_RELEASE_VERSION or "dev";
+        # `ssh t3@…` opens the caller's T3 home, a session of the t3-env agent.
+        # Only the agents named here get what their layers declare in `home`.
+        RIG_HOME_LOGINS = "t3=t3-env";
         # Drain budget, smaller than the pod's terminationGracePeriodSeconds:
         # turns already running may finish for this long, then session processes
         # get the service window to exit before SIGKILL.
@@ -44,6 +47,11 @@ in
         SLACK_BOT_TOKEN = variables.SLACK_BOT_TOKEN;
         # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
         GITLAB_WEBHOOK_TOKEN = variables.GITLAB_WEBHOOK_TOKEN or variables.KIT_WEBHOOK_TOKEN or "";
+        # Shared with Heckle (heckle.slopkit.dev), which has the same two values as
+        # RIG_WEBHOOK_SECRET and RIG_CALLBACK_SECRET: it signs its webhooks with
+        # the first and checks heckle-moderator's verdicts with the second.
+        HECKLE_WEBHOOK_SECRET = variables.HECKLE_WEBHOOK_SECRET or "";
+        HECKLE_CALLBACK_SECRET = variables.HECKLE_CALLBACK_SECRET or "";
         SECRETSPEC_PROVIDER = "env";
         # Which host variables above reach which sessions. A key is
         # TENANT|REPO: who created the session and the registry repository its
@@ -59,14 +67,15 @@ in
         # own and run as the operator (memory-ask sessions on MEM_ASK_TOKEN
         # carry their model key in that token's bag). A role's per-role PAT,
         # in its token's bag or the session env, still wins over GITLAB_TOKEN.
-        # GITLAB_WEBHOOK_TOKEN and SLACK_SIGNING_SECRET are trigger provider
-        # secrets: the runtime resolves them (as the operator) to check a
-        # webhook and never hands them to a session or a handler. A webhook
-        # with no runtime token acts as `trigger:<agent>:<provider>:<route>`,
-        # never as the operator, so it gets only what a `trigger:` line below
-        # grants: Slack mentions reach slack-agent without a token. Agency's
-        # relays send each role's child token (label:agency); a tokenless
-        # agency-* webhook gets nothing.
+        # GITLAB_WEBHOOK_TOKEN, SLACK_SIGNING_SECRET and HECKLE_WEBHOOK_SECRET
+        # are trigger provider secrets: the runtime resolves them (as the
+        # operator) to check a webhook and never hands them to a session or a
+        # handler. A webhook with no runtime token acts as
+        # `trigger:<agent>:<provider>:<route>`, never as the operator, so it
+        # gets only what a `trigger:` line below grants: Slack mentions reach
+        # slack-agent, and held comments heckle-moderator, without a token.
+        # Agency's relays send each role's child token (label:agency); a
+        # tokenless agency-* webhook gets nothing.
         # `jwt:db1440…` is the token of the administrator's T3 home
         # (`t3-8c6976e5b541`; `rig token show` prints its label). T3 threads
         # run on it, not as the operator, so they get the model key alone:
@@ -81,10 +90,20 @@ in
           "label:agency|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
           "operator|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN"
           "trigger:slack-agent:slack:webhooks/slack|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_BOT_TOKEN"
+          "operator|repo.slopkit.dev/heckle-moderator=DEEPSEEK_API_KEY,HECKLE_WEBHOOK_SECRET,HECKLE_CALLBACK_SECRET"
+          "trigger:heckle-moderator:heckle:webhooks/heckle|repo.slopkit.dev/heckle-moderator=DEEPSEEK_API_KEY,HECKLE_CALLBACK_SECRET"
           "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
           "jwt:db1440a0557a4e61a01ad92c0bf85591|repo.slopkit.dev/*=DEEPSEEK_API_KEY"
+        ];
+        # What the administrator's personal homes reach: the operator's own
+        # agents, never a hosted tenant's sessions (root labels `hosted/…`).
+        RIG_ADMIN_HOME_TENANTS = builtins.concatStringsSep ";" [
+          "operator"
+          "label:agency"
+          "trigger:slack-agent:slack:webhooks/slack"
+          "trigger:heckle-moderator:heckle:webhooks/heckle"
         ];
         # Each session has its own firewalled network (the runtime runs as
         # root): private, cluster and node addresses are blocked unless a rule
@@ -121,11 +140,18 @@ in
               "steward"
               "tester"
             ];
+            # Pile's token (code.slopkit.dev). Its Agency roles substitute
+            # from the same cache.
+            pile = "jwt:4a9a7a4c0850438e9b15cafa6f3db52d";
             scoped = repo: rule: map (tenant: "${tenant}|${repo}=${rule}") tenants;
           in
           builtins.concatStringsSep ";" (
             scoped "repo.slopkit.dev/agency-*" "51.255.95.233/32:tcp:80,443"
             ++ scoped "repo.slopkit.dev/agency-*" "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
+            ++ map (rule: "${pile}|repo.slopkit.dev/agency-*=${rule}") [
+              "51.255.95.233/32:tcp:80,443"
+              "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
+            ]
             ++ (
               if preview then
                 [ ]
@@ -148,10 +174,11 @@ in
             # Per-role PATs are NOT set here. The kit-relay passes each role's
             # `KIT_TOKEN_<ROLE>` in the trigger request's session env so the agent
             # session, not the shared runtime, holds the credential.
-            # Deleted sessions keep their transcript for 30 days so `mem evaluate`
-            # can grade agency sessions after their MR merges or closes
-            # (GET /v1/transcripts/{id}). Review apps keep none.
-            RIG_TRANSCRIPT_RETENTION_MS = "2592000000";
+            # Deleted sessions keep their transcript for 190 days (GET
+            # /v1/transcripts/{id}): `mem evaluate` grades agency sessions after
+            # their MR merges or closes, and audits of agent work read six
+            # months back. Review apps keep none.
+            RIG_TRANSCRIPT_RETENTION_MS = "16416000000";
             # Readers of that route and of nothing else: the group CI variable
             # (masked, protected), comma-separated. Empty: the runtime token only.
             RIG_TRANSCRIPT_TOKENS = variables.RIG_TRANSCRIPT_TOKENS or "";

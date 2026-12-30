@@ -11,6 +11,6 @@ pub mod mustache;
 pub mod prompt;
 
 pub use catalog::{
-    match_route, read_trigger_providers, read_triggers, HmacAuth, ProviderAuth, ProviderKind,
-    ProviderRoute, TriggerProvider, TriggerProvidersFile, TriggersFile,
+    match_route, read_trigger_providers, read_triggers, HmacAuth, HmacTimestamp, ProviderAuth,
+    ProviderKind, ProviderRoute, TriggerProvider, TriggerProvidersFile, TriggersFile,
 };

@@ -178,6 +178,9 @@ let
     // lib.optionalAttrs ((agent.tty or null) != null) {
       inherit (agent) tty;
     }
+    // lib.optionalAttrs ((agent.home or null) != null) {
+      inherit (agent) home;
+    }
   );
 
   # Collect file contributions in compose order.
@@ -223,11 +226,10 @@ let
   mcpMerged = lib.foldl' (acc: layer: acc // layer.mcp) { } composeLayers;
 
   mcpJson = builtins.toJSON {
-    mcpServers = lib.mapAttrs (name: m: {
+    mcpServers = lib.mapAttrs (_: m: {
       inherit (m) command args;
       env = m.env;
       secretsScope = m.secretsScope;
-      privileged = lib.elem "mcp:${name}" (agent.secretGuard.privileged or [ ]);
     }) mcpMerged;
   };
 
@@ -240,6 +242,7 @@ let
           privileged = lib.elem "service:${name}" (agent.secretGuard.privileged or [ ]);
         }
         // lib.optionalAttrs (s.ready != null) { ready = s.ready; }
+        // lib.optionalAttrs ((s.turns or null) != null) { inherit (s) turns; }
         // lib.optionalAttrs (s.work != null) {
           work =
             if s.work.kind == "http" then

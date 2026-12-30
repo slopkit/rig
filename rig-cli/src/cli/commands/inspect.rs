@@ -21,6 +21,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::looks_like_path;
+
 use crate::core::card::ArtifactCard;
 use crate::core::error::RigError;
 use crate::core::image_ref::{is_image_repo_ref, is_session_image_ref, ImageKind};
@@ -80,7 +82,7 @@ fn inspect(root: &Path, name: &str, cwd: &Path, out: &Output) -> Result<(), RigE
         return print_pulled(&target, out);
     }
 
-    if is_explicit_inspect_path(name) {
+    if looks_like_path(name) {
         let target = resolve_inspect_target(name, cwd, &catalog, &pulled)?;
         let path = target.path.clone().unwrap_or_default();
         match target.kind {
@@ -177,19 +179,6 @@ fn is_pulled_inspect_ref(raw: &str) -> bool {
     is_session_image_ref(raw)
 }
 
-/// True for a filesystem path, matching `isExplicitInspectPath`.
-fn is_explicit_inspect_path(raw: &str) -> bool {
-    if raw.starts_with("http://") || raw.starts_with("https://") || is_image_repo_ref(raw) {
-        return false;
-    }
-    Path::new(raw).is_absolute()
-        || raw == "."
-        || raw == ".."
-        || raw.starts_with("./")
-        || raw.starts_with("../")
-        || raw.contains('/')
-}
-
 /// Resolve a target, mirroring the TypeScript `resolveInspectTarget`.
 fn resolve_inspect_target(
     raw: &str,
@@ -199,7 +188,7 @@ fn resolve_inspect_target(
 ) -> Result<InspectTarget, RigError> {
     let input = raw.trim();
 
-    if is_explicit_inspect_path(input) {
+    if looks_like_path(input) {
         let resolved = normalize_lexical(&cwd.join(input));
         if !resolved.exists() {
             return Err(RigError::new(format!("no layer or agent at {input}")));
@@ -455,16 +444,14 @@ mod tests {
         assert!(!is_pulled_inspect_ref("deepwriter"));
         assert!(!is_pulled_inspect_ref("layers/base"));
 
-        assert!(is_explicit_inspect_path("./x"));
-        assert!(is_explicit_inspect_path("../layers/base"));
-        assert!(is_explicit_inspect_path("/abs/layers/base"));
-        assert!(is_explicit_inspect_path("layers/base"));
-        assert!(is_explicit_inspect_path("."));
-        assert!(!is_explicit_inspect_path("deepwriter"));
-        assert!(!is_explicit_inspect_path(
-            "https://repo.slopkit.dev/agents/x"
-        ));
-        assert!(!is_explicit_inspect_path("repo.slopkit.dev/agents/x"));
+        assert!(looks_like_path("./x"));
+        assert!(looks_like_path("../layers/base"));
+        assert!(looks_like_path("/abs/layers/base"));
+        assert!(looks_like_path("layers/base"));
+        assert!(looks_like_path("."));
+        assert!(!looks_like_path("deepwriter"));
+        assert!(!looks_like_path("https://repo.slopkit.dev/agents/x"));
+        assert!(!looks_like_path("repo.slopkit.dev/agents/x"));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use regex::Regex;
 
-use crate::analytics::client;
+use crate::analytics::client::{self, Dispatch};
 use crate::analytics::config;
 use crate::analytics::event::{
     self, AgentBuildCompletedInput, AgentKind, AgentPublishCompletedInput, AgentPullCompletedInput,
@@ -356,11 +356,8 @@ fn emit_build(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: BuildCo
     }
 }
 
-fn emit_publish(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: PublishCompleted) {
-    if !enabled {
-        return;
-    }
-    let built = event::agent_publish_completed(&AgentPublishCompletedInput {
+fn publish_event(anonymous_id: &str, input: PublishCompleted) -> Option<AnalyticsEvent> {
+    event::agent_publish_completed(&AgentPublishCompletedInput {
         anonymous_id: anonymous_id.to_string(),
         name: input.name,
         kind: input.kind,
@@ -368,10 +365,8 @@ fn emit_publish(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: Publi
         result: input.result,
         error_category: input.error_category,
         duration_ms: input.duration_ms,
-    });
-    if let Ok(event) = built {
-        sink.record(&event);
-    }
+    })
+    .ok()
 }
 
 fn emit_runtime(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: RuntimeConnected) {
@@ -407,12 +402,19 @@ pub fn record_build(input: BuildCompleted) {
     emit_build(&HttpSink, true, &install_id::load(), input);
 }
 
-/// Record an `agent.publish.completed`; no-op when analytics is disabled.
-pub fn record_publish(input: PublishCompleted) {
-    if !config_enabled() {
-        return;
+/// Start sending an `agent.publish.completed` for each image, in the background;
+/// no-op when analytics is disabled.
+pub fn start_publishes(inputs: Vec<PublishCompleted>) -> Dispatch {
+    if inputs.is_empty() || !config_enabled() {
+        return Dispatch::none();
     }
-    emit_publish(&HttpSink, true, &install_id::load(), input);
+    let anonymous_id = install_id::load();
+    client::dispatch_in_background(
+        inputs
+            .into_iter()
+            .filter_map(|input| publish_event(&anonymous_id, input))
+            .collect(),
+    )
 }
 
 /// Record a `runtime.connected`; no-op when analytics is disabled.

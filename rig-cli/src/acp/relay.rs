@@ -121,7 +121,8 @@ impl Relay {
             // before it will attach an image at all, so leaving it out hides
             // that path.
             "promptCapabilities": { "image": true },
-            // Closing stops the session on the runtime and keeps it loadable.
+            // Closing stops a session this proxy created and keeps it
+            // loadable; one started elsewhere keeps running.
             "sessionCapabilities": { "list": {}, "close": {} },
         });
         json!({

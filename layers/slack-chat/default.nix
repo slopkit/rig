@@ -1,5 +1,5 @@
 # Slack chat — OpenCode tool slack-send-message (chat.postMessage). Not MCP.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
     description = "Slack reply tool slack-send-message (OpenCode custom tool, not MCP).";
   compose = [ layers."slack-mention-reactions" ];
