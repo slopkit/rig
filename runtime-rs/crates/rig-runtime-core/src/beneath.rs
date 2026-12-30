@@ -701,6 +701,13 @@ pub fn read_home_text(home: &Path, rel: &str) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
+/// [`read_home_text`] parsed as JSON; `None` when the file is missing,
+/// unreadable or not valid JSON.
+pub(crate) fn read_home_json<T: serde::de::DeserializeOwned>(home: &Path, rel: &str) -> Option<T> {
+    let text = read_home_text(home, rel).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 /// `name` as an `OsString`, for callers that list.
 pub fn os_name(name: &CStr) -> OsString {
     OsString::from_vec(name.to_bytes().to_vec())

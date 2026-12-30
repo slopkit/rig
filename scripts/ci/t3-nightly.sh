@@ -42,9 +42,43 @@ build runtime rig-runtime
 build root agents-t3-env-root
 node=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#nodejs-slim_26)/bin/node || stop "no node"
 
+# T3's release is a dynamically linked glibc binary. A session runs it through
+# the layer's FHS loader (/lib64), but a runner's host may not have one (nix-ld).
+# Run the test in the built root, so T3, the helper and the adapter that mints
+# T3's API token all see the loader, as they do in a home.
+root=$(readlink -f "$work/root") || stop "no root"
+nix_bin=$(readlink -f "$(command -v nix)") || stop "no nix"
+[ -x "$root/bin/bwrap" ] || stop "no bwrap in the root"
+# The root's own /etc has empty resolver placeholders and no certificates.
+# Copy the host's files into a directory instead of binding them one by one:
+# a nested session sandbox cannot bind a file that is already a mount.
+mkdir "$work/etc" || stop "cannot make etc"
+for name in hosts resolv.conf nsswitch.conf; do
+  if [ -e "/etc/$name" ]; then
+    cp -L "/etc/$name" "$work/etc/$name" || stop "cannot copy /etc/$name"
+  fi
+done
+if [ -e "$root/etc/ssl" ]; then cp -aL "$root/etc/ssl" "$work/etc/ssl" || stop "cannot copy ssl"; fi
+if [ -e /etc/nix ]; then cp -aL /etc/nix "$work/etc/nix" || stop "cannot copy /etc/nix"; fi
+# Copies of store files keep their read-only mode; the trap removes the work dir.
+chmod -R u+rwX "$work/etc" || stop "cannot make etc writable"
+sandbox() {
+  "$root/bin/bwrap" \
+    --ro-bind "$root" / \
+    --dev /dev \
+    --proc /proc \
+    --ro-bind "$work/etc" /etc \
+    --bind /nix /nix \
+    --bind /home /home \
+    --bind /tmp /tmp \
+    --chdir "$PWD" \
+    --setenv PATH "$(dirname "$nix_bin"):/bin:/usr/bin" \
+    "$@"
+}
+
 # Twice: a loaded runner can miss one of the test's time limits.
 for try in 1 2; do
-  "$node" layers/t3-env/e2e/view.mjs --t3 "$work/t3/t3" --runtime "$work/runtime/bin/rig-runtime" \
+  sandbox "$node" layers/t3-env/e2e/view.mjs --t3 "$work/t3/t3" --runtime "$work/runtime/bin/rig-runtime" \
     --rig "$work/rig/bin/rig" --bin "$work/root/bin" 2>&1 | tee "$work/log"
   result=${PIPESTATUS[0]}
   [ "$result" -ne 0 ] || break

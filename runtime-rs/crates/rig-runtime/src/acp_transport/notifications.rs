@@ -16,7 +16,6 @@ use rig_runtime_core::acp::{
 };
 use rig_runtime_core::harness_runner::HarnessRunResult;
 use rig_runtime_core::session::SessionRecord;
-use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
 use serde_json::{json, Value};
@@ -376,24 +375,10 @@ fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
 }
 
 pub(super) fn send_session_context(cx: &ConnectionTo<Client>, session: &SessionRecord) {
-    let Some(fs) = session.fs.as_ref() else {
+    let Some(payload) = crate::session_data::session_context_payload(session) else {
         return;
     };
-    let home = std::path::Path::new(&fs.home_dir);
-    let context = read_session_context(home);
-    send_ext(
-        cx,
-        "_rig/session_context",
-        json!({
-            "sessionId": session.id,
-            "agent": session.agent,
-            "backend": session.backend,
-            "status": session.status.as_str(),
-            "workdir": fs.workdir_host_path,
-            "base": fs.root_store_path,
-            "context": redact_secrets(&context),
-        }),
-    );
+    send_ext(cx, "_rig/session_context", payload);
 }
 
 /// Send the git status and file diff of a session this connection just loaded,

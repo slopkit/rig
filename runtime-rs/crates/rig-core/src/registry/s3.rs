@@ -4,9 +4,20 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
 use crate::core::digest::{hmac_sha256, hmac_sha256_hex, sha256_hex};
 use crate::core::error::RigError;
 use crate::core::time::now_amz_date;
+
+/// SigV4 keeps the RFC 3986 unreserved set literal.
+const S3_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+/// Canonical URI paths keep `/` too.
+const S3_PATH: &AsciiSet = &S3_UNRESERVED.remove(b'/');
 
 /// SHA-256 of the empty payload, the `x-amz-content-sha256` for bodyless requests.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -112,19 +123,8 @@ pub fn public_object_url(repo: &str, key: &str) -> String {
 /// Percent-encode per AWS SigV4 rules (unreserved `A-Za-z0-9-._~` unchanged).
 /// When `encode_slash` is false, `/` is preserved (canonical URI path).
 pub fn uri_encode(value: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let ch = byte as char;
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
-            out.push(ch);
-        } else if ch == '/' && !encode_slash {
-            out.push('/');
-        } else {
-            out.push('%');
-            out.push_str(&format!("{byte:02X}"));
-        }
-    }
-    out
+    let set = if encode_slash { S3_UNRESERVED } else { S3_PATH };
+    utf8_percent_encode(value, set).to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

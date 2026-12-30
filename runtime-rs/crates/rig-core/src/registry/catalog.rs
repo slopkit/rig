@@ -92,16 +92,6 @@ pub fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
     }
 }
 
-/// The anonymous-HTTPS leg of a catalog read: the raw `catalog.json` body, or
-/// `None` on a 404 or an empty body. `rig publish` calls this and falls back to
-/// authenticated S3, so both loaders fetch and parse through one path.
-pub fn load_public_catalog_text(repo: &str) -> Result<Option<String>, RigError> {
-    let url = catalog_url(repo);
-    let client = catalog_client()?;
-    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(&client, &url))?;
-    Ok(body.filter(|raw| !raw.is_empty()))
-}
-
 /// Async [`load_catalog`] for callers already on a tokio worker (the runtime's
 /// HTTP handlers). Awaits the request instead of driving a second runtime.
 pub async fn load_catalog_async(repo: &str) -> Result<RepoCatalog, RigError> {

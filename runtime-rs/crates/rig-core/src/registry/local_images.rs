@@ -743,11 +743,29 @@ pub fn replacement_of_retired(db: &Connection, raw: &str) -> Result<Option<Strin
         .optional()?)
 }
 
+const SELECT_LOCAL_IMAGE: &str = "SELECT id, kind, name, tag, image, store_path FROM images";
+
+fn agent_by_name_tag(
+    db: &Connection,
+    name: &str,
+    tag: &str,
+) -> Result<Option<LocalImage>, RigError> {
+    query_local_image(
+        db,
+        &format!(
+            "{SELECT_LOCAL_IMAGE}
+             WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
+               AND {NOT_RETIRED} ORDER BY id"
+        ),
+        rusqlite::params![name, tag],
+    )
+}
+
 pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigError> {
     let trimmed = raw.trim();
     if let Some(row) = query_local_image(
         db,
-        "SELECT id, kind, name, tag, image, store_path FROM images WHERE image = ?",
+        &format!("{SELECT_LOCAL_IMAGE} WHERE image = ?"),
         [trimmed],
     )? {
         return Ok(row);
@@ -757,15 +775,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         if at > 0 && !trimmed[at..].contains('/') {
             let name = &trimmed[..at];
             let tag = &trimmed[at + 1..];
-            if let Some(row) = query_local_image(
-                db,
-                &format!(
-                    "SELECT id, kind, name, tag, image, store_path FROM images
-                     WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
-                       AND {NOT_RETIRED} ORDER BY id"
-                ),
-                rusqlite::params![name, tag],
-            )? {
+            if let Some(row) = agent_by_name_tag(db, name, tag)? {
                 return Ok(row);
             }
         }
@@ -779,8 +789,10 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
             let key = crate::core::image_ref::format_image_ref(&reference);
             if let Some(row) = query_local_image(
                 db,
-                "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND source = 'pull' AND image = ?",
+                &format!(
+                    "{SELECT_LOCAL_IMAGE}
+                     WHERE kind = 'agent' AND source = 'pull' AND image = ?"
+                ),
                 [&key],
             )? {
                 return Ok(row);
@@ -789,15 +801,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         return Err(RigError::new(format!("pulled agent not found: {trimmed}")));
     }
     if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
-        if let Some(row) = query_local_image(
-            db,
-            &format!(
-                "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?
-                   AND {NOT_RETIRED} ORDER BY id"
-            ),
-            rusqlite::params![reference.name, reference.tag],
-        )? {
+        if let Some(row) = agent_by_name_tag(db, &reference.name, &reference.tag)? {
             return Ok(row);
         }
     }
@@ -805,7 +809,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
     let matches = query_local_images(
         db,
         &format!(
-            "SELECT id, kind, name, tag, image, store_path FROM images
+            "{SELECT_LOCAL_IMAGE}
              WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ?
                AND {NOT_RETIRED} ORDER BY tag, id"
         ),
