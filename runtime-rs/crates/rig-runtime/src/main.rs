@@ -77,6 +77,8 @@ pub(crate) struct AppState {
     pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
     /// The listener speaks plain HTTP (behind a proxy, or a test).
     pub(crate) plain: bool,
+    /// What the session list says each session uses, shared by its visitors.
+    pub(crate) session_uses: Arc<web::session_use::UseMeter>,
     /// `/v1/acp` over HTTP for non-administrative tokens: one router each.
     pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
@@ -239,6 +241,7 @@ async fn serve(config: RuntimeConfig) {
         gc_permits: gc_permits.clone(),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: config.plain,
+        session_uses: Default::default(),
         acp_http: Default::default(),
     };
     homes::set_runtime_url(config.plain, config.port);

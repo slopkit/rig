@@ -153,6 +153,7 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: true,
+        session_uses: Default::default(),
         acp_http: Default::default(),
     }
 }
@@ -611,5 +612,175 @@ pub(crate) fn spec_named(agent: &str) -> rig_runtime_core::session::SessionSpec 
         bag: None,
         creator_token: None,
         trigger_key: None,
+    }
+}
+
+/// Callers of every kind and sessions of every status and owner, for tests
+/// that compare what two code paths show whom. The same on every run.
+pub(crate) struct Crowd {
+    /// What the caller is, and its credential.
+    pub(crate) callers: Vec<(String, String)>,
+    pub(crate) sessions: Vec<String>,
+    link: String,
+    owner_jti: String,
+}
+
+pub(crate) async fn crowd(state: &AppState) -> Crowd {
+    use rig_runtime_core::tokens::{scope, TokenSpec, ADMIN_OWNER};
+    const STATUSES: [SessionStatus; 9] = [
+        SessionStatus::Creating,
+        SessionStatus::Unbound,
+        SessionStatus::Running,
+        SessionStatus::Idle,
+        SessionStatus::Suspended,
+        SessionStatus::Stopped,
+        SessionStatus::Failed,
+        SessionStatus::Archived,
+        SessionStatus::Recycled,
+    ];
+    let bags = state.tokens.jwt().expect("JWTs");
+    let mut callers = vec![
+        ("administrator".to_string(), "global-token".to_string()),
+        ("nobody".to_string(), "nobody".to_string()),
+    ];
+    // Who created a session: a JWT, an opaque token, a trigger or the operator.
+    let mut owners = vec![[None, None, None], [None, None, Some("echo:git:work")]]
+        .into_iter()
+        .map(|owner| owner.map(|id| id.map(str::to_string)))
+        .collect::<Vec<_>>();
+    let all = ["acp", "web", "session:create"];
+    let (token, owner_jti) = mint_jwt(state, json!({ "scopes": all })).await;
+    callers.push(("jwt".into(), token));
+    owners.push([Some(owner_jti.clone()), None, None]);
+    for scope in scope::KNOWN {
+        let (token, jti) = mint_jwt(state, json!({ "scopes": [scope] })).await;
+        callers.push((format!("jwt {scope}"), token));
+        owners.push([Some(jti), None, None]);
+    }
+    let (revoked, jti) = mint_jwt(state, json!({ "scopes": all })).await;
+    let administrator = rig_runtime_core::tokens::Token::administrative();
+    bags.revoke(&administrator, &jti).expect("revoke");
+    callers.push(("revoked jwt".into(), revoked));
+    owners.push([Some(jti), None, None]);
+    let (manager, _) = mint_jwt(state, json!({ "manages": ["label:none"] })).await;
+    callers.push(("manager".into(), manager));
+    let link = connect_token(state).await;
+    let link_id = state.tokens.validate(&link).unwrap().opaque_id.unwrap();
+    callers.push(("connect link".into(), link));
+    owners.push([None, Some(link_id.clone()), None]);
+    owners.push([None, Some("0123456789abcdef".into()), None]);
+    let mut homes = vec!["someone".to_string()];
+    for owner in [&owner_jti, &link_id, ADMIN_OWNER] {
+        let home = bags.mint_delegate(owner, "home").expect("a home token");
+        callers.push((format!("home of {owner}"), home.token));
+        owners.push([Some(home.jti.clone()), None, None]);
+        homes.push(home.jti);
+    }
+
+    let store = rig_runtime_core::store::SessionStore::open(&state.data_dir).expect("store");
+    let mut seed = 10u64;
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    let mut sessions = Vec::new();
+    for n in 0..owners.len() * STATUSES.len() {
+        let [token_jti, creator_token, trigger_key] = owners[n % owners.len()].clone();
+        let mut record = rig_runtime_core::session::SessionRecord {
+            id: format!("00000000-0000-4000-8000-{n:012}"),
+            name: (pick(8) > 0).then(|| format!("crowd-{n}")),
+            agent: "echo".into(),
+            backend: "nix".into(),
+            status: STATUSES[n / owners.len()],
+            created_at: format!("2026-12-10T09:{:02}:{:02}.000Z", n / 60, n % 60),
+            token_jti,
+            creator_token,
+            trigger_key,
+            ..Default::default()
+        };
+        if pick(4) == 0 {
+            record.handed_to = vec!["other".into(), link_id.clone()];
+        }
+        match pick(12) {
+            0 => {
+                record.env = [("MR".to_string(), "42".to_string())].into();
+                record.bag = [("KEY".to_string(), "k".to_string())].into();
+            }
+            // Sealed to a key this runtime does not have.
+            1 => {
+                record.extra.insert("envSealed".into(), json!("AAAA"));
+                record.extra.insert("bagSealed".into(), json!("AAAA"));
+            }
+            _ => {}
+        }
+        store.upsert(&record).expect("a session");
+        if pick(5) == 0 {
+            let home = &homes[pick(homes.len())];
+            store.set_home_token(&record.id, "t", home).expect("a home");
+        }
+        sessions.push(record.id);
+    }
+    // Bound to one session each, whoever owns it.
+    for n in [3, 4] {
+        let id = &sessions[owners.len() * n];
+        let spec = TokenSpec::session(id, &[scope::ACP, scope::WEB], 60_000);
+        callers.push((format!("bound to {n}"), state.tokens.mint(spec).token));
+    }
+    Crowd {
+        callers,
+        sessions,
+        link: link_id,
+        owner_jti,
+    }
+}
+
+impl Crowd {
+    /// Everything that changes who reaches what, each by the function the
+    /// runtime does it with: call it with 0, 1, … until it is `None`.
+    pub(crate) async fn change(&mut self, state: &AppState, step: usize) -> Option<&'static str> {
+        let store = rig_runtime_core::store::SessionStore::open(&state.data_dir).expect("store");
+        // Of another owner and status each time.
+        let id = &self.sessions[(40 + step * 19) % self.sessions.len()];
+        Some(match step {
+            0 => {
+                let mut spec = spec_named("echo");
+                spec.creator_token = Some(self.link.clone());
+                let created = state.registry.begin_create(&mut spec).expect("create");
+                self.sessions.push(created.id);
+                "create"
+            }
+            1 => {
+                let mut record = store.get(id).unwrap().unwrap();
+                record.name = Some("renamed".into());
+                record.status = SessionStatus::Archived;
+                store.upsert(&record).unwrap();
+                "rename and archive"
+            }
+            2 => {
+                assert!(state.registry.hand_to(id, &self.link).unwrap());
+                "share"
+            }
+            3 => {
+                store.set_home_token(id, "t", &self.owner_jti).unwrap();
+                "become a home"
+            }
+            4 => {
+                assert!(state.registry.delete(id).await.unwrap());
+                "delete"
+            }
+            5 => {
+                assert!(store.tombstone(id, "2026-12-11T09:00:00.000Z").unwrap());
+                "delete and keep the transcript"
+            }
+            6 => {
+                let uri = format!("/v1/tokens/{}", self.owner_jti);
+                let (status, _) = call(state.clone(), delete(&uri, Some("global-token"))).await;
+                assert_eq!(status, StatusCode::OK);
+                "revoke a token"
+            }
+            _ => return None,
+        })
     }
 }
