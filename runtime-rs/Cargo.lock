@@ -4028,6 +4028,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-client"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "rig-core"
 version = "0.0.0"
 dependencies = [
@@ -4088,6 +4101,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "portable-pty",
+ "rig-client",
  "rig-core",
  "rig-nix",
  "rig-runtime-core",

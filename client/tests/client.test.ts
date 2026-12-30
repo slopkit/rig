@@ -209,6 +209,24 @@ describe("RuntimeClient", () => {
     }
   });
 
+  test("get and transcript return null for a session that is not there", async () => {
+    const kept = { sessionId: "s1", status: "stopped", deletedAt: "2026-12-30", updates: [] };
+    const { fetch: fetchFn, calls } = mockFetch(({ url }) =>
+      url.endsWith("/gone") ? { status: 404 } : { status: 200, body: kept },
+    );
+    const rig = client(fetchFn);
+    expect(await rig.transcript("s1")).toMatchObject(kept);
+    expect(await rig.transcript("gone")).toBeNull();
+    expect(await rig.get("a/b")).not.toBeNull();
+    expect(await rig.get("gone")).toBeNull();
+    expect(calls.map((call) => call.url)).toEqual([
+      "https://runtime.example/v1/transcripts/s1",
+      "https://runtime.example/v1/transcripts/gone",
+      "https://runtime.example/v1/sessions/a%2Fb",
+      "https://runtime.example/v1/sessions/gone",
+    ]);
+  });
+
   test("mintSessionToken posts scopes and parses the scoped token", async () => {
     const { fetch: fetchFn, calls } = mockFetch(() => ({
       status: 201,
