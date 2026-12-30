@@ -122,6 +122,20 @@ fn session_segments(path: &str) -> Option<Vec<String>> {
     )
 }
 
+/// The raw first segment after `/v1/sessions/`, when `path` is a session route.
+/// The segment stays undecoded here: a caller that resolves the session a
+/// handler resolves decodes it itself.
+pub(crate) fn session_path_segment(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/sessions/")?;
+    Some(rest.split('/').next().unwrap_or(""))
+}
+
+/// Whether a segment under `/v1/sessions/` names a session id: `by-name` and
+/// `import` are sibling routes, not ids.
+pub(crate) fn is_session_id_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment != "by-name" && segment != "import"
+}
+
 fn manage_route(method: &axum::http::Method, path: &str) -> Option<ManageRoute> {
     use axum::http::Method;
     let segments = session_segments(path)?;
@@ -130,7 +144,7 @@ fn manage_route(method: &axum::http::Method, path: &str) -> Option<ManageRoute> 
         (&Method::GET, []) | (&Method::GET, [""]) => Some(ManageRoute::List),
         (&Method::GET, ["by-name", name]) => Some(ManageRoute::ByName(name.to_string())),
         (&Method::GET, [id]) | (&Method::DELETE, [id]) | (&Method::POST, [id, "stop"])
-            if !id.is_empty() && *id != "by-name" && *id != "import" =>
+            if is_session_id_segment(id) =>
         {
             Some(ManageRoute::Session(id.to_string()))
         }
@@ -146,11 +160,11 @@ fn enter_route(method: &axum::http::Method, path: &str) -> Option<EnterRoute> {
         (&Method::GET, []) | (&Method::GET, [""]) => Some(EnterRoute::List),
         (&Method::GET, ["by-name", name]) => Some(EnterRoute::ByName(name.to_string())),
         (&Method::GET, [id]) | (&Method::GET, [id, "shell"]) | (&Method::POST, [id, "resume"])
-            if !id.is_empty() && *id != "by-name" && *id != "import" =>
+            if is_session_id_segment(id) =>
         {
             Some(EnterRoute::Session(id.to_string()))
         }
-        (&Method::DELETE, [id]) if !id.is_empty() && *id != "by-name" && *id != "import" => {
+        (&Method::DELETE, [id]) if is_session_id_segment(id) => {
             Some(EnterRoute::Delete(id.to_string()))
         }
         _ => None,

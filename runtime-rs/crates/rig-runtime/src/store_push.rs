@@ -61,7 +61,7 @@ pub(crate) async fn missing(
     let store = state.data_dir.join("store");
     let mut missing = Vec::new();
     for path in body.paths {
-        if !is_store_path(&path) {
+        if rig_nix::store_path::base(&path).is_err() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": format!("{path} is not a store path") })),
@@ -74,21 +74,6 @@ pub(crate) async fn missing(
         }
     }
     Json(json!({ "missing": missing })).into_response()
-}
-
-/// `/nix/store/<32 base32 chars>-<name>`, one segment, nothing to walk out of.
-fn is_store_path(path: &str) -> bool {
-    let Some(base) = path.strip_prefix("/nix/store/") else {
-        return false;
-    };
-    let (hash, name) = base.split_at_checked(32).unwrap_or(("", ""));
-    hash.len() == 32
-        && hash.bytes().all(|b| b.is_ascii_alphanumeric())
-        && name.starts_with('-')
-        && name.len() > 1
-        && !name.contains('/')
-        && name != "-."
-        && name != "-.."
 }
 
 /// `POST /v1/images` with an image file body (`application/vnd.oci.image.layout.v1+tar`).
@@ -183,19 +168,6 @@ mod tests {
     use super::*;
     use crate::test_support::{call, post, test_state};
     use rig_runtime_core::tokens::TokenSpec;
-
-    #[test]
-    fn only_plain_store_paths_are_asked_about() {
-        assert!(is_store_path(
-            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-glibc-2.40"
-        ));
-        assert!(!is_store_path("/nix/store/../../etc/passwd"));
-        assert!(!is_store_path(
-            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-a/b"
-        ));
-        assert!(!is_store_path("/etc/0123456789abcdfghijklmnpqrsvwxyz-x"));
-        assert!(!is_store_path("/nix/store/short-x"));
-    }
 
     #[tokio::test]
     async fn the_store_answers_what_it_lacks_to_store_writers_only() {

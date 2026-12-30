@@ -10,6 +10,7 @@ use crate::bin::resolve_nix;
 use crate::command;
 use crate::narinfo::{narinfo_value, store_path_hash};
 use crate::process::failure_detail;
+use crate::store_path;
 use crate::Error;
 
 /// `$RIG_NIX_CACHE_DIR` → `$XDG_CACHE_HOME/rig/nix-cache` → `~/.cache/rig/nix-cache`.
@@ -83,6 +84,7 @@ pub fn copy_from_cache_to(
     if store_paths.is_empty() {
         return Ok(());
     }
+    store_path::check_all(store_paths)?;
     let nix = resolve_nix()?;
     let mut argv = copy_from_cache_argv(&nix, substituter, Path::new("/"), store_paths);
     let to = argv
@@ -102,6 +104,7 @@ pub fn closure_nar_hashes(
     if store_paths.is_empty() {
         return Ok(Vec::new());
     }
+    store_path::check_all(store_paths)?;
     let nix = resolve_nix()?;
     let mut argv = command::prefix(&nix);
     argv.extend(
@@ -294,6 +297,7 @@ pub fn copy_from_cache(
     if store_paths.is_empty() {
         return Err(Error::new("nix copy from cache: no store paths"));
     }
+    store_path::check_all(store_paths)?;
     std::fs::create_dir_all(dest_store_root).map_err(|e| {
         Error::new(format!(
             "failed to create {}: {e}",

@@ -101,8 +101,8 @@ fn note_use(state: &AppState, home: &SessionRecord) {
 
 /// How long ago somebody was connected to `home`; `None` when nobody noted it.
 fn unused_for(home: &SessionRecord, now: DateTime<Utc>) -> Option<Duration> {
-    let at = DateTime::parse_from_rfc3339(home.home_used_at.as_deref()?).ok()?;
-    Some((now - at.to_utc()).to_std().unwrap_or_default())
+    let at = rig_runtime_core::lifecycle::parse_time(home.home_used_at.as_deref()?)?;
+    Some((now - at).to_std().unwrap_or_default())
 }
 
 /// Look after the homes once `recovered` ends: recovery starts the sessions of

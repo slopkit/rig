@@ -14,10 +14,13 @@
 #
 # This script is a child process, so its own `export` cannot reach the deploy
 # that follows. It writes the tag to `deploy-image.env` instead, and the deploy
-# job sources that file: `RIG_DEPLOY_SKIPPED` for `wait`, `GIT_COMMIT` for the
-# Push component. Without that source the image is tagged with the commit SHA,
+# job sources that file through `scripts/ci/deploy-gate-env.sh`:
+# `RIG_DEPLOY_SKIPPED` ends the job there, `GIT_COMMIT` is for the Push component. Without that source the image is tagged with the commit SHA,
 # every push deploys, and the live tag can never equal the content-addressed one
 # — so the skip below never fires and each pipeline restarts the runtime.
+#
+# A pipeline started by hand (Run pipeline) always deploys: that is how a changed
+# CI variable reaches the running runtime.
 #
 # The gate is fail-open: with no artifact or no readable deployment it says why
 # and lets the deploy run.
@@ -75,7 +78,15 @@ if [ -z "$live" ]; then
   finish 0
 fi
 
-if [ "${live##*:}" = "$GIT_COMMIT" ]; then
+# Push deploys by digest: `<repository>:<tag>@sha256:<digest>`.
+live_tag="${live%@*}"
+live_tag="${live_tag##*:}"
+
+if [ "$live_tag" = "$GIT_COMMIT" ] && [ "${CI_PIPELINE_SOURCE:-}" = web ]; then
+  echo "deploy-gate: live image is already $live, but this pipeline was started by hand; deploying"
+  finish 0
+fi
+if [ "$live_tag" = "$GIT_COMMIT" ]; then
   echo "deploy-gate: live image is already $live — nothing to deploy"
   skip=1
   finish "$skip"

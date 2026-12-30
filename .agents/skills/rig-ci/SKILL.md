@@ -50,8 +50,8 @@ pipeline runs; a plain `git push` loses the bump. CI runs Bun scripts with `bun 
   without it every push restarts the runtime. `scripts/test-deploy-gate.sh` (job
   `deploy-gate`) guards the handoff.
 - The skip works only while the runtime build is reproducible: remapped paths in
-  `scripts/build-runtime-musl.sh`, `gzip -n`, `MBX_SHARE_OUT_DIR=0`, and the release version
-  read from `RIG_RELEASE_VERSION` at run time instead of compiled in. Nothing in CI compares
+  `scripts/build-runtime-musl.sh`, `gzip -n` and `MBX_SHARE_OUT_DIR=0`. The release version is
+  compiled in, so a release that builds the runtime restarts the relay. Nothing in CI compares
   two builds, so an embedded path or a non-deterministic step shows up only as an
   unexpected rollout.
 

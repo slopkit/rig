@@ -215,9 +215,10 @@ async fn fetch_card(
     let Some(text) = fetch_public_text(client, &url).await? else {
         return Ok(None);
     };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| RigError::new(format!("invalid card.json at {url}: {e}")))
+    let invalid = |e: String| RigError::new(format!("invalid card.json at {url}: {e}"));
+    let card: ArtifactCard = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+    card.check().map_err(|e| invalid(e.message))?;
+    Ok(Some(card))
 }
 
 /// Fetch and select a published image for the host system.
@@ -381,12 +382,14 @@ impl PullPlan {
 }
 
 /// A pull result from the local inventory, no network: the recorded card with
-/// this host's closure applied.
+/// this host's closure applied. An older rig may have recorded a card it did
+/// not check.
 pub fn local_pull_result(
     image: &str,
     card: ArtifactCard,
     system: NixSystem,
 ) -> Result<PullResult, RigError> {
+    card.check()?;
     let selected = apply_host_closure(card, system)?;
     let cache_url = selected.cache_url.clone().unwrap_or_default();
     Ok(PullResult {
@@ -495,6 +498,7 @@ pub fn realize_pulled_image(
             .layers
             .iter()
             .filter_map(|layer| layer.store_path.clone())
+            .filter(|path| !path.is_empty())
             .collect()
     };
     if !paths.is_empty() {

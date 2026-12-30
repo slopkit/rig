@@ -126,17 +126,21 @@ pub fn store_path_layer(digest: &str, size: u64, info: &StorePathInfo) -> Descri
     }
 }
 
-/// Read a layer descriptor's path info back.
+/// Read a layer descriptor's path info back; `None` when an annotation is
+/// missing or names something else than a store path.
 pub fn layer_store_path_info(layer: &Descriptor) -> Option<StorePathInfo> {
     let get = |key: &str| layer.annotations.get(key);
-    Some(StorePathInfo {
+    let info = StorePathInfo {
         store_path: get(ANNOTATION_STORE_PATH)?.clone(),
         nar_hash: get(ANNOTATION_NAR_HASH)?.clone(),
         nar_size: get(ANNOTATION_NAR_SIZE)?.parse().ok()?,
         references: get(ANNOTATION_REFERENCES)
             .map(|refs| refs.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default(),
-    })
+    };
+    let paths = std::iter::once(&info.store_path).chain(&info.references);
+    rig_nix::store_path::check_all(paths).ok()?;
+    Some(info)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

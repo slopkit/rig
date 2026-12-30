@@ -356,12 +356,8 @@ enum Reach {
 }
 
 fn reach(path: &str) -> Option<Reach> {
-    if let Some(rest) = path.strip_prefix("/v1/sessions/") {
-        let id = rest.split('/').next().unwrap_or("");
-        if !id.is_empty() && id != "by-name" && id != "import" {
-            return Some(Reach::Session(id.to_string()));
-        }
-        return None;
+    if let Some(id) = crate::auth::session_path_segment(path) {
+        return crate::auth::is_session_id_segment(id).then(|| Reach::Session(id.to_string()));
     }
     (path == "/v1/acp" || path.starts_with("/v1/acp/")).then_some(Reach::Sweep)
 }

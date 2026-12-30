@@ -306,12 +306,7 @@ async fn session_data_auth(
     // Decoded as the handlers' `Path` decodes it: the check must resolve the
     // session the handler then serves (`%72eviewer` is `reviewer`).
     let id = rig_core::core::url::percent_decode(
-        request
-            .uri()
-            .path()
-            .strip_prefix("/v1/sessions/")
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or(""),
+        crate::auth::session_path_segment(request.uri().path()).unwrap_or(""),
     );
     if id.is_empty() {
         return reject::unauthorized();
