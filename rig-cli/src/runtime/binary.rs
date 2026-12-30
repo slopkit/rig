@@ -99,10 +99,11 @@ pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
             binary.len()
         )));
     }
+    // Before the write: `resolve` starts whatever is at `dest`.
+    verify_sidecar(&client, url, &binary).await?;
     crate::core::atomic::write(dest, &binary)
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", dest.display())))?;
-    set_executable(dest)?;
-    verify_sidecar(&client, url, dest).await
+    set_executable(dest)
 }
 
 fn set_executable(dest: &Path) -> Result<(), RigError> {
@@ -120,7 +121,11 @@ fn set_executable(dest: &Path) -> Result<(), RigError> {
     Ok(())
 }
 
-async fn verify_sidecar(client: &reqwest::Client, url: &str, dest: &Path) -> Result<(), RigError> {
+async fn verify_sidecar(
+    client: &reqwest::Client,
+    url: &str,
+    binary: &[u8],
+) -> Result<(), RigError> {
     let sidecar_url = format!("{url}.sha256");
     let response = match client.get(&sidecar_url).send().await {
         Ok(response) if response.status().is_success() => response,
@@ -147,7 +152,7 @@ async fn verify_sidecar(client: &reqwest::Client, url: &str, dest: &Path) -> Res
         eprintln!("rig: warning: empty sha256 sidecar at {sidecar_url}; skipping verification");
         return Ok(());
     }
-    verify_sha256(dest, expected)
+    verify_sha256(url, binary, expected)
 }
 
 pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
@@ -177,16 +182,13 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
     ))
 }
 
-pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), RigError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| RigError::new(format!("cannot read {}: {e}", path.display())))?;
-    let actual = rig_core::core::digest::sha256_hex(&bytes);
+fn verify_sha256(what: &str, bytes: &[u8], expected_hex: &str) -> Result<(), RigError> {
+    let actual = rig_core::core::digest::sha256_hex(bytes);
     if actual.eq_ignore_ascii_case(expected_hex.trim()) {
         Ok(())
     } else {
         Err(RigError::new(format!(
-            "checksum mismatch for {}: expected {expected_hex}, got {actual}",
-            path.display()
+            "checksum mismatch for {what}: expected {expected_hex}, got {actual}"
         )))
     }
 }
@@ -276,15 +278,48 @@ mod tests {
         );
     }
 
+    /// Serve one runtime artifact and its sidecar, and download it.
+    fn download_with_sidecar(dest: &Path, sidecar: String) -> Result<(), RigError> {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"hello").unwrap();
+        let artifact = gz.finish().unwrap();
+        crate::core::async_rt::block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/runtime.gz", listener.local_addr().unwrap());
+            let app = axum::Router::new()
+                .route(
+                    "/runtime.gz",
+                    axum::routing::get(move || async move { artifact }),
+                )
+                .route(
+                    "/runtime.gz.sha256",
+                    axum::routing::get(move || async move { sidecar }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = download(&url, dest).await;
+            server.abort();
+            result
+        })
+    }
+
+    #[test]
+    fn a_download_that_fails_its_checksum_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("1.0.0").join(artifact_name());
+        let err = download_with_sidecar(&dest, "deadbeef  runtime".into()).unwrap_err();
+        assert!(err.message.contains("checksum mismatch"), "{}", err.message);
+        assert!(!dest.exists());
+
+        let good = rig_core::core::digest::sha256_hex(b"hello");
+        download_with_sidecar(&dest, format!("{good}  runtime")).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
     #[test]
     fn verifies_sha256() {
-        let dir = std::env::temp_dir().join(format!("rig-sha-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("blob");
-        std::fs::write(&path, b"hello").unwrap();
         let good = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-        assert!(verify_sha256(&path, good).is_ok());
-        assert!(verify_sha256(&path, "deadbeef").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(verify_sha256("blob", b"hello", good).is_ok());
+        assert!(verify_sha256("blob", b"hello", "deadbeef").is_err());
     }
 }
