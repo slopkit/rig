@@ -26,8 +26,9 @@ fail() {
 # The gate resolves Dockerfile/deploy.nix and writes deploy-image.env next to
 # itself, so give it its own root instead of scribbling in the checkout.
 root="$tmp/repo"
-mkdir -p "$root/scripts" "$root/dist" "$tmp/bin"
+mkdir -p "$root/scripts/ci" "$root/dist" "$tmp/bin"
 cp "$repo/scripts/deploy-gate.sh" "$root/scripts/"
+cp "$repo/scripts/ci/deploy-gate-env.sh" "$root/scripts/ci/"
 cp "$repo/Dockerfile" "$repo/deploy.nix" "$root/"
 printf 'test runtime artifact\n' >"$root/dist/rig-runtime-linux-x64.gz"
 
@@ -39,14 +40,16 @@ chmod +x "$tmp/bin/kubectl"
 
 run_gate() {
   rm -f "$root/deploy-image.env"
-  PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
+  env -u CI_PIPELINE_SOURCE ${3:+"CI_PIPELINE_SOURCE=$3"} PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
     RIG_IMAGE_ARTIFACT="${2:-$root/dist/rig-runtime-linux-x64.gz}" \
     bash "$root/scripts/deploy-gate.sh" >/dev/null
   # shellcheck disable=SC1091
   . "$root/deploy-image.env"
 }
 
-image="registry.example/slopkit-rig/relay"
+image="registry.example:5000/slopkit-rig/relay"
+# What Push deploys: tag and digest.
+digest="@sha256:$(printf 'a%.0s' {1..64})"
 fingerprint="$(PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$image:commit-sha" bash "$root/scripts/deploy-gate.sh" |
   sed -n 's/^deploy-gate: runtime image tag //p')"
 [ -n "$fingerprint" ] || fail "the gate printed no image tag"
@@ -77,9 +80,27 @@ child="$(bash "$tmp/deploy-child.sh" "$root/deploy-image.env")"
 [ "$child" = "$fingerprint" ] || fail "a child process sees GIT_COMMIT=$child"
 
 # 3. The same bytes are already live: no rollout, same tag.
-run_gate "$image:$fingerprint"
-[ "${RIG_DEPLOY_SKIPPED:-}" = 1 ] || fail "expected a skip, got RIG_DEPLOY_SKIPPED=$RIG_DEPLOY_SKIPPED"
-[ "${GIT_COMMIT:-}" = "$fingerprint" ] || fail "a skip must keep the same tag, got ${GIT_COMMIT:-<unset>}"
+for live in "$image:$fingerprint$digest" "$image:$fingerprint"; do
+  run_gate "$live"
+  [ "${RIG_DEPLOY_SKIPPED:-}" = 1 ] || fail "$live: expected a skip, got RIG_DEPLOY_SKIPPED=$RIG_DEPLOY_SKIPPED"
+  [ "${GIT_COMMIT:-}" = "$fingerprint" ] || fail "a skip must keep the same tag, got ${GIT_COMMIT:-<unset>}"
+done
+for live in "$image:img-other$digest" "$image$digest"; do
+  run_gate "$live"
+  [ "${RIG_DEPLOY_SKIPPED:-}" = 0 ] || fail "$live is another image and must be replaced"
+done
+
+# A pipeline started by hand deploys anyway.
+run_gate "$image:$fingerprint$digest" "" web
+[ "${RIG_DEPLOY_SKIPPED:-}" = 0 ] || fail "a pipeline started by hand must deploy"
+
+# A skip ends the deploy job before the Push component builds the image again.
+job() {
+  (cd "$root" && env -u CI_PIPELINE_SOURCE PATH="$tmp/bin:$PATH" FAKE_LIVE_IMAGE="$1" \
+    bash -euc '. scripts/ci/deploy-gate-env.sh; echo "Push deploys $GIT_COMMIT"') | grep '^Push deploys' || true
+}
+[ -z "$(job "$image:$fingerprint$digest")" ] || fail "a skipped deploy still ran"
+[ "$(job "$image:commit-sha$digest")" = "Push deploys $fingerprint" ] || fail "a needed deploy did not run"
 
 # 4. A changed artifact is a different tag, so it deploys.
 cp "$root/dist/rig-runtime-linux-x64.gz" "$tmp/other.gz"
