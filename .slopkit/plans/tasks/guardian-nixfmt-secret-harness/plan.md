@@ -5,6 +5,7 @@ kind: task
 spec: guardian-nixfmt-secret-harness
 source_mr_iid: 312
 split_from_mr_iid: 312
+mr_iid: 313
 ---
 # The five secret, harness and base Nix files are formatted and their nixfmt waivers are gone
 
