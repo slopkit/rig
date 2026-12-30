@@ -5,6 +5,7 @@ kind: task
 spec: janitor-shared-session-rules
 source_mr_iid: 286
 split_from_mr_iid: 286
+mr_iid: 302
 ---
 # One rule for session names and guest workdir roots
 
