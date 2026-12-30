@@ -219,15 +219,23 @@ fn configure_editor(
 ///
 /// Autobahn runs `ssh -T -o … -- <host> <command>` and speaks its own protocol
 /// over stdio. Everything before `--` is an option this transport does not need,
-/// the host is a label, and the command runs inside the session root over the
-/// runtime's exec channel. No SSH server exists on either side.
+/// the host is the label rig made up for the session (any other is refused), and
+/// the command runs inside the session root over the runtime's exec channel. No
+/// SSH server exists on either side.
 pub fn rsh(out: &Output, session: &str, runtime: Option<&str>, argv: &[String]) -> i32 {
-    let Some(command) = parse_ssh_argv(argv) else {
+    let Some((host, command)) = parse_ssh_argv(argv) else {
         out.error(&crate::core::error::RigError::new(
             "acp-rsh expects `<options> -- <host> <command>`",
         ));
         return 1;
     };
+    let expected = crate::sync::session_host(session);
+    if host != expected {
+        out.error(&crate::core::error::RigError::new(format!(
+            "acp-rsh serves only {expected}, not {host}"
+        )));
+        return 1;
+    }
     let paths = Paths::from_env();
     let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
@@ -251,19 +259,20 @@ pub fn remote_argv(command: &str) -> Vec<String> {
     vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
 }
 
-/// The command Autobahn wants run: everything after the host, joined.
+/// The host and the command Autobahn wants run there: everything after the host,
+/// joined.
 ///
 /// The option prefix ends at `--`, which Autobahn always sends (it is what stops
 /// a hostile host from being read as `ProxyCommand`). Without it there is nothing
 /// to transport.
-pub fn parse_ssh_argv(argv: &[String]) -> Option<String> {
+pub fn parse_ssh_argv(argv: &[String]) -> Option<(&str, String)> {
     let separator = argv.iter().position(|arg| arg == "--")?;
     let rest = &argv[separator + 1..];
-    let (_host, command) = rest.split_first()?;
+    let (host, command) = rest.split_first()?;
     if command.is_empty() {
         return None;
     }
-    Some(command.join(" "))
+    Some((host, command.join(" ")))
 }
 
 /// `rig acp --workdir`: the editor's own path is already the host bind, so
@@ -329,14 +338,20 @@ mod tests {
         .iter()
         .map(|value| value.to_string())
         .collect();
-        assert_eq!(parse_ssh_argv(&argv).as_deref(), Some("sh -c 'uname -m'"));
+        assert_eq!(
+            parse_ssh_argv(&argv),
+            Some(("rig-session", "sh -c 'uname -m'".to_string()))
+        );
 
         // A command with no argument still runs.
         let argv: Vec<String> = ["--", "host", "/usr/bin/true"]
             .iter()
             .map(|value| value.to_string())
             .collect();
-        assert_eq!(parse_ssh_argv(&argv).as_deref(), Some("/usr/bin/true"));
+        assert_eq!(
+            parse_ssh_argv(&argv),
+            Some(("host", "/usr/bin/true".to_string()))
+        );
 
         // No separator, or no command: nothing to transport.
         let argv: Vec<String> = ["-T", "host", "cmd"]
