@@ -204,18 +204,17 @@ mod tests {
         end.send(2).unwrap();
         settled(&meter).await;
 
-        // Nobody looks for a while: what was known says nothing any more.
+        // Nobody looks for a while: what was known says nothing any more. The
+        // measurement that the first look starts goes on until the test ends:
+        // one that ended would make the last numbers new again.
         let pause = Duration::from_millis(1500);
-        let asked_after = |time| {
-            let meter = meter.clone();
-            async move {
-                tokio::time::advance(time).await;
-                let (_end, slow) = held();
-                meter.latest(slow).now_or_never().expect("no wait")
-            }
-        };
-        assert_eq!(*asked_after(pause + KEEP - WAIT).await, uses(2));
-        assert!(asked_after(WAIT).await.is_empty());
+        tokio::time::advance(pause + KEEP - WAIT).await;
+        let (_end, slow) = held();
+        let known = meter.latest(slow).now_or_never().expect("no wait");
+        assert_eq!(*known, uses(2));
+        tokio::time::advance(WAIT).await;
+        let known = meter.latest(|| unreachable!("one is running"));
+        assert!(known.now_or_never().expect("no wait").is_empty());
     }
 
     #[tokio::test(start_paused = true)]
