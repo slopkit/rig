@@ -546,6 +546,16 @@ impl SessionRegistry {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::lifecycle::LifecycleReport, RigError> {
         let records = self.db.list_without_secrets()?;
+        // On every pass, not once when a session parks: its last process lines
+        // come in after that, and opening an old session's log fills the ring.
+        let parked: Vec<String> = records
+            .iter()
+            .map(AsRef::<SessionRecord>::as_ref)
+            .filter(|r| matches!(r.status, SessionStatus::Archived | SessionStatus::Recycled))
+            .map(|r| r.id.clone())
+            .collect();
+        let release = move || crate::session_logs::session_log_store().release(&parked);
+        let _ = tokio::task::spawn_blocking(release).await;
         let actions = crate::lifecycle::due_actions(
             &records,
             now,
@@ -1891,6 +1901,44 @@ mod tests {
         assert_eq!(report.archived, 0);
         assert_eq!(report.recycled, 0);
         assert_eq!(status(&store), SessionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_pass_frees_the_log_rings_of_parked_sessions_only() {
+        let (_dir, registry) = registry();
+        let logs =
+            crate::session_logs::SessionLogStore::clone(crate::session_logs::session_log_store());
+        let acp = crate::session_logs::LogStream::Session;
+        let mut kept = Vec::new();
+        for status in [
+            SessionStatus::Idle,
+            SessionStatus::Failed,
+            SessionStatus::Archived,
+            SessionStatus::Recycled,
+        ] {
+            let id = format!("ring-{}", status.as_str());
+            let record = SessionRecord {
+                id: id.clone(),
+                status,
+                created_at: now_rfc3339_millis(),
+                ..Default::default()
+            };
+            registry.store().upsert(&record).unwrap();
+            let mut frame = crate::session_logs::LogAppend::process(
+                crate::session_logs::ProcessChannel::Stdout,
+                "x",
+            );
+            frame.stream = acp;
+            logs.append(&id, frame);
+            kept.push(id);
+        }
+        registry
+            .run_lifecycle_pass(chrono::Utc::now())
+            .await
+            .unwrap();
+        // ACP frames are only in the ring, so they show whether it is there.
+        kept.retain(|id| !logs.backlog(id, Some(acp)).is_empty());
+        assert_eq!(kept, ["ring-idle", "ring-failed"]);
     }
 
     /// A session an editor closed is `stopped`; the reaper archives it after
