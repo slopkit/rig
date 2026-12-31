@@ -151,6 +151,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The `claude-code` layer takes Claude Code from npm, where Anthropic publishes the same program. Its download host refuses some rented servers with a 403, so agents with that layer could not be built there.
 - Fixed `rig workspace update` without `--input`: current Nix read the bare path it was given as the name of an input and refused it.
 - `rig` checks a downloaded runtime against its `.sha256` before it writes the file. A download whose checksum differs leaves nothing in the cache.
 - `POST /v1/tokens` refuses a negative `ttlMs` or `expiresAt` with 400, as it refuses any other expiry in the past. 0 still means no expiry.
