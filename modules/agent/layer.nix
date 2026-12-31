@@ -278,6 +278,12 @@
       description = "If true, deny built-in harness tools and allow only collected layer tools. Later compose entries (or the agent) may set this.";
     };
 
+    conversation = lib.mkOption {
+      type = lib.types.submodule (import ./conversation.nix);
+      default = { };
+      description = "What the harness does around a conversation. A later compose entry's set value wins, then the agent's.";
+    };
+
     chatModules = lib.mkOption {
       type = lib.types.listOf lib.types.path;
       default = [ ];

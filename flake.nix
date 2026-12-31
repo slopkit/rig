@@ -241,6 +241,51 @@
                 test ! -e "$HOME/.local/state/opencode/service.json"
                 touch "$out"
               '';
+          # The airgap agents send the model the conversation and nothing else,
+          # and run no tool the model names anyway, also in a workdir whose own
+          # files say otherwise. Claude Code sends its environment block when it
+          # has a subscription token instead of an API key.
+          bundled-airgap-agents =
+            pkgs.runCommand "rig-bundled-airgap-agents"
+              {
+                opencode = workspace.packages.${system}.agents-airgap-opencode;
+                claude = workspace.packages.${system}.agents-airgap-claude;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.python3
+                ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," catalog.agents.airgap-opencode.compose}" = "base,opencode,deepseek,airgap-base"
+                test "${builtins.concatStringsSep "," catalog.agents.airgap-claude.compose}" = "base,claude-code,airgap-base"
+
+                # turns HOME AGENT ARGS...: the test in a fresh home.
+                turns() {
+                  local home="$1" agent="$2"
+                  shift 2
+                  HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" \
+                    XDG_DATA_HOME="$home/.local/share" XDG_STATE_HOME="$home/.local/state" \
+                    PATH="$agent/packages/bin:$PATH" python3 ${./tests/airgap/turns.py} "$@"
+                }
+                home() {
+                  mkdir -p "$TMPDIR/$1"
+                  cp -a "$2/." "$TMPDIR/$1/"
+                  chmod -R u+w "$TMPDIR/$1"
+                }
+
+                home opencode "$opencode"
+                jq '.providers.deepseek.settings.baseURL = "http://127.0.0.1:18556/v1"' \
+                  "$opencode/opencode.json" > opencode.json
+                cp opencode.json "$TMPDIR/opencode/opencode.json"
+                DEEPSEEK_API_KEY=sk-fake turns "$TMPDIR/opencode" "$opencode" 18556 harness/opencode/acp.sh shell
+
+                export ANTHROPIC_BASE_URL=http://127.0.0.1:18557
+                home key "$claude"
+                ANTHROPIC_API_KEY=sk-ant-fake turns "$TMPDIR/key" "$claude" 18557 harness/claude/acp.sh Bash
+                home token "$claude"
+                CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake turns "$TMPDIR/token" "$claude" 18557 harness/claude/acp.sh Bash environment
+                touch "$out"
+              '';
           # The claude-code layer as the runtime starts it: the materialized
           # agent's `harness/claude/acp.sh` on the agent's package PATH, then the
           # ACP `initialize` the runtime sends first. A fake token and no
