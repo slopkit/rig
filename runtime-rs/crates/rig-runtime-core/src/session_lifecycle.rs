@@ -581,16 +581,37 @@ impl SessionRegistry {
 
     /// Resume running/idle/creating sessions on listen. Only the `nix` backend
     /// is recoverable today (matching the TypeScript runtime).
-    pub async fn recover(&self) {
+    ///
+    /// Several start at once: a start can take minutes (a dev environment to
+    /// evaluate, a harness that never gets ready), and the others do not wait
+    /// for it. The ones a restart cut off in a turn go first, as that turn
+    /// stands still until its session is back.
+    pub async fn recover(self: &std::sync::Arc<Self>) {
         let records = match self.db.list() {
             Ok(records) => records,
             Err(_) => return,
         };
-        // A root runtime runs session processes as the session user: hand
-        // every session's files to it once (sessions an older runtime created
-        // are root's), so a stopped one resumes, and a live one restarts,
-        // with a home it can write.
-        let owned: Vec<_> = records.iter().filter_map(|r| r.fs.clone()).collect();
+        let (mut live, ended): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+            matches!(
+                record.status,
+                SessionStatus::Creating | SessionStatus::Running | SessionStatus::Idle
+            )
+        });
+        live.sort_by_key(|record| record.pending_turn.is_none());
+        let mut starting = tokio::task::JoinSet::new();
+        for record in live {
+            if starting.len() >= RECOVER_AT_ONCE {
+                let _ = starting.join_next().await;
+            }
+            let registry = self.clone();
+            starting.spawn(async move { registry.recover_one(record).await });
+        }
+        while starting.join_next().await.is_some() {}
+        // A root runtime runs session processes as the session user, and
+        // sessions an older runtime created are root's. A start hands the
+        // session its files; do the same for the ended ones, which can be
+        // many and large, after everyone who waits for a session has it.
+        let owned: Vec<_> = ended.into_iter().filter_map(|r| r.fs).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for fs in owned {
                 if !Path::new(&fs.home_dir).exists() {
@@ -602,15 +623,6 @@ impl SessionRegistry {
             }
         })
         .await;
-        for record in records {
-            if !matches!(
-                record.status,
-                SessionStatus::Creating | SessionStatus::Running | SessionStatus::Idle
-            ) {
-                continue;
-            }
-            self.recover_one(record).await;
-        }
     }
 
     async fn recover_one(&self, mut record: SessionRecord) {
@@ -817,6 +829,9 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
     }
     lc
 }
+
+/// How many sessions a restart starts at the same time.
+const RECOVER_AT_ONCE: usize = 4;
 
 /// The latest `deleted_at` whose transcript has outlived `retention` at `now`.
 pub(crate) fn transcript_cutoff(now: std::time::SystemTime, retention: Duration) -> String {
@@ -1089,6 +1104,155 @@ mod tests {
         assert!(!ensure.await.unwrap(), "no turn runs on a deleted session");
         assert_eq!(fake.stops_after_start(), 1);
         assert_unreachable(&registry, &record.id);
+    }
+
+    /// A session recovery starts: on the `nix` backend, with a home on disk.
+    fn recoverable(registry: &SessionRegistry, dir: &Path, name: &str) -> SessionRecord {
+        let home = dir.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut record = SessionRecord::new(
+            name.into(),
+            Some(name.into()),
+            "a".into(),
+            "nix".into(),
+            now_rfc3339_millis(),
+        );
+        record.status = SessionStatus::Idle;
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: String::new(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
+            root_store_path: String::new(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: None,
+        });
+        assert!(registry.db.upsert(&record).unwrap());
+        record
+    }
+
+    /// Notes which sessions start, and never finishes the start of one whose
+    /// name says it hangs.
+    #[derive(Default)]
+    struct Starts {
+        begun: std::sync::Mutex<Vec<String>>,
+        at_once: std::sync::atomic::AtomicUsize,
+        most_at_once: std::sync::atomic::AtomicUsize,
+    }
+
+    struct StartsBackend(Arc<Starts>);
+
+    #[async_trait::async_trait]
+    impl Backend for StartsBackend {
+        fn id(&self) -> &'static str {
+            "nix"
+        }
+
+        fn capabilities(&self) -> crate::backends::Capabilities {
+            crate::backends::Capabilities::nix()
+        }
+
+        async fn create(&self, _spec: &SessionSpec) -> Result<SessionRecord, RigError> {
+            unreachable!("the tests seed their sessions")
+        }
+
+        async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+            self.0.begun.lock().unwrap().push(record.id.clone());
+            let now = self.0.at_once.fetch_add(1, Ordering::SeqCst) + 1;
+            self.0.most_at_once.fetch_max(now, Ordering::SeqCst);
+            if record.id.starts_with("hangs") {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.0.at_once.fetch_sub(1, Ordering::SeqCst);
+            if record.id.starts_with("fails") {
+                return Err(RigError::new("service 'flue' exited with code 1"));
+            }
+            Ok(())
+        }
+    }
+
+    fn starts_registry() -> (tempfile::TempDir, Arc<SessionRegistry>, Arc<Starts>) {
+        let (dir, mut registry) = registry();
+        let starts = Arc::new(Starts::default());
+        Arc::get_mut(&mut registry)
+            .expect("sole owner")
+            .backends
+            .insert("nix", Box::new(StartsBackend(starts.clone())));
+        (dir, registry, starts)
+    }
+
+    #[tokio::test]
+    async fn a_restart_starts_every_live_session_once_and_a_few_at_a_time() {
+        let (dir, registry, starts) = starts_registry();
+        let mut live: Vec<String> = (0..10).map(|n| format!("s{n}")).collect();
+        live.push("fails".into());
+        for name in &live {
+            recoverable(&registry, dir.path(), name);
+        }
+        for (name, status) in [
+            ("stopped", SessionStatus::Stopped),
+            ("archived", SessionStatus::Archived),
+            ("suspended", SessionStatus::Suspended),
+        ] {
+            let mut record = recoverable(&registry, dir.path(), name);
+            record.status = status;
+            registry.db.upsert(&record).unwrap();
+        }
+        registry.recover().await;
+        let mut begun = starts.begun.lock().unwrap().clone();
+        begun.sort();
+        live.sort();
+        assert_eq!(begun, live);
+        assert_eq!(starts.at_once.load(Ordering::SeqCst), 0, "all are done");
+        assert_eq!(starts.most_at_once.load(Ordering::SeqCst), RECOVER_AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_hangs_at_a_restart_holds_up_no_other() {
+        let (dir, registry, starts) = starts_registry();
+        for name in ["hangs", "s1", "s2", "s3", "s4", "s5", "s6"] {
+            recoverable(&registry, dir.path(), name);
+        }
+        let recover = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.recover().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while starts.begun.lock().unwrap().len() < 7 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every other session starts");
+        recover.abort();
+    }
+
+    #[tokio::test]
+    async fn a_session_with_an_interrupted_turn_starts_first() {
+        let (dir, registry, starts) = starts_registry();
+        for n in 0..8 {
+            recoverable(&registry, dir.path(), &format!("s{n}"));
+        }
+        let mut record = recoverable(&registry, dir.path(), "in-a-turn");
+        record.status = SessionStatus::Running;
+        record.pending_turn = Some(rig_core::session_wire::PendingTurn {
+            key: "k".into(),
+            work: SessionWork {
+                prompt: Some("go on".into()),
+                context: None,
+                author: None,
+            },
+            receipt: None,
+            started: true,
+            cursor: None,
+            spent_usd: None,
+        });
+        registry.db.upsert(&record).unwrap();
+        registry.recover().await;
+        assert_eq!(starts.begun.lock().unwrap()[0], "in-a-turn");
     }
 
     #[tokio::test]
