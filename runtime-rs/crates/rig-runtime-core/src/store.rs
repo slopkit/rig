@@ -86,30 +86,39 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// One session's stored updates, `(at, update)` in append order, on a
-/// connection the caller already holds. An undecodable row reads as `null`.
-/// Those at the positions behind `after`, up to `until`.
+/// How many updates are read at a time while others wait for the connection.
+const UPDATES_PAGE: usize = 500;
+
+/// One stored update: its row, when it came and its JSON.
+type StoredUpdate = (i64, String, String);
+
+/// Up to `most` of one session's stored updates in append order, on a
+/// connection the caller already holds: those behind row `row`, less the first
+/// `skip`. Decode them with [`decoded`] once the connection is free: that takes
+/// far longer than the read.
 fn stored_updates(
     conn: &Connection,
     session_id: &str,
-    after: u64,
-    until: u64,
-) -> rusqlite::Result<Vec<(String, serde_json::Value)>> {
+    row: i64,
+    skip: u64,
+    most: u64,
+) -> rusqlite::Result<Vec<StoredUpdate>> {
     let mut stmt = conn.prepare(
-        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid
-         LIMIT ?3 OFFSET ?2",
+        "SELECT rowid, at, update_json FROM session_updates WHERE session_id = ?1 AND rowid > ?2
+         ORDER BY rowid LIMIT ?4 OFFSET ?3",
     )?;
     let bound = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-    let range = params![session_id, bound(after), bound(until.saturating_sub(after))];
-    let rows = stmt.query_map(range, |row| {
-        let at: String = row.get(0)?;
-        let json: String = row.get(1)?;
-        Ok((
-            at,
-            serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
-        ))
-    })?;
+    let range = params![session_id, row, bound(skip), bound(most)];
+    let rows = stmt.query_map(range, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     rows.collect()
+}
+
+/// [`stored_updates`] as JSON values. An undecodable row reads as `null`.
+fn decoded(rows: Vec<StoredUpdate>) -> impl Iterator<Item = (String, serde_json::Value)> {
+    rows.into_iter().map(|(_, at, json)| {
+        let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+        (at, update)
+    })
 }
 
 /// How many updates a session has. Reads the index only.
@@ -153,17 +162,7 @@ impl SessionStore {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", data_dir.display())))?;
         let path = data_dir.join("rigdb.sqlite");
-        let conn = Connection::open(&path)
-            .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
-        // `synchronous = NORMAL` is the documented pairing for WAL: a commit
-        // no longer waits for an fsync of the WAL, and the database stays
-        // consistent (a power loss can only drop the last commits). Under the
-        // default FULL every log-frame INSERT fsynced while holding the one
-        // connection mutex, so a busy disk parked every caller behind it.
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;",
-        )
-        .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+        let conn = connect(&path)?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
         add_missing_columns(&conn)
@@ -176,6 +175,25 @@ impl SessionStore {
             unopened: Arc::default(),
             positions: Arc::default(),
         })
+    }
+
+    /// From now on, move the write-ahead log into the database on a connection
+    /// and a thread of its own, once a second when it is long. Writers go on
+    /// meanwhile: they wait for the disk neither for it nor behind it.
+    pub fn checkpoint_beside(data_dir: &Path) -> Result<(), RigError> {
+        let path = data_dir.join("rigdb.sqlite");
+        let conn = connect(&path)?;
+        let log = data_dir.join("rigdb.sqlite-wal");
+        std::thread::Builder::new()
+            .name("rigdb-checkpoint".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if std::fs::metadata(&log).is_ok_and(|log| log.len() > LOG_BYTES) {
+                    checkpoint(&conn);
+                }
+            })
+            .map_err(|e| RigError::new(format!("cannot start the checkpoints: {e}")))?;
+        Ok(())
     }
 
     /// Changes when a session record is written or removed.
@@ -263,7 +281,7 @@ impl SessionStore {
         ))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("session store mutex poisoned")
     }
 
@@ -605,9 +623,9 @@ impl SessionStore {
             return Ok(None);
         };
         // Same guard as the session row: a purge cannot land in between.
-        session.updates = stored_updates(&conn, id, 0, u64::MAX)
-            .map_err(err)?
-            .into_iter()
+        let rows = stored_updates(&conn, id, 0, 0, u64::MAX).map_err(err)?;
+        drop(conn);
+        session.updates = decoded(rows)
             .map(|(at, update)| TranscriptUpdate {
                 at,
                 update: crate::acp::normalize_tool_update(update),
@@ -713,10 +731,27 @@ impl SessionStore {
         session_id: &str,
         after: u64,
         until: u64,
-    ) -> Result<Vec<serde_json::Value>, RigError> {
-        let updates = stored_updates(&self.lock(), session_id, after, until)
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        Ok(updates.into_iter().map(|(_, update)| update).collect())
+    ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
+        let (mut all, mut last, mut skip) = (Vec::new(), 0, after);
+        let mut left = until.saturating_sub(after);
+        while left > 0 {
+            let page = left.min(UPDATES_PAGE as u64);
+            // Every write waits for the connection, so it is free between two
+            // pages and while one is decoded.
+            let rows = stored_updates(&self.lock(), session_id, last, skip, page)
+                .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+            let Some((row, ..)) = rows.last() else {
+                break;
+            };
+            (last, skip) = (*row, 0);
+            left -= page;
+            let end = rows.len() < UPDATES_PAGE;
+            all.extend(decoded(rows));
+            if end {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// Keep what `session_id` last reported about its tokens, replacing the
@@ -784,8 +819,7 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        stored_updates(&self.lock(), session_id, 0, u64::MAX)
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
+        self.session_updates_between(session_id, 0, u64::MAX)
     }
 
     /// One session's transcript rows as stored (`at`, raw JSON), for an
@@ -957,6 +991,40 @@ impl SessionStore {
     }
 }
 
+/// The write-ahead log's length from which [`SessionStore::checkpoint_beside`]
+/// moves it into the database, and what SQLite cuts it to afterwards. The write
+/// that starts the log over still waits for one fsync, so it is not small.
+const LOG_BYTES: u64 = 16 << 20;
+
+/// Move what the log holds into the database, as far as readers allow. A failed
+/// one is made up for by the next, or by a writer.
+fn checkpoint(conn: &Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+}
+
+/// A connection to `rigdb.sqlite`.
+///
+/// `synchronous = NORMAL` is the documented pairing for WAL: a commit no longer
+/// waits for an fsync of the WAL, and the database stays consistent (a power
+/// loss can only drop the last commits). Under the default FULL every log-frame
+/// INSERT fsynced while holding the one connection mutex, so a busy disk parked
+/// every caller behind it.
+///
+/// A checkpoint still fsyncs, twice, and SQLite makes it part of the write that
+/// finds the log long. [`SessionStore::checkpoint_beside`] is there first, so
+/// `wal_autocheckpoint` (in pages, 64 MB) only bounds the log when writes never
+/// pause.
+fn connect(path: &Path) -> Result<Connection, RigError> {
+    let conn = Connection::open(path)
+        .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;
+         PRAGMA wal_autocheckpoint = 16384; PRAGMA journal_size_limit = {LOG_BYTES};"
+    ))
+    .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+    Ok(conn)
+}
+
 /// Whether a write failed because another session has the name.
 fn name_is_taken(error: &rusqlite::Error) -> bool {
     matches!(
@@ -1014,7 +1082,7 @@ mod tests {
         assert_eq!(store.count_session_updates("nobody").unwrap(), 0);
         let between = |after, until| {
             let updates = store.session_updates_between("a", after, until).unwrap();
-            let numbers = updates.iter().map(|update| update.as_u64().unwrap());
+            let numbers = updates.iter().map(|update| update.1.as_u64().unwrap());
             numbers.collect::<Vec<_>>()
         };
         assert_eq!(between(0, 5), [1, 2, 3, 4, 5]);
@@ -1022,6 +1090,36 @@ mod tests {
         assert_eq!(between(3, u64::MAX), [4, 5]);
         assert!(between(5, 5).is_empty());
         assert!(between(u64::MAX, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_long_transcript_is_read_in_pages() {
+        let (_dir, store) = store();
+        let all = 2 * UPDATES_PAGE as u64 + 1;
+        let rows = |from: u64, to: u64| -> Vec<(String, String)> {
+            (from..=to).map(|n| ("t".into(), n.to_string())).collect()
+        };
+        // Another session's rows lie in between.
+        store.import_session_rows("a", &rows(1, 700), &[]).unwrap();
+        store.import_session_rows("b", &rows(1, 700), &[]).unwrap();
+        store
+            .import_session_rows("a", &rows(701, all), &[])
+            .unwrap();
+        let page = UPDATES_PAGE as u64;
+        for (after, until) in [
+            (0, u64::MAX),
+            (0, page),
+            (0, page + 1),
+            (1, 2 * page + 1),
+            (page - 1, page),
+            (699, all),
+            (all, u64::MAX),
+        ] {
+            let read = store.session_updates_between("a", after, until).unwrap();
+            let read: Vec<u64> = read.iter().map(|row| row.1.as_u64().unwrap()).collect();
+            let want: Vec<u64> = (after + 1..=until.min(all)).collect();
+            assert_eq!(read, want, "{after}..{until}");
+        }
     }
 
     /// Whoever writes a record may have read it before the home got its token.
@@ -1672,5 +1770,30 @@ mod tests {
         assert_eq!(held, ["h1", "h2"].map(String::from).into());
         set("'{'");
         assert!(store.held_home_tokens().is_err());
+    }
+
+    /// The log goes into the database while the store's connection is taken, and
+    /// the next write starts it over: SQLite's own checkpoint has nothing to do.
+    #[test]
+    fn a_checkpoint_beside_the_store_empties_its_log() {
+        let (dir, store) = store();
+        let log = dir.path().join("rigdb.sqlite-wal");
+        let database = dir.path().join("rigdb.sqlite");
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        let text = serde_json::json!("x".repeat(4000));
+        let add = || store.append_session_update("a", "t", &text).unwrap();
+        let rows = 2_500;
+        (0..rows).for_each(|_| assert!(add() > 0));
+        assert!(size(&log) > LOG_BYTES);
+        assert!(size(&database) < rows * 4000, "a writer did it");
+        let beside = connect(&database).unwrap();
+        {
+            let _taken = store.lock();
+            checkpoint(&beside);
+        }
+        assert!(size(&database) > rows * 4000, "the rows are not in it");
+        add();
+        assert!(size(&log) <= LOG_BYTES, "the log did not start over");
+        assert_eq!(store.session_updates("a").unwrap().len() as u64, rows + 1);
     }
 }

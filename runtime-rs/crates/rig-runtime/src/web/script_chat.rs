@@ -17,9 +17,7 @@ pub(super) const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
   scheme.addEventListener("change", () => chat?.setAttribute("theme", scheme.matches ? "dark" : "light"));
   if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
-    // `baseUrl` is for @slopkit/chat 0.1, which reads the session itself. Drop
-    // it once ui.slopkit.dev serves 0.2.
-    chat.setSession({ baseUrl: location.origin, sessionId, agent, uptime, image, status });
+    chat.setSession({ sessionId, agent, uptime, image, status });
     // Same-origin page: the session data routes authenticate by cookie.
     showSession(chat, { baseUrl: location.origin, sessionId });
     const proto = location.protocol === "https:" ? "wss:" : "ws:";

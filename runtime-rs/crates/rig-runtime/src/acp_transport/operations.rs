@@ -516,8 +516,16 @@ pub(super) fn build_agent(
                         Updates::Numbered(follower, total)
                     }
                     None => {
-                        let (updates, history) = bridge.subscribe_with_snapshot(&id);
-                        for notification in transcript_notifications(&requested, &history) {
+                        // A long transcript takes a while to decode, and what
+                        // this thread would do next waits for it.
+                        let (bridge, id, shown) = (bridge.clone(), id.clone(), requested.clone());
+                        let (updates, history) = tokio::task::spawn_blocking(move || {
+                            let (updates, history) = bridge.subscribe_with_snapshot(&id);
+                            (updates, transcript_notifications(&shown, &history))
+                        })
+                        .await
+                        .map_err(|err| internal_error(err.to_string()))?;
+                        for notification in history {
                             let _ = cx.send_notification(notification);
                         }
                         Updates::Live(updates)
@@ -1553,7 +1561,7 @@ mod tests {
         let author = json!({"id": "p1", "name": "Mia"});
         wire.call("session/prompt", prompt(author.clone())).await;
         let bridge = state.registry.bridge();
-        let first = bridge.transcript(&id).remove(0).update;
+        let first = bridge.transcript(&id).remove(0).update.clone();
         assert_eq!(first["sessionUpdate"], json!("user_message_chunk"));
         assert_eq!(first["_meta"]["author"], author);
         let shown = transcript_notifications(&SessionId::from(id), &bridge.transcript(&record.id));
