@@ -5,6 +5,7 @@ kind: task
 spec: guardian-nixfmt-forge-triggers
 source_mr_iid: 344
 split_from_mr_iid: 344
+mr_iid: 345
 ---
 # The SSH, forge and trigger provider Nix files are formatted and their nixfmt waivers are gone
 
