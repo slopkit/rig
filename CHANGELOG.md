@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- A session can look up a public name that points at a private address, when one of its allow rules opens exactly that address (`192.168.8.100/32:tcp:443`). Until now the rule opened the way and the session's resolver still answered that the name does not exist ([session isolation](docs/architecture/session-isolation.md)).
 - Added the `airgap-opencode` and `airgap-claude` agents, for testing prompts: no tools, and the model gets the conversation and nothing else. They share `layers/airgap-base` and add OpenCode on DeepSeek or Claude Code. What Claude Code still sends is in [layers](docs/architecture/layers.md).
 - `conversation` can be set by a layer, not only by an agent, and has `systemPrompt`: one text, or nothing when it is empty, in place of everything the harness puts before the conversation. The `claude-code` layer now maps `conversation` and `disableNativeTools`, as `opencode` does ([layers](docs/architecture/layers.md)).
 - A layer can bring the cards of its own tools for the session page: `chatModules = [ ./cards.tsx ]`, JSX modules that import their parts from `@slopkit/chat/cards`. A module runs with the viewer's login, so the page takes it only from an image pulled from a registry in `RIG_TRUSTED_REGISTRIES` ([layers](docs/architecture/layers.md)).
