@@ -95,6 +95,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- A turn of an ACP harness (OpenCode, Claude Code) ends when the harness was silent for `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` (60 minutes), no longer 10 minutes after it began. A turn that compiled or tested for longer was cut off with `acp work timeout` ([sessions](docs/architecture/sessions.md)).
 - The memory layers run mem 0.7.0 instead of 0.6.0. An agent gets its memory after fewer git round trips, and a read answers before its log is pushed. mem also sends its anonymous usage events now; `DO_NOT_TRACK=1` turns them off.
 - A streamed work turn may stay silent for 60 minutes before it fails (`RIG_SERVICE_WORK_IDLE_TIMEOUT_MS`), up from 30.
 - Opening a session shows its transcript without waiting for git. `session/load` sends the transcript, `_rig/session_context` and its answer first, and `_rig/git_status` and `_rig/file_diff` when git is done. On a repository with 908 files the first line went from about 68 ms to about 1 ms.
@@ -144,6 +145,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Removed
 
+- Layers that belong to one product moved to that product's repository, under `rig/layers/`, and are built from its source there: `hunt`, `decoy`, `jetlag`, `memory` and `memory-services` (slopkit/mem), `ask` (slopkit/smartass), `heckle-triggers` and `heckle-moderator` (slopkit/heckle). The agents `heckle-moderator`, `memory-ask` and `oracle` moved with them and keep their image names. Take a layer as the flake input `git+https://gitlab.techtailors.net/slopkit/<repository>?dir=rig/layers/<layer>` ([layers](docs/architecture/layers.md)).
 - Removed `rig runtime login`, `rig runtime switch` and `rig runtime list`; use `rig runner add`, `rig runner default` and `rig runner ls`.
 
 ### Fixed
@@ -212,11 +214,14 @@ All notable changes to this project are documented here. The format follows [Kee
 - Fixed the runtime replaying every session's transcript and logs at startup, which reached 18 GB of RSS on a 4.2 GB `session_updates` table, outlived the liveness grace, and restart-looped on agentix. A transcript and a log ring are now read per session when a client attaches, through the per-session indexes.
 - Fixed the runtime pages storing and showing accented characters from form input as mojibake, so a session named `renée`, an env value, or a prompt keeps the characters that were typed.
 - Fixed the runtime pages failing a request when a cookie carried a percent escape whose following bytes were not ASCII. The escape now decodes as far as it can and stays literal where it cannot.
+- The text of running sessions no longer stops while the disk is slow. SQLite moved its write-ahead log into the database, with two waits for the disk, inside a write that every session's updates wait for; a thread with its own connection does that now ([sessions](docs/architecture/sessions.md)).
 - Fixed a runtime restart dropping work in flight: `SIGTERM` now refuses new turns, waits for running ones to settle, and only then stops session services and MCP servers.
 - Fixed an ACP harness starting a fresh conversation after every restart. The session home records its conversation in `acp-session.json`, and the runtime reloads it with `session/load` when the harness supports it, falling back to `session/new`.
 - Fixed the runtime build not being byte-identical between runs: the musl build scripts remap the checkout, cargo home and target paths, and CI gzips with `-n`, so the byte tag the deploy gate compares stands for the runtime it ships. No job rebuilds and compares the artifact, so a change that breaks byte identity reaches the gate as a changed tag and rolls the runtime out.
+- The released runtime (a static musl binary) no longer allocates under one lock for the whole process. 32 clients that open a session at once wait 0.2 s instead of 2.6 s, and a turn that 20 clients watch takes a twentieth of the CPU time ([allocator](docs/architecture/runtime-deployment.md#memory-allocator)).
 - Fixed the deploy rollout never converging on a single-replica runtime with a read-write-once volume: the SlopKit Push deploy component recreates the pod instead of waiting for a surge that cannot mount the volume, and keeps wide probe budgets (`timeoutSeconds: 10` liveness, `5` readiness) so a busy runtime is not a liveness kill, which is a `SIGKILL` with no drain at all.
 - Fixed the content-addressed image tag never reaching the deploy, so the runtime restarted on every pipeline. `scripts/deploy-gate.sh` runs as a child process, so its `GIT_COMMIT` export died with it: the Push component tagged the image with the commit SHA, the live tag could never equal `img-<hash>`, the gate's skip never fired, and a release-only or CLI-only push rolled production over — the 0.4.263 version bump restarted it. The gate now writes the tag to `deploy-image.env` and the `deploy` job sources it, with `scripts/test-deploy-gate.sh` (job `deploy-gate`) guarding the handoff.
+- Opening a long session no longer stops everybody else's. Its transcript was decoded under the lock that every session's updates take: with 8 clients opening an 800-step session, the text of all other sessions stood still for 1.7 s, now for 0.02 s ([sessions](docs/architecture/sessions.md)).
 - Fixed `rig publish` reporting a layer whose locked flake input it could not fetch as a layer with no source directory. It now names the layer, the locked input's URL, and what nix printed.
 - Fixed the nix children started by `rig add`, `rig workspace update`, and `rig publish` running without the CA bundle rig trusts, so a layer fetched over `git+https://` works on a host whose nix has no certificate file of its own.
 
