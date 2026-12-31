@@ -14,7 +14,7 @@ include:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
       environment_url: https://rig-runtime.slopkit.dev
-  # The docs and help the shared oracle answers from (layers/ask), packed and
+  # The docs and help the shared oracle answers from (slopkit/smartass), packed and
   # published with each release.
   - component: $CI_SERVER_FQDN/slopkit/smartass/snapshot@main
     inputs:
@@ -375,6 +375,27 @@ t3-env:
         - .gitlab-ci.yml
     - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *t3_env_changes
+
+# A layer from another repository still loads (tests/outside-layer).
+outside-layer:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/test-outside-layer.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: &outside_layer_changes
+        - modules/**/*
+        - layers/**/*
+        - tests/outside-layer/**/*
+        - scripts/test-outside-layer.sh
+        - flake.nix
+        - flake.lock
+        - .gitlab-ci.yml
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *outside_layer_changes
 
 # The session view against the newest T3 nightly: on a change to the layer, and
 # daily on the schedule that sets RIG_T3_NIGHTLY, which files what breaks.

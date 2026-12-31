@@ -41,7 +41,7 @@ $ glab job artifact refs/merge-requests/<iid>/head deploy_review   # writes ./pr
 $ cd e2e && RIG_RUNTIME_URL=<preview URL> RIG_RUNTIME_TOKEN="$(cat ../preview-runtime-token)" hunt run
 ```
 
-The preview URL is the MR's environment link, or `PUSH_ENVIRONMENT_URL` in the job's `push-environment.env`. When `@slopkit/hunt` cannot be installed from the registry, link the copy the Rig `hunt` layer ships instead of `npm ci`: `mkdir -p node_modules/@slopkit && ln -s "$HUNT_SDK" node_modules/@slopkit/hunt`.
+The preview URL is the MR's environment link, or `PUSH_ENVIRONMENT_URL` in the job's `push-environment.env`. When `@slopkit/hunt` cannot be installed from the registry, link the copy Hunt's layer (`rig/layers/hunt` in slopkit/hunt) ships instead of `npm ci`: `mkdir -p node_modules/@slopkit && ln -s "$HUNT_SDK" node_modules/@slopkit/hunt`.
 
 The runtime needs the `echo` agent, started by name: pulled (`rig agent import`) or in a catalog the runtime lists. The Scenario starts it and stops it again when it ends, so it leaves no running Session behind. The URL and token are read from the environment only; the token is the runtime's administrative token, the one Settings asks for.
 
