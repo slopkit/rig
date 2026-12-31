@@ -1155,10 +1155,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let mut child = Command::new("bun")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/testdata/shown-pulls.mjs"
-            ))
+            .arg("testdata/shown-pulls.mjs") // Cargo runs tests in rig-cli/
             .args(counts)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
