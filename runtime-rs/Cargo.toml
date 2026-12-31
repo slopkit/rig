@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/rig-client",
   "crates/rig-core",
   "crates/rig-nix",
   "crates/rig-runtime-core",

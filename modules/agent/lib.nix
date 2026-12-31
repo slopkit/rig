@@ -261,7 +261,7 @@ let
       inherit (t) description;
       source = t.source;
     }) l.tools;
-    inherit (l) disableNativeTools;
+    inherit (l) disableNativeTools conversation chatModules;
     triggerProvider =
       if l.triggerProvider == null then null else exportTriggerProvider l.triggerProvider;
     triggers = lib.mapAttrs exportTrigger l.triggers;
@@ -282,6 +282,7 @@ let
     collectHooks
     collectModels
     collectTools
+    collectConversation
     collectDisableNativeTools
     ;
 
@@ -525,6 +526,7 @@ rec {
         # Later layers win on the same server name, as in materialize.nix.
         mcp = lib.foldl' (acc: n: acc // layersExport.${n}.mcp) { } compose;
         disableNativeTools = collectDisableNativeTools layersExport compose cfg.disableNativeTools;
+        conversation = collectConversation layersExport compose cfg.conversation;
         keepPaths = lib.unique (
           lib.concatMap (n: layersExport.${n}.lifecycle.keepPaths) compose ++ cfg.lifecycle.keepPaths
         );
@@ -560,8 +562,8 @@ rec {
                     tools
                     mcp
                     disableNativeTools
+                    conversation
                     ;
-                  inherit (cfg) conversation;
                 };
             textFiles = lib.mapAttrsToList (path: content: {
               inherit path;

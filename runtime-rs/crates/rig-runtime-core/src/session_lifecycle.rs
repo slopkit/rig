@@ -18,17 +18,23 @@ use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_create::spec_from_record;
 use crate::session_turn::run_and_settle;
 use crate::sessions::{LifecycleDefaults, SessionRegistry, ShutdownBudget};
+use crate::store::SessionStore;
 use rig_core::session_wire::SessionLifecycle;
 
+/// Remove a session's row: outright when no transcript is kept, else as a
+/// tombstone that keeps the transcript for the retention window.
+fn forget(db: &SessionStore, retention: Duration, id: &str) -> Result<bool, RigError> {
+    if retention.is_zero() {
+        db.delete(id)
+    } else {
+        db.tombstone(id, &now_rfc3339_millis())
+    }
+}
+
 impl SessionRegistry {
-    /// Remove a session's row: outright when no transcript is kept, else as a
-    /// tombstone that keeps the transcript for the retention window.
+    /// [`forget`] in this registry's store.
     pub(crate) fn forget(&self, id: &str) -> Result<bool, RigError> {
-        if self.transcript_retention().is_zero() {
-            self.db.delete(id)
-        } else {
-            self.db.tombstone(id, &now_rfc3339_millis())
-        }
+        forget(&self.db, self.transcript_retention(), id)
     }
 
     /// Ensure the session's runtime (its services) is up before delivering
@@ -277,7 +283,7 @@ impl SessionRegistry {
         let _runtime = if self.transcript_retention().is_zero() {
             None
         } else {
-            Some(runtime.lock().await)
+            Some(runtime.lock_owned().await)
         };
         if record.status == SessionStatus::Unbound {
             return self.forget(&record.id);
@@ -292,7 +298,15 @@ impl SessionRegistry {
             self.bridge.flush(&record.id);
         }
         self.bridge.clear(&record.id);
-        self.forget(&record.id)
+        // A long session has many rows to delete. The lock goes with it, for a
+        // caller that does not wait for the end.
+        let (db, retention) = (self.db.clone(), self.transcript_retention());
+        tokio::task::spawn_blocking(move || {
+            let _runtime = _runtime;
+            forget(&db, retention, &record.id)
+        })
+        .await
+        .map_err(|e| RigError::new(format!("cannot delete the session: {e}")))?
     }
 
     /// Delete a session that is still unbound. Under its create lock, so a
@@ -474,12 +488,12 @@ impl SessionRegistry {
         spec.work = None;
         // Leftovers recycle does not trim (the per-session Nix overlay if GC
         // has not dropped it yet, the dev env record) belong to the old
-        // start; only `state/` survives.
+        // start; only `state/` survives. The GC pass deletes the trash.
         let session_dir = crate::session_fs::SessionFsLayout::new(&self.data_dir, id).session_dir;
         let protected = protected_workdir(&old);
         let keep_home = keeps_home(&old);
         for (name, path) in crate::gc::list_dir(&session_dir) {
-            if name != "state" && !(keep_home && name == "home") {
+            if name != "state" && name != crate::gc::TRASH && !(keep_home && name == "home") {
                 remove_contained(&path, protected.as_deref());
             }
         }
@@ -532,6 +546,16 @@ impl SessionRegistry {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::lifecycle::LifecycleReport, RigError> {
         let records = self.db.list_without_secrets()?;
+        // On every pass, not once when a session parks: its last process lines
+        // come in after that, and opening an old session's log fills the ring.
+        let parked: Vec<String> = records
+            .iter()
+            .map(AsRef::<SessionRecord>::as_ref)
+            .filter(|r| matches!(r.status, SessionStatus::Archived | SessionStatus::Recycled))
+            .map(|r| r.id.clone())
+            .collect();
+        let release = move || crate::session_logs::session_log_store().release(&parked);
+        let _ = tokio::task::spawn_blocking(release).await;
         let actions = crate::lifecycle::due_actions(
             &records,
             now,
@@ -581,16 +605,37 @@ impl SessionRegistry {
 
     /// Resume running/idle/creating sessions on listen. Only the `nix` backend
     /// is recoverable today (matching the TypeScript runtime).
-    pub async fn recover(&self) {
+    ///
+    /// Several start at once: a start can take minutes (a dev environment to
+    /// evaluate, a harness that never gets ready), and the others do not wait
+    /// for it. The ones a restart cut off in a turn go first, as that turn
+    /// stands still until its session is back.
+    pub async fn recover(self: &std::sync::Arc<Self>) {
         let records = match self.db.list() {
             Ok(records) => records,
             Err(_) => return,
         };
-        // A root runtime runs session processes as the session user: hand
-        // every session's files to it once (sessions an older runtime created
-        // are root's), so a stopped one resumes, and a live one restarts,
-        // with a home it can write.
-        let owned: Vec<_> = records.iter().filter_map(|r| r.fs.clone()).collect();
+        let (mut live, ended): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+            matches!(
+                record.status,
+                SessionStatus::Creating | SessionStatus::Running | SessionStatus::Idle
+            )
+        });
+        live.sort_by_key(|record| record.pending_turn.is_none());
+        let mut starting = tokio::task::JoinSet::new();
+        for record in live {
+            if starting.len() >= RECOVER_AT_ONCE {
+                let _ = starting.join_next().await;
+            }
+            let registry = self.clone();
+            starting.spawn(async move { registry.recover_one(record).await });
+        }
+        while starting.join_next().await.is_some() {}
+        // A root runtime runs session processes as the session user, and
+        // sessions an older runtime created are root's. A start hands the
+        // session its files; do the same for the ended ones, which can be
+        // many and large, after everyone who waits for a session has it.
+        let owned: Vec<_> = ended.into_iter().filter_map(|r| r.fs).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for fs in owned {
                 if !Path::new(&fs.home_dir).exists() {
@@ -602,15 +647,6 @@ impl SessionRegistry {
             }
         })
         .await;
-        for record in records {
-            if !matches!(
-                record.status,
-                SessionStatus::Creating | SessionStatus::Running | SessionStatus::Idle
-            ) {
-                continue;
-            }
-            self.recover_one(record).await;
-        }
     }
 
     async fn recover_one(&self, mut record: SessionRecord) {
@@ -818,6 +854,9 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
     lc
 }
 
+/// How many sessions a restart starts at the same time.
+const RECOVER_AT_ONCE: usize = 4;
+
 /// The latest `deleted_at` whose transcript has outlived `retention` at `now`.
 pub(crate) fn transcript_cutoff(now: std::time::SystemTime, retention: Duration) -> String {
     let ms = now
@@ -831,11 +870,12 @@ pub(crate) fn transcript_cutoff(now: std::time::SystemTime, retention: Duration)
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use super::*;
     use crate::test_support::*;
-    use rig_core::session_wire::SessionWork;
+    use rig_core::session_wire::{SessionWork, WorkdirSpec};
     #[test]
     fn the_transcript_cutoff_is_now_minus_the_window() {
         let now = std::time::UNIX_EPOCH + Duration::from_millis(86_400_000 + 1_250);
@@ -1089,6 +1129,155 @@ mod tests {
         assert!(!ensure.await.unwrap(), "no turn runs on a deleted session");
         assert_eq!(fake.stops_after_start(), 1);
         assert_unreachable(&registry, &record.id);
+    }
+
+    /// A session recovery starts: on the `nix` backend, with a home on disk.
+    fn recoverable(registry: &SessionRegistry, dir: &Path, name: &str) -> SessionRecord {
+        let home = dir.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut record = SessionRecord::new(
+            name.into(),
+            Some(name.into()),
+            "a".into(),
+            "nix".into(),
+            now_rfc3339_millis(),
+        );
+        record.status = SessionStatus::Idle;
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: String::new(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
+            root_store_path: String::new(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: None,
+        });
+        assert!(registry.db.upsert(&record).unwrap());
+        record
+    }
+
+    /// Notes which sessions start, and never finishes the start of one whose
+    /// name says it hangs.
+    #[derive(Default)]
+    struct Starts {
+        begun: std::sync::Mutex<Vec<String>>,
+        at_once: std::sync::atomic::AtomicUsize,
+        most_at_once: std::sync::atomic::AtomicUsize,
+    }
+
+    struct StartsBackend(Arc<Starts>);
+
+    #[async_trait::async_trait]
+    impl Backend for StartsBackend {
+        fn id(&self) -> &'static str {
+            "nix"
+        }
+
+        fn capabilities(&self) -> crate::backends::Capabilities {
+            crate::backends::Capabilities::nix()
+        }
+
+        async fn create(&self, _spec: &SessionSpec) -> Result<SessionRecord, RigError> {
+            unreachable!("the tests seed their sessions")
+        }
+
+        async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+            self.0.begun.lock().unwrap().push(record.id.clone());
+            let now = self.0.at_once.fetch_add(1, Ordering::SeqCst) + 1;
+            self.0.most_at_once.fetch_max(now, Ordering::SeqCst);
+            if record.id.starts_with("hangs") {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.0.at_once.fetch_sub(1, Ordering::SeqCst);
+            if record.id.starts_with("fails") {
+                return Err(RigError::new("service 'flue' exited with code 1"));
+            }
+            Ok(())
+        }
+    }
+
+    fn starts_registry() -> (tempfile::TempDir, Arc<SessionRegistry>, Arc<Starts>) {
+        let (dir, mut registry) = registry();
+        let starts = Arc::new(Starts::default());
+        Arc::get_mut(&mut registry)
+            .expect("sole owner")
+            .backends
+            .insert("nix", Box::new(StartsBackend(starts.clone())));
+        (dir, registry, starts)
+    }
+
+    #[tokio::test]
+    async fn a_restart_starts_every_live_session_once_and_a_few_at_a_time() {
+        let (dir, registry, starts) = starts_registry();
+        let mut live: Vec<String> = (0..10).map(|n| format!("s{n}")).collect();
+        live.push("fails".into());
+        for name in &live {
+            recoverable(&registry, dir.path(), name);
+        }
+        for (name, status) in [
+            ("stopped", SessionStatus::Stopped),
+            ("archived", SessionStatus::Archived),
+            ("suspended", SessionStatus::Suspended),
+        ] {
+            let mut record = recoverable(&registry, dir.path(), name);
+            record.status = status;
+            registry.db.upsert(&record).unwrap();
+        }
+        registry.recover().await;
+        let mut begun = starts.begun.lock().unwrap().clone();
+        begun.sort();
+        live.sort();
+        assert_eq!(begun, live);
+        assert_eq!(starts.at_once.load(Ordering::SeqCst), 0, "all are done");
+        assert_eq!(starts.most_at_once.load(Ordering::SeqCst), RECOVER_AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_hangs_at_a_restart_holds_up_no_other() {
+        let (dir, registry, starts) = starts_registry();
+        for name in ["hangs", "s1", "s2", "s3", "s4", "s5", "s6"] {
+            recoverable(&registry, dir.path(), name);
+        }
+        let recover = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.recover().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while starts.begun.lock().unwrap().len() < 7 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every other session starts");
+        recover.abort();
+    }
+
+    #[tokio::test]
+    async fn a_session_with_an_interrupted_turn_starts_first() {
+        let (dir, registry, starts) = starts_registry();
+        for n in 0..8 {
+            recoverable(&registry, dir.path(), &format!("s{n}"));
+        }
+        let mut record = recoverable(&registry, dir.path(), "in-a-turn");
+        record.status = SessionStatus::Running;
+        record.pending_turn = Some(rig_core::session_wire::PendingTurn {
+            key: "k".into(),
+            work: SessionWork {
+                prompt: Some("go on".into()),
+                context: None,
+                author: None,
+            },
+            receipt: None,
+            started: true,
+            cursor: None,
+            spent_usd: None,
+        });
+        registry.db.upsert(&record).unwrap();
+        registry.recover().await;
+        assert_eq!(starts.begun.lock().unwrap()[0], "in-a-turn");
     }
 
     #[tokio::test]
@@ -1488,6 +1677,233 @@ mod tests {
             .exists());
     }
 
+    const LATER: &str = "2026-10-05T00:00:00.000Z";
+
+    /// An archived session `s1` on [`EnvBackend`], with `files` files in its
+    /// home and a workdir of its own.
+    fn archived_with_files(files: usize) -> (tempfile::TempDir, Arc<SessionRegistry>, PathBuf) {
+        let (dir, registry, _) = env_registry(SessionStatus::Archived);
+        let session = dir.path().join("sessions/s1");
+        std::fs::create_dir_all(session.join("home/src")).unwrap();
+        for n in 0..files {
+            std::fs::write(session.join(format!("home/src/{n}")), "x").unwrap();
+        }
+        std::fs::write(session.join("home/context.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("workdirs/s1/repo")).unwrap();
+        archived_record(&registry.db, session.join("home").to_str().unwrap(), vec![]);
+        let mut record = registry.db.get("s1").unwrap().unwrap();
+        record.workdir = Some(WorkdirSpec::Persistent { name: "s1".into() });
+        registry.db.upsert(&record).unwrap();
+        (dir, registry, session)
+    }
+
+    fn gc(registry: &SessionRegistry) {
+        registry.gc_tick(Duration::ZERO, Duration::ZERO);
+    }
+
+    /// Recycle deletes no file: the home and the workdir are renamed, in one
+    /// poll that no caller can cut short, and the GC pass deletes them. What a
+    /// link in them points to stays.
+    #[tokio::test]
+    async fn recycle_sets_files_aside_and_the_gc_pass_deletes_them() {
+        let (dir, registry, session) = archived_with_files(3);
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("f"), "mine").unwrap();
+        std::os::unix::fs::symlink(&outside, session.join("home/link")).unwrap();
+
+        let recycle = registry.recycle_session("s1", LATER);
+        let done = futures_util::FutureExt::now_or_never(recycle);
+        assert!(done.expect("no await but the lock").unwrap());
+        assert_eq!(status(&registry.db), SessionStatus::Recycled);
+        assert!(!session.join("home").exists());
+        assert!(!dir.path().join("workdirs/s1").exists());
+        let (_, aside) = crate::gc::list_dir(&session.join("trash")).remove(0);
+        assert_eq!(
+            std::fs::read_dir(aside.join("home/src")).unwrap().count(),
+            3
+        );
+        assert!(aside.join("s1/repo").exists());
+
+        gc(&registry);
+        assert!(!session.join("trash").exists());
+        assert!(session.join("state/context.json").exists());
+        assert!(outside.join("f").exists());
+    }
+
+    /// The runtime dies, or the disk is full, between the rename and the
+    /// record. The next start's first pass frees the space, although the
+    /// session is still `archived`, and the next recycle finishes.
+    #[tokio::test]
+    async fn a_recycle_cut_short_before_its_record_is_finished_later() {
+        let (dir, registry, session) = archived_with_files(3);
+        let db = rusqlite::Connection::open(dir.path().join("rigdb.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON sessions
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+        )
+        .unwrap();
+        assert!(registry.recycle_session("s1", LATER).await.is_err());
+        db.execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(status(&registry.db), SessionStatus::Archived);
+        assert!(session.join("trash").exists());
+        drop(registry);
+
+        let defaults = LifecycleDefaults {
+            idle_timeout_ms: 0,
+            recycle_after_ms: 0,
+        };
+        let restarted = SessionRegistry::new(dir.path(), dir.path(), defaults).unwrap();
+        gc(&restarted);
+        assert!(!session.join("trash").exists());
+        assert!(restarted.recycle_session("s1", LATER).await.unwrap());
+        assert_eq!(status(&restarted.db), SessionStatus::Recycled);
+        assert!(session.join("state/context.json").exists());
+    }
+
+    /// Nothing can be renamed (here the trash cannot be made): the files are
+    /// deleted at once.
+    #[tokio::test]
+    async fn recycle_deletes_what_it_cannot_set_aside() {
+        let (dir, registry, session) = archived_with_files(3);
+        std::fs::write(session.join("trash"), "in the way").unwrap();
+        assert!(registry.recycle_session("s1", LATER).await.unwrap());
+        assert_eq!(status(&registry.db), SessionStatus::Recycled);
+        assert!(!session.join("home").exists());
+        assert!(!dir.path().join("workdirs/s1").exists());
+    }
+
+    /// A project the session does not own keeps its path, even in its home.
+    #[tokio::test]
+    async fn recycle_does_not_move_a_workdir_the_session_does_not_own() {
+        let (_dir, registry, session) = archived_with_files(3);
+        let project = session.join("home/project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("f"), "mine").unwrap();
+        let path = project.to_string_lossy().into_owned();
+        let mut record = registry.db.get("s1").unwrap().unwrap();
+        record.workdir = Some(WorkdirSpec::Host { path: path.clone() });
+        record.fs.as_mut().unwrap().workdir_host_path = path;
+        registry.db.upsert(&record).unwrap();
+        assert!(registry.recycle_session("s1", LATER).await.unwrap());
+        gc(&registry);
+        assert!(project.join("f").exists());
+        assert!(!session.join("home/src").exists());
+    }
+
+    /// A session that starts over before the GC pass gets its new home at the
+    /// old path: the pass deletes the old one only, and the start-over leaves
+    /// that to it.
+    #[tokio::test]
+    async fn a_start_over_before_the_gc_pass_keeps_its_new_home() {
+        let (_dir, registry, session) = archived_with_files(3);
+        assert!(registry.recycle_session("s1", LATER).await.unwrap());
+        registry.renew_recycled("s1").await.unwrap();
+        assert!(session.join("trash").exists());
+        std::fs::create_dir(session.join("home")).unwrap();
+        std::fs::write(session.join("home/new"), "x").unwrap();
+        gc(&registry);
+        assert!(session.join("home/new").exists());
+        assert!(!session.join("trash").exists());
+        assert!(session.join("state/context.json").exists());
+    }
+
+    /// What else can happen to a session while it is recycled. The start-over
+    /// writes the file a create would.
+    async fn beside(op: &str, registry: &SessionRegistry, home: &Path) {
+        match op {
+            "resume" => drop(registry.resume("s1").await),
+            "suspend" => drop(registry.suspend("s1").await),
+            "stop" => drop(registry.stop("s1").await),
+            "archive" => drop(registry.archive_session("s1", LATER).await),
+            "recycle" => drop(registry.recycle_session("s1", LATER).await),
+            "refresh env" => {
+                let changed = env(&[("GITHUB_TOKEN", "ghs_new")]);
+                drop(registry.refresh_env("s1", &changed).await)
+            }
+            "retire" => drop(registry.retire("s1").await),
+            "delete" => drop(registry.delete("s1").await),
+            "export" => drop(registry.export_overlay("s1", true, |_| false).await),
+            "gc" => gc(registry),
+            "home update" => drop(registry.update_home("s1").await),
+            "start over" => {
+                if registry.renew_recycled("s1").await.is_ok() {
+                    std::fs::create_dir_all(home).unwrap();
+                    std::fs::write(home.join("new"), "x").unwrap();
+                }
+            }
+            _ => unreachable!("{op}"),
+        }
+    }
+
+    /// Whoever looks at the home while the session is recycled sees all of it
+    /// or none, and after the next pass it is whole, new or gone: never a home
+    /// with some of its files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn no_operation_beside_a_recycle_sees_half_a_home() {
+        const FILES: usize = 200;
+        for op in [
+            "resume",
+            "suspend",
+            "stop",
+            "archive",
+            "recycle",
+            "refresh env",
+            "retire",
+            "delete",
+            "export",
+            "gc",
+            "home update",
+            "start over",
+        ] {
+            let mut ends = std::collections::BTreeSet::new();
+            for round in 0..12 {
+                let (dir, registry, session) = archived_with_files(FILES);
+                if round % 2 == 1 {
+                    registry.set_transcript_retention(Duration::from_secs(3600));
+                }
+                let home = session.join("home");
+                let count = |home: &Path| Some(std::fs::read_dir(home.join("src")).ok()?.count());
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let watcher = {
+                    let (home, done) = (home.clone(), done.clone());
+                    std::thread::spawn(move || {
+                        while !done.load(Ordering::SeqCst) {
+                            assert!(matches!(count(&home), None | Some(FILES)), "half a home");
+                        }
+                    })
+                };
+                let other = {
+                    let (registry, home) = (registry.clone(), home.clone());
+                    tokio::spawn(async move { beside(op, &registry, &home).await })
+                };
+                // Around the operation, not always at the same point of it.
+                std::thread::sleep(Duration::from_micros(round * 40));
+                registry.recycle_session("s1", LATER).await.unwrap();
+                other.await.unwrap();
+                done.store(true, Ordering::SeqCst);
+                watcher.join().expect(op);
+                gc(&registry);
+                let end = registry.db.get("s1").unwrap().map(|r| r.status);
+                ends.insert((
+                    end.map(|status| status.as_str()),
+                    count(&home),
+                    home.join("new").exists(),
+                ));
+                assert!(end.is_none() || !session.join("trash").exists(), "{op}");
+                if end == Some(SessionStatus::Recycled) {
+                    assert!(session.join("state/context.json").exists(), "{op}");
+                    assert!(!home.exists(), "{op}");
+                }
+                if end == Some(SessionStatus::Creating) {
+                    assert!(home.join("new").exists(), "{op}");
+                }
+                drop(dir);
+            }
+            println!("{op}: {ends:?}");
+        }
+    }
+
     /// `lifecycle.persistentHome`: recycle and the start-over keep the home
     /// (a personal home's worktrees); the rest of recycle still runs.
     #[tokio::test]
@@ -1649,6 +2065,44 @@ mod tests {
         assert_eq!(report.archived, 0);
         assert_eq!(report.recycled, 0);
         assert_eq!(status(&store), SessionStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_pass_frees_the_log_rings_of_parked_sessions_only() {
+        let (_dir, registry) = registry();
+        let logs =
+            crate::session_logs::SessionLogStore::clone(crate::session_logs::session_log_store());
+        let acp = crate::session_logs::LogStream::Session;
+        let mut kept = Vec::new();
+        for status in [
+            SessionStatus::Idle,
+            SessionStatus::Failed,
+            SessionStatus::Archived,
+            SessionStatus::Recycled,
+        ] {
+            let id = format!("ring-{}", status.as_str());
+            let record = SessionRecord {
+                id: id.clone(),
+                status,
+                created_at: now_rfc3339_millis(),
+                ..Default::default()
+            };
+            registry.store().upsert(&record).unwrap();
+            let mut frame = crate::session_logs::LogAppend::process(
+                crate::session_logs::ProcessChannel::Stdout,
+                "x",
+            );
+            frame.stream = acp;
+            logs.append(&id, frame);
+            kept.push(id);
+        }
+        registry
+            .run_lifecycle_pass(chrono::Utc::now())
+            .await
+            .unwrap();
+        // ACP frames are only in the ring, so they show whether it is there.
+        kept.retain(|id| !logs.backlog(id, Some(acp)).is_empty());
+        assert_eq!(kept, ["ring-idle", "ring-failed"]);
     }
 
     /// A session an editor closed is `stopped`; the reaper archives it after

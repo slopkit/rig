@@ -4,7 +4,7 @@
 //! data dir keeps working. A single connection behind a `Mutex` is enough for
 //! the current write volume; the server serializes access through it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -86,30 +86,39 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// One session's stored updates, `(at, update)` in append order, on a
-/// connection the caller already holds. An undecodable row reads as `null`.
-/// Those at the positions behind `after`, up to `until`.
+/// How many updates are read at a time while others wait for the connection.
+const UPDATES_PAGE: usize = 500;
+
+/// One stored update: its row, when it came and its JSON.
+type StoredUpdate = (i64, String, String);
+
+/// Up to `most` of one session's stored updates in append order, on a
+/// connection the caller already holds: those behind row `row`, less the first
+/// `skip`. Decode them with [`decoded`] once the connection is free: that takes
+/// far longer than the read.
 fn stored_updates(
     conn: &Connection,
     session_id: &str,
-    after: u64,
-    until: u64,
-) -> rusqlite::Result<Vec<(String, serde_json::Value)>> {
+    row: i64,
+    skip: u64,
+    most: u64,
+) -> rusqlite::Result<Vec<StoredUpdate>> {
     let mut stmt = conn.prepare(
-        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid
-         LIMIT ?3 OFFSET ?2",
+        "SELECT rowid, at, update_json FROM session_updates WHERE session_id = ?1 AND rowid > ?2
+         ORDER BY rowid LIMIT ?4 OFFSET ?3",
     )?;
     let bound = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-    let range = params![session_id, bound(after), bound(until.saturating_sub(after))];
-    let rows = stmt.query_map(range, |row| {
-        let at: String = row.get(0)?;
-        let json: String = row.get(1)?;
-        Ok((
-            at,
-            serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
-        ))
-    })?;
+    let range = params![session_id, row, bound(skip), bound(most)];
+    let rows = stmt.query_map(range, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
     rows.collect()
+}
+
+/// [`stored_updates`] as JSON values. An undecodable row reads as `null`.
+fn decoded(rows: Vec<StoredUpdate>) -> impl Iterator<Item = (String, serde_json::Value)> {
+    rows.into_iter().map(|(_, at, json)| {
+        let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+        (at, update)
+    })
 }
 
 /// How many updates a session has. Reads the index only.
@@ -133,6 +142,45 @@ pub struct SessionUsage {
     pub last_request_at: String,
 }
 
+/// How many of a session's rows are deleted, imported or exported at a time.
+/// Every session's updates wait for the connection, and a long session has
+/// 100,000 rows. Sessions write in turn, so each of them can be on a page of
+/// its own: 100 are a few milliseconds.
+const ROWS_AT_A_TIME: usize = 100;
+
+/// After how many parts of a long write its log goes into the database. A part
+/// is about 400 KB of pages at most, and at 64 MB a writer has to do it.
+const PARTS_PER_CHECKPOINT: usize = 40;
+
+/// The breaks between the parts of a long write.
+#[derive(Default)]
+struct Breaks {
+    parts: usize,
+    beside: Option<Connection>,
+}
+
+impl Breaks {
+    /// Let the callers that wait for the store's connection have it. The lock
+    /// is not fair: taken again at once, it starves them. The disk writes of
+    /// the checkpoints belong here too, where nobody waits for them.
+    fn take(&mut self, store: &SessionStore) {
+        #[cfg(test)]
+        tests::at_a_break(store);
+        std::thread::sleep(std::time::Duration::from_micros(500));
+        self.parts += 1;
+        if !self.parts.is_multiple_of(PARTS_PER_CHECKPOINT) {
+            return;
+        }
+        if self.beside.is_none() {
+            let path = store.lock().path().map(std::path::PathBuf::from);
+            self.beside = path.and_then(|path| Connection::open(path).ok());
+        }
+        if let Some(beside) = &self.beside {
+            checkpoint(beside);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
@@ -153,17 +201,7 @@ impl SessionStore {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", data_dir.display())))?;
         let path = data_dir.join("rigdb.sqlite");
-        let conn = Connection::open(&path)
-            .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
-        // `synchronous = NORMAL` is the documented pairing for WAL: a commit
-        // no longer waits for an fsync of the WAL, and the database stays
-        // consistent (a power loss can only drop the last commits). Under the
-        // default FULL every log-frame INSERT fsynced while holding the one
-        // connection mutex, so a busy disk parked every caller behind it.
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;",
-        )
-        .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+        let conn = connect(&path)?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
         add_missing_columns(&conn)
@@ -176,6 +214,25 @@ impl SessionStore {
             unopened: Arc::default(),
             positions: Arc::default(),
         })
+    }
+
+    /// From now on, move the write-ahead log into the database on a connection
+    /// and a thread of its own, once a second when it is long. Writers go on
+    /// meanwhile: they wait for the disk neither for it nor behind it.
+    pub fn checkpoint_beside(data_dir: &Path) -> Result<(), RigError> {
+        let path = data_dir.join("rigdb.sqlite");
+        let conn = connect(&path)?;
+        let log = data_dir.join("rigdb.sqlite-wal");
+        std::thread::Builder::new()
+            .name("rigdb-checkpoint".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if std::fs::metadata(&log).is_ok_and(|log| log.len() > LOG_BYTES) {
+                    checkpoint(&conn);
+                }
+            })
+            .map_err(|e| RigError::new(format!("cannot start the checkpoints: {e}")))?;
+        Ok(())
     }
 
     /// Changes when a session record is written or removed.
@@ -263,7 +320,7 @@ impl SessionStore {
         ))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("session store mutex poisoned")
     }
 
@@ -416,6 +473,23 @@ impl SessionStore {
         self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1 AND deleted_at IS NULL", params![name])
     }
 
+    /// The names that are taken. A tombstone gave its name up
+    /// ([`Self::tombstone`]), so the index on `name` alone answers this and no
+    /// record is read.
+    pub fn names(&self) -> Result<HashSet<String>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read the session names: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sessions WHERE name IS NOT NULL")
+            .map_err(err)?;
+        let names = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        Ok(names)
+    }
+
     /// Every session with its secrets. Opening them takes about 0.2 ms per
     /// session: use [`Self::list_without_secrets`] unless the records are
     /// started, written back or asked for their env, bag or home token.
@@ -449,27 +523,55 @@ impl SessionStore {
     /// It does not skip tombstones: given a tombstone's id it removes the row
     /// and the transcript it keeps. Callers pass live ids only.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        // One transaction: a row deleted without its transcript would leave
-        // the text behind with nothing to find it by.
         let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(err)?;
-        let changed = tx
-            .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+        let changed = self
+            .lock()
+            .execute(
+                "UPDATE sessions SET deleted_at = ?2, name = NULL, status = 'purging',
+                     work_json = NULL, record_json = '{}'
+                 WHERE id = ?1",
+                params![id, rig_core::core::time::now_rfc3339_millis()],
+            )
             .map_err(err)?;
         if changed > 0 {
-            for table in ["session_updates", "session_logs", "session_usage"] {
-                tx.execute(
-                    &format!("DELETE FROM {table} WHERE session_id = ?1"),
-                    params![id],
-                )
-                .map_err(err)?;
-            }
+            self.changed();
+            self.purge(id).map_err(err)?;
         }
-        tx.commit().map_err(err)?;
-        self.recount(id);
-        self.changed();
         Ok(changed > 0)
+    }
+
+    /// Remove a session whose status is `purging`: no reader finds it any more,
+    /// so its rows can go [`ROWS_AT_A_TIME`] at a time. Its own row goes last: a
+    /// purge that was cut short is finished by [`Self::purge_tombstones`].
+    fn purge(&self, id: &str) -> rusqlite::Result<()> {
+        self.delete_rows("session_updates", id)?;
+        self.delete_rows("session_logs", id)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        // What was written meanwhile goes with the row.
+        for table in ["session_updates", "session_logs", "session_usage"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                params![id],
+            )?;
+        }
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        self.recount(id);
+        Ok(())
+    }
+
+    /// Delete the session's rows in `table`, with the connection free in between.
+    fn delete_rows(&self, table: &str, session_id: &str) -> rusqlite::Result<()> {
+        let sql = format!(
+            "DELETE FROM {table} WHERE rowid IN
+               (SELECT rowid FROM {table} WHERE session_id = ?1 LIMIT {ROWS_AT_A_TIME})"
+        );
+        let mut breaks = Breaks::default();
+        while self.lock().execute(&sql, params![session_id])? == ROWS_AT_A_TIME {
+            breaks.take(self);
+        }
+        Ok(())
     }
 
     /// The session's updates are not what they were: count them again when the
@@ -522,61 +624,71 @@ impl SessionStore {
         )
         .map_err(err)?;
         tx.execute(
-            "DELETE FROM session_logs WHERE session_id = ?1",
-            params![id],
-        )
-        .map_err(err)?;
-        tx.execute(
             "DELETE FROM session_usage WHERE session_id = ?1",
             params![id],
         )
         .map_err(err)?;
         tx.commit().map_err(err)?;
+        drop(conn);
         self.changed();
+        self.delete_rows("session_logs", id).map_err(err)?;
         Ok(true)
     }
 
     /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms), or
-    /// whose own `purgeAt` has come ([`Self::tombstone`]),
-    /// with its transcript and any log rows written after the delete, in one
-    /// transaction. Returns how many sessions were purged.
+    /// whose own `purgeAt` has come ([`Self::tombstone`]), with its transcript
+    /// and any log rows written after the delete, and what a stop of the runtime
+    /// kept [`Self::delete`] from finishing. Returns how many were purged.
     pub fn purge_tombstones(&self, cutoff: &str) -> Result<usize, RigError> {
         let err = |e: rusqlite::Error| RigError::new(format!("cannot purge deleted sessions: {e}"));
-        let mut conn = self.lock();
-        let tx = conn.transaction().map_err(err)?;
         let now = rig_core::core::time::now_rfc3339_millis();
-        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL
-             AND (deleted_at <= ?1 OR json_extract(record_json, '$.purgeAt') <= ?2)";
-        tx.execute(
-            &format!("DELETE FROM session_updates WHERE session_id IN ({expired})"),
-            params![cutoff, now],
-        )
-        .map_err(err)?;
-        tx.execute(
-            &format!("DELETE FROM session_logs WHERE session_id IN ({expired})"),
-            params![cutoff, now],
-        )
-        .map_err(err)?;
-        let purged = tx
-            .execute(
-                &format!("DELETE FROM sessions WHERE id IN ({expired})"),
+        // All at once, so that no reader finds half a transcript.
+        let purging: Vec<String> = {
+            let conn = self.lock();
+            conn.execute(
+                "UPDATE sessions SET status = 'purging' WHERE deleted_at IS NOT NULL
+                 AND (deleted_at <= ?1 OR json_extract(record_json, '$.purgeAt') <= ?2)",
                 params![cutoff, now],
             )
             .map_err(err)?;
-        tx.commit().map_err(err)?;
-        Ok(purged)
+            conn.prepare(
+                "SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND status = 'purging'",
+            )
+            .and_then(|mut ids| ids.query_map([], |row| row.get(0))?.collect())
+            .map_err(err)?
+        };
+        for id in &purging {
+            self.purge(id).map_err(err)?;
+        }
+        Ok(purging.len())
     }
 
     /// A session's transcript for `GET /v1/transcripts/{id}`, live or
     /// tombstoned; `None` when the id is unknown or its tombstone was purged.
     /// Updates come in append order, normalized as `session/load` serves them.
     pub fn transcript(&self, id: &str) -> Result<Option<SessionTranscript>, RigError> {
-        let err = |e: rusqlite::Error| RigError::new(format!("cannot read transcript {id}: {e}"));
-        let conn = self.lock();
-        let session = conn
+        // The updates first: when the session is still there after them, no purge
+        // had begun to take them away.
+        let updates = self.session_updates_between(id, 0, u64::MAX)?;
+        let Some(mut session) = self.transcript_head(id)? else {
+            return Ok(None);
+        };
+        session.updates = updates
+            .into_iter()
+            .map(|(at, update)| TranscriptUpdate {
+                at,
+                update: crate::acp::normalize_tool_update(update),
+            })
+            .collect();
+        Ok(Some(session))
+    }
+
+    /// [`Self::transcript`] without the updates.
+    fn transcript_head(&self, id: &str) -> Result<Option<SessionTranscript>, RigError> {
+        self.lock()
             .query_row(
                 "SELECT id, name, agent, status, created_at, deleted_at, record_json
-                 FROM sessions WHERE id = ?1",
+                 FROM sessions WHERE id = ?1 AND (deleted_at IS NULL OR status != 'purging')",
                 params![id],
                 |row| {
                     let record_json: String = row.get(6)?;
@@ -600,20 +712,7 @@ impl SessionStore {
                 },
             )
             .optional()
-            .map_err(err)?;
-        let Some(mut session) = session else {
-            return Ok(None);
-        };
-        // Same guard as the session row: a purge cannot land in between.
-        session.updates = stored_updates(&conn, id, 0, u64::MAX)
-            .map_err(err)?
-            .into_iter()
-            .map(|(at, update)| TranscriptUpdate {
-                at,
-                update: crate::acp::normalize_tool_update(update),
-            })
-            .collect();
-        Ok(Some(session))
+            .map_err(|e| RigError::new(format!("cannot read transcript {id}: {e}")))
     }
 
     /// Whether `id` is a tombstone ([`Self::tombstone`]): deleted, its
@@ -713,10 +812,27 @@ impl SessionStore {
         session_id: &str,
         after: u64,
         until: u64,
-    ) -> Result<Vec<serde_json::Value>, RigError> {
-        let updates = stored_updates(&self.lock(), session_id, after, until)
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        Ok(updates.into_iter().map(|(_, update)| update).collect())
+    ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
+        let (mut all, mut last, mut skip) = (Vec::new(), 0, after);
+        let mut left = until.saturating_sub(after);
+        while left > 0 {
+            let page = left.min(UPDATES_PAGE as u64);
+            // Every write waits for the connection, so it is free between two
+            // pages and while one is decoded.
+            let rows = stored_updates(&self.lock(), session_id, last, skip, page)
+                .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+            let Some((row, ..)) = rows.last() else {
+                break;
+            };
+            (last, skip) = (*row, 0);
+            left -= page;
+            let end = rows.len() < UPDATES_PAGE;
+            all.extend(decoded(rows));
+            if end {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     /// Keep what `session_id` last reported about its tokens, replacing the
@@ -784,8 +900,7 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        stored_updates(&self.lock(), session_id, 0, u64::MAX)
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
+        self.session_updates_between(session_id, 0, u64::MAX)
     }
 
     /// One session's transcript rows as stored (`at`, raw JSON), for an
@@ -795,24 +910,11 @@ impl SessionStore {
         session_id: &str,
         mut visit: impl FnMut(&str, &str) -> Result<(), RigError>,
     ) -> Result<(), RigError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
-            )
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        let mut rows = stmt
-            .query(params![session_id])
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?
-        {
-            let at: String = row.get(0).map_err(|e| RigError::new(e.to_string()))?;
-            let json: String = row.get(1).map_err(|e| RigError::new(e.to_string()))?;
-            visit(&at, &json)?;
-        }
-        Ok(())
+        self.each_row(
+            "SELECT rowid, at, update_json FROM session_updates",
+            session_id,
+            |row| visit(&row[0], &row[1]),
+        )
     }
 
     /// One session's log rows as stored (`at`, `stream`, raw JSON).
@@ -821,53 +923,95 @@ impl SessionStore {
         session_id: &str,
         mut visit: impl FnMut(&str, &str, &str) -> Result<(), RigError>,
     ) -> Result<(), RigError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare("SELECT at, stream, frame_json FROM session_logs WHERE session_id = ?1 ORDER BY rowid")
-            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
-        let mut rows = stmt
-            .query(params![session_id])
-            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?
-        {
-            let at: String = row.get(0).map_err(|e| RigError::new(e.to_string()))?;
-            let stream: String = row.get(1).map_err(|e| RigError::new(e.to_string()))?;
-            let json: String = row.get(2).map_err(|e| RigError::new(e.to_string()))?;
-            visit(&at, &stream, &json)?;
-        }
-        Ok(())
+        self.each_row(
+            "SELECT rowid, at, stream, frame_json FROM session_logs",
+            session_id,
+            |row| visit(&row[0], &row[1], &row[2]),
+        )
     }
 
-    /// Insert an imported session's transcript and log rows in one
-    /// transaction.
+    /// Visit the session's rows of `select` (a rowid, then text) in append
+    /// order, with the connection free while they are visited: an export
+    /// compresses them there.
+    fn each_row(
+        &self,
+        select: &str,
+        session_id: &str,
+        mut visit: impl FnMut(&[String]) -> Result<(), RigError>,
+    ) -> Result<(), RigError> {
+        let sql = format!(
+            "{select} WHERE session_id = ?1 AND rowid > ?2 ORDER BY rowid LIMIT {ROWS_AT_A_TIME}"
+        );
+        let mut last = 0;
+        loop {
+            let rows: Vec<(i64, Vec<String>)> = self
+                .lock()
+                .prepare_cached(&sql)
+                .and_then(|mut stmt| {
+                    let columns = stmt.column_count();
+                    let row = |row: &rusqlite::Row<'_>| {
+                        let text = (1..columns).map(|i| row.get(i)).collect::<Result<_, _>>()?;
+                        Ok((row.get(0)?, text))
+                    };
+                    stmt.query_map(params![session_id, last], row)?.collect()
+                })
+                .map_err(|e| RigError::new(format!("cannot read the rows of {session_id}: {e}")))?;
+            for (_, row) in &rows {
+                visit(row)?;
+            }
+            match rows.last() {
+                Some((rowid, _)) if rows.len() == ROWS_AT_A_TIME => last = *rowid,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// Insert an imported session's transcript and log rows, all or none. The
+    /// session has no row of its own yet, so nobody reads them meanwhile.
     pub fn import_session_rows(
         &self,
         session_id: &str,
         updates: &[(String, String)],
         logs: &[(String, String, String)],
     ) -> Result<(), RigError> {
-        let mut conn = self.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
-        for (at, json) in updates {
-            tx.execute(
-                "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
-                params![session_id, at, json],
-            )
-            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
+        let insert = || -> rusqlite::Result<()> {
+            let mut breaks = Breaks::default();
+            for rows in updates.chunks(ROWS_AT_A_TIME) {
+                let mut conn = self.lock();
+                let tx = conn.transaction()?;
+                for (at, json) in rows {
+                    tx.execute(
+                        "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
+                        params![session_id, at, json],
+                    )?;
+                }
+                tx.commit()?;
+                drop(conn);
+                breaks.take(self);
+            }
+            for rows in logs.chunks(ROWS_AT_A_TIME) {
+                let mut conn = self.lock();
+                let tx = conn.transaction()?;
+                for (at, stream, json) in rows {
+                    tx.execute(
+                        "INSERT INTO session_logs (session_id, at, stream, frame_json) VALUES (?1, ?2, ?3, ?4)",
+                        params![session_id, at, stream, json],
+                    )?;
+                }
+                tx.commit()?;
+                drop(conn);
+                breaks.take(self);
+            }
+            Ok(())
+        };
+        if let Err(e) = insert() {
+            for table in ["session_updates", "session_logs"] {
+                let _ = self.delete_rows(table, session_id);
+            }
+            return Err(RigError::new(format!(
+                "cannot import the transcript and logs: {e}"
+            )));
         }
-        for (at, stream, json) in logs {
-            tx.execute(
-                "INSERT INTO session_logs (session_id, at, stream, frame_json) VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, at, stream, json],
-            )
-            .map_err(|e| RigError::new(format!("cannot import the logs: {e}")))?;
-        }
-        tx.commit()
-            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
         self.recount(session_id);
         Ok(())
     }
@@ -957,6 +1101,40 @@ impl SessionStore {
     }
 }
 
+/// The write-ahead log's length from which [`SessionStore::checkpoint_beside`]
+/// moves it into the database, and what SQLite cuts it to afterwards. The write
+/// that starts the log over still waits for one fsync, so it is not small.
+const LOG_BYTES: u64 = 16 << 20;
+
+/// Move what the log holds into the database, as far as readers allow. A failed
+/// one is made up for by the next, or by a writer.
+fn checkpoint(conn: &Connection) {
+    let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+}
+
+/// A connection to `rigdb.sqlite`.
+///
+/// `synchronous = NORMAL` is the documented pairing for WAL: a commit no longer
+/// waits for an fsync of the WAL, and the database stays consistent (a power
+/// loss can only drop the last commits). Under the default FULL every log-frame
+/// INSERT fsynced while holding the one connection mutex, so a busy disk parked
+/// every caller behind it.
+///
+/// A checkpoint still fsyncs, twice, and SQLite makes it part of the write that
+/// finds the log long. [`SessionStore::checkpoint_beside`] is there first, so
+/// `wal_autocheckpoint` (in pages, 64 MB) only bounds the log when writes never
+/// pause.
+fn connect(path: &Path) -> Result<Connection, RigError> {
+    let conn = Connection::open(path)
+        .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;
+         PRAGMA wal_autocheckpoint = 16384; PRAGMA journal_size_limit = {LOG_BYTES};"
+    ))
+    .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+    Ok(conn)
+}
+
 /// Whether a write failed because another session has the name.
 fn name_is_taken(error: &rusqlite::Error) -> bool {
     matches!(
@@ -984,6 +1162,9 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
 
     fn store() -> (tempfile::TempDir, SessionStore) {
@@ -1014,7 +1195,7 @@ mod tests {
         assert_eq!(store.count_session_updates("nobody").unwrap(), 0);
         let between = |after, until| {
             let updates = store.session_updates_between("a", after, until).unwrap();
-            let numbers = updates.iter().map(|update| update.as_u64().unwrap());
+            let numbers = updates.iter().map(|update| update.1.as_u64().unwrap());
             numbers.collect::<Vec<_>>()
         };
         assert_eq!(between(0, 5), [1, 2, 3, 4, 5]);
@@ -1022,6 +1203,36 @@ mod tests {
         assert_eq!(between(3, u64::MAX), [4, 5]);
         assert!(between(5, 5).is_empty());
         assert!(between(u64::MAX, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn a_long_transcript_is_read_in_pages() {
+        let (_dir, store) = store();
+        let all = 2 * UPDATES_PAGE as u64 + 1;
+        let rows = |from: u64, to: u64| -> Vec<(String, String)> {
+            (from..=to).map(|n| ("t".into(), n.to_string())).collect()
+        };
+        // Another session's rows lie in between.
+        store.import_session_rows("a", &rows(1, 700), &[]).unwrap();
+        store.import_session_rows("b", &rows(1, 700), &[]).unwrap();
+        store
+            .import_session_rows("a", &rows(701, all), &[])
+            .unwrap();
+        let page = UPDATES_PAGE as u64;
+        for (after, until) in [
+            (0, u64::MAX),
+            (0, page),
+            (0, page + 1),
+            (1, 2 * page + 1),
+            (page - 1, page),
+            (699, all),
+            (all, u64::MAX),
+        ] {
+            let read = store.session_updates_between("a", after, until).unwrap();
+            let read: Vec<u64> = read.iter().map(|row| row.1.as_u64().unwrap()).collect();
+            let want: Vec<u64> = (after + 1..=until.min(all)).collect();
+            assert_eq!(read, want, "{after}..{until}");
+        }
     }
 
     /// Whoever writes a record may have read it before the home got its token.
@@ -1562,6 +1773,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_taken_whatever_its_session_does_until_it_is_deleted() {
+        let (_dir, store) = store();
+        for (id, status) in [
+            ("running", SessionStatus::Running),
+            ("failed", SessionStatus::Failed),
+            ("recycled", SessionStatus::Recycled),
+            ("deleted", SessionStatus::Idle),
+        ] {
+            let mut record = named(id, id);
+            record.status = status;
+            store.upsert(&record).unwrap();
+        }
+        store
+            .upsert(&SessionRecord {
+                id: "unnamed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .tombstone("deleted", "2026-12-10T09:00:00.000Z")
+            .unwrap();
+        let taken = ["running", "failed", "recycled"].map(str::to_string);
+        assert_eq!(store.names().unwrap(), taken.into());
+    }
+
+    #[test]
     fn a_name_taken_between_check_and_write_already_exists() {
         // Clients that agree on a name look for "already exists" to find out
         // that another one was first.
@@ -1591,6 +1828,150 @@ mod tests {
         assert_eq!(status, "stopped");
         // And it did not take the name back.
         store.upsert(&named("id-2", "review-mr-42")).unwrap();
+    }
+
+    type AtABreak = Box<dyn Fn(&SessionStore)>;
+
+    thread_local! {
+        /// What a test does at each break of a long write on its own thread.
+        static AT_A_BREAK: RefCell<Option<AtABreak>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn at_a_break(store: &SessionStore) {
+        AT_A_BREAK.with_borrow(|run| {
+            if let Some(run) = run {
+                run(store);
+            }
+        });
+    }
+
+    #[test]
+    fn a_long_session_goes_in_parts_and_no_reader_finds_half_of_it() {
+        let (_dir, store) = store();
+        let rows = 40 * ROWS_AT_A_TIME;
+        let update = |i: usize| ("t".to_string(), chunk(&i.to_string()).to_string());
+        let updates: Vec<_> = (0..rows).map(update).collect();
+        for id in ["deleted", "purged", "stays"] {
+            store.upsert(&named(id, id)).unwrap();
+            store.import_session_rows(id, &updates, &[]).unwrap();
+        }
+        store
+            .tombstone("purged", "2026-12-10T09:00:00.000Z")
+            .unwrap();
+        for id in ["deleted", "purged"] {
+            // Without the session's own row nothing would find the rest again.
+            let left = move |store: &SessionStore| -> usize {
+                let sql = "SELECT COUNT(*), EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
+                           FROM session_updates WHERE session_id = ?1";
+                let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+                let (left, known) = store.lock().query_row(sql, params![id], read).unwrap();
+                assert!(
+                    known || left == 0,
+                    "{id}: {left} rows of a session that is gone"
+                );
+                left
+            };
+            let reads = Rc::new(RefCell::new(Vec::new()));
+            let seen = reads.clone();
+            let read = move |store: &SessionStore| {
+                // Whoever waits for the connection gets it here.
+                assert!(store.conn.try_lock().is_ok(), "{id}: not free");
+                assert!(store.transcript(id).unwrap().is_none());
+                seen.borrow_mut().push(left(store));
+            };
+            AT_A_BREAK.set(Some(Box::new(read)));
+            match id {
+                "deleted" => assert!(store.delete(id).unwrap()),
+                _ => assert_eq!(store.purge_tombstones("2027").unwrap(), 1),
+            }
+            AT_A_BREAK.set(None);
+            let after_each: Vec<_> = (0..40).rev().map(|n| n * ROWS_AT_A_TIME).collect();
+            assert_eq!(*reads.borrow(), after_each, "{id}");
+            assert_eq!(left(&store), 0);
+        }
+        assert_eq!(store.session_updates("stays").unwrap().len(), rows);
+    }
+
+    /// A long write moves its log into the database between its parts. Left to
+    /// the writer that finds 64 MB in it, everybody waits for that.
+    #[test]
+    fn a_long_import_moves_its_log_into_the_database() {
+        let (dir, store) = store();
+        let rows = vec![("t".to_string(), "x".repeat(4000)); 8_000];
+        store.import_session_rows("a", &rows, &[]).unwrap();
+        let database = std::fs::metadata(dir.path().join("rigdb.sqlite")).unwrap();
+        // Two checkpoints of about 16 MB; this log is too short for a writer's.
+        assert!(database.len() > 24 << 20, "{}", database.len());
+    }
+
+    #[test]
+    fn every_row_of_an_export_comes_once_and_in_order_whatever_the_page_size() {
+        let (_dir, store) = store();
+        for rows in [
+            0,
+            1,
+            ROWS_AT_A_TIME - 1,
+            ROWS_AT_A_TIME,
+            ROWS_AT_A_TIME + 1,
+            250,
+        ] {
+            let id = format!("s{rows}");
+            let updates: Vec<_> = (0..rows)
+                .map(|i| (i.to_string(), format!("u{i}")))
+                .collect();
+            let logs: Vec<_> = (0..rows)
+                .map(|i| (i.to_string(), "process".to_string(), format!("l{i}")))
+                .collect();
+            store.import_session_rows(&id, &updates, &logs).unwrap();
+            let (mut read, mut read_logs) = (Vec::new(), Vec::new());
+            let row = |at: &str, json: &str| {
+                // The connection is free: another session writes.
+                store
+                    .append_session_update("other", at, &chunk(json))
+                    .unwrap();
+                read.push((at.to_string(), json.to_string()));
+                Ok(())
+            };
+            store.each_session_update_row(&id, row).unwrap();
+            let log = |at: &str, stream: &str, json: &str| {
+                read_logs.push((at.to_string(), stream.to_string(), json.to_string()));
+                Ok(())
+            };
+            store.each_session_log_row(&id, log).unwrap();
+            assert!(read == updates && read_logs == logs, "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn an_import_that_fails_leaves_no_rows() {
+        let (_dir, store) = store();
+        let sql = "CREATE TRIGGER full BEFORE INSERT ON session_logs
+                   BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        store.lock().execute_batch(sql).unwrap();
+        let updates = vec![("t".to_string(), "{}".to_string()); 250];
+        let logs = [("t".to_string(), "process".to_string(), "{}".to_string())];
+        let error = store.import_session_rows("s", &updates, &logs).unwrap_err();
+        assert!(error.message.contains("disk full"), "{}", error.message);
+        assert!(store.session_updates("s").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_delete_that_was_cut_short_is_finished_by_the_next_pass() {
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "review-mr-42")).unwrap();
+        store
+            .append_session_update("id-1", "t", &chunk("a"))
+            .unwrap();
+        // The state `delete` leaves when the runtime stops after its first step.
+        let sql = "UPDATE sessions SET deleted_at = '9999', name = NULL, status = 'purging'";
+        store.lock().execute(sql, []).unwrap();
+        assert!(store.transcript("id-1").unwrap().is_none());
+        assert!(store.get("id-1").unwrap().is_none());
+        store.upsert(&named("id-2", "review-mr-42")).unwrap();
+        assert_eq!(store.purge_tombstones("2026").unwrap(), 1);
+        assert!(store.session_updates("id-1").unwrap().is_empty());
+        assert!(!store.is_tombstone("id-1").unwrap());
+        assert!(store.get("id-2").unwrap().is_some());
     }
 
     #[test]
@@ -1672,5 +2053,30 @@ mod tests {
         assert_eq!(held, ["h1", "h2"].map(String::from).into());
         set("'{'");
         assert!(store.held_home_tokens().is_err());
+    }
+
+    /// The log goes into the database while the store's connection is taken, and
+    /// the next write starts it over: SQLite's own checkpoint has nothing to do.
+    #[test]
+    fn a_checkpoint_beside_the_store_empties_its_log() {
+        let (dir, store) = store();
+        let log = dir.path().join("rigdb.sqlite-wal");
+        let database = dir.path().join("rigdb.sqlite");
+        let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+        let text = serde_json::json!("x".repeat(4000));
+        let add = || store.append_session_update("a", "t", &text).unwrap();
+        let rows = 2_500;
+        (0..rows).for_each(|_| assert!(add() > 0));
+        assert!(size(&log) > LOG_BYTES);
+        assert!(size(&database) < rows * 4000, "a writer did it");
+        let beside = connect(&database).unwrap();
+        {
+            let _taken = store.lock();
+            checkpoint(&beside);
+        }
+        assert!(size(&database) > rows * 4000, "the rows are not in it");
+        add();
+        assert!(size(&log) <= LOG_BYTES, "the log did not start over");
+        assert_eq!(store.session_updates("a").unwrap().len() as u64, rows + 1);
     }
 }

@@ -48,11 +48,11 @@ picks the runtime (a saved name, `local`, a hostname, `@[https://…]`, `@[me@bo
   `rig-cli/src/sync/` (`RunSync`): one `autobahn sync --mode two-way-conflict <cwd>
   rig-<id>:<host workdir>` before the first turn, before each chat turn, and when the run ends,
   through the same `acp-rsh` shim the editor proxy uses. It writes no Autobahn configuration;
-  `rig acp` keeps its `rig-<label>` group and `autobahn watch`. A session that keeps its files
-  elsewhere, or a missing `autobahn`, is one stderr line and the run carries on. Autobahn
-  installs its own executable as the remote agent, so a dynamically linked (nix-built) Autobahn
-  cannot start inside a session root that lacks its loader: use a static build until the root
-  carries one.
+  `rig acp` keeps its pair in step with `autobahn sync --watch` and writes none either. A
+  session that keeps its files elsewhere, or a missing `autobahn`, is one stderr line and the
+  run carries on. Autobahn installs its own executable as the remote agent, so a dynamically
+  linked (nix-built) Autobahn cannot start inside a session root that lacks its loader: use a
+  static build until the root carries one.
 - **`rig logs <session> [-f] [--process]`** reads `/logs/ws`: the backlog through the same
   renderer, then live frames with `-f`. `--json` prints the frames.
 - **`rig session prompt <session> [text…]`** resumes a resumable session and delivers one

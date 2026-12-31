@@ -14,7 +14,7 @@ When a change makes a statement here false, fix it in the same change.
 | [`acp.md`](./acp.md) | `rig acp`: the editor proxy, agents as models, load/list/pin, remote file sync |
 | [`images-and-registries.md`](./images-and-registries.md) | Image refs and addresses, S3 repos and cards, digests, image files, OCI registries, session overlays and forks, store integrity and GC, publish caching, `repo.slopkit.dev` |
 | [`layers.md`](./layers.md) | Layer composition: skills, models, harness modules (OpenCode, Codex), sandbox, files, hooks payloads, capabilities, secrets (runtime secret keys), secret guard, triggers |
-| [`runtime-deployment.md`](./runtime-deployment.md) | Backends, the runtime version contract, Firecracker/Kubernetes options, production deploy constraints |
+| [`runtime-deployment.md`](./runtime-deployment.md) | Backends, the runtime version contract, Firecracker/Kubernetes options, the memory allocator, production deploy constraints |
 
 Rig boxes are described in the
 [box spec](../superpowers/specs/2026-12-19-rig-box-design.md) ("As implemented" sections).

@@ -2,5 +2,5 @@
 # rust-toolchain.toml (which is what runtime-rs/ resolves); editing one without
 # the other fails scripts/check-rust-toolchain.sh.
 [toolchain]
-channel = "1.99.1"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]

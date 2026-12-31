@@ -39,6 +39,11 @@ Earlier fixes and their reasons:
   poll replaces.
 - **Errors** render as pages with a way back.
 - **Escape agent data** embedded in inline scripts.
+- **Only a trusted image brings scripts.** `chat_modules.rs` is the one gate for JavaScript
+  from an image: installed by a pull from `RIG_TRUSTED_REGISTRIES`, read from the store.
+- **`session-data.js` owns the session routes for a chat element.** It turns them and the
+  `_rig/*` updates into `setSession` calls, and pages elsewhere import it from
+  `/assets/session-data.js`. Change it together with a route it reads.
 - **Session files stay lazy.** The page never loads the file listing up front, since a large
   repo must not slow every session load. The endpoints (`GET /v1/sessions/:id/files`,
   `?root=1`, `GET /v1/sessions/:id/file?path=…`) cap the listing at `MAX_SESSION_PATHS` and a

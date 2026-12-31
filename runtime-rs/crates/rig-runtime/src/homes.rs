@@ -138,7 +138,7 @@ fn session_url(state: &AppState, session: &SessionRecord) -> Option<String> {
                 }
             }
         };
-        if let Err(err) = axum::serve(listener, app)
+        if let Err(err) = axum::serve(crate::no_delay(listener), app)
             .with_graceful_shutdown(gone)
             .await
         {

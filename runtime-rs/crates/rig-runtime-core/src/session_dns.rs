@@ -15,7 +15,10 @@
 //!   it (`postgresql.postgresql.svc.cluster.local.`);
 //! - an answer that holds a blocked address
 //!   ([`crate::session_net::is_blocked`]: private, loopback, link-local…)
-//!   for a name no allow rule names gets `NXDOMAIN` too.
+//!   for a name no allow rule names gets `NXDOMAIN` too, unless rules of the
+//!   session open each such address by itself (`192.168.8.100/32:tcp:443`):
+//!   the operator let the session go there, so it may learn that a name
+//!   points there.
 //!
 //! The firewall lets no DNS out of the namespace, so this is the only
 //! resolver a session reaches.
@@ -96,6 +99,10 @@ struct Policy {
 impl Policy {
     fn allowed(&self) -> HashMap<String, HashSet<IpAddr>> {
         crate::session_net::allowed_host_names(&self.session_id)
+    }
+
+    fn opened(&self) -> HashSet<IpAddr> {
+        crate::session_net::opened_addresses(&self.session_id)
     }
 }
 
@@ -246,14 +253,15 @@ fn forward_tcp(query: &[u8]) -> Option<Vec<u8>> {
 fn answer(query: &[u8], policy: &Policy, forward: fn(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     let question = parse_question(query)?;
     let allowed = policy.allowed();
-    decide(query, &question, &allowed, forward)
+    decide(query, &question, &allowed, &policy.opened(), forward)
 }
 
-/// [`answer`] with the allowed names given.
+/// [`answer`] with the allowed names and the addresses opened one by one.
 fn decide(
     query: &[u8],
     question: &Question,
     allowed: &HashMap<String, HashSet<IpAddr>>,
+    opened: &HashSet<IpAddr>,
     forward: impl Fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     const NXDOMAIN: u8 = 3;
@@ -275,7 +283,7 @@ fn decide(
         Some(addrs)
             if addrs
                 .iter()
-                .all(|addr| !crate::session_net::is_blocked(*addr)) =>
+                .all(|addr| opened.contains(addr) || !crate::session_net::is_blocked(*addr)) =>
         {
             Some(reply)
         }
@@ -429,6 +437,16 @@ mod tests {
     }
 
     fn run(name: &str, upstream: [u8; 4], allowed: &[(&str, [u8; 4])]) -> (Vec<u8>, bool) {
+        run_opened(name, upstream, allowed, &[])
+    }
+
+    fn run_opened(
+        name: &str,
+        upstream: [u8; 4],
+        allowed: &[(&str, [u8; 4])],
+        opened: &[[u8; 4]],
+    ) -> (Vec<u8>, bool) {
+        let opened = opened.iter().map(|addr| IpAddr::from(*addr)).collect();
         let q = query(name);
         let question = parse_question(&q).unwrap();
         let allowed: HashMap<String, HashSet<IpAddr>> = allowed
@@ -441,7 +459,7 @@ mod tests {
             })
             .collect();
         let asked = std::cell::Cell::new(false);
-        let reply = decide(&q, &question, &allowed, |q| {
+        let reply = decide(&q, &question, &allowed, &opened, |q| {
             asked.set(true);
             Some(reply_with(q, upstream))
         })
@@ -494,6 +512,19 @@ mod tests {
         assert!(answer_addresses(&reply).unwrap().is_empty());
         let (reply, _) = run("example.com", [93, 184, 215, 14], &[]);
         assert_eq!(rcode(&reply), 0);
+    }
+
+    #[test]
+    fn a_name_may_point_at_an_address_a_rule_opened() {
+        let omega = [192, 168, 8, 100];
+        let (reply, _) = run_opened("cache.example.net", omega, &[], &[omega]);
+        assert_eq!(rcode(&reply), 0);
+        assert_eq!(answer_addresses(&reply).unwrap(), vec![IpAddr::from(omega)]);
+        // Its neighbour stays unknown, and so does every internal name.
+        let (reply, _) = run_opened("nas.example.net", [192, 168, 8, 101], &[], &[omega]);
+        assert_eq!(rcode(&reply), 3);
+        let (reply, asked) = run_opened("cache.svc.cluster.local", omega, &[], &[omega]);
+        assert!(rcode(&reply) == 3 && !asked);
     }
 
     #[test]

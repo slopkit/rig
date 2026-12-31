@@ -96,7 +96,7 @@ impl TurnRegistry {
 /// turn ran).
 pub(super) fn transcript_notifications(
     session_id: &SessionId,
-    updates: &[AcpUpdate],
+    updates: &[Arc<AcpUpdate>],
 ) -> Vec<SessionNotification> {
     updates
         .iter()
@@ -118,19 +118,20 @@ pub(super) fn notification_for(
     Some(notification)
 }
 
-/// The sessions a connection follows, each with the way to wait for its relay
-/// and the generation of its git state ([`next_git_generation`]).
-pub(super) type LiveSessions = Arc<Mutex<HashMap<String, (RelayBarrier, u64)>>>;
+/// The sessions a connection loaded or prompted, each with the way to wait for
+/// its relay (`None` when it only prompted the session, and so does not follow
+/// it) and the generation of its git state ([`next_git_generation`]).
+pub(super) type LiveSessions = Arc<Mutex<HashMap<String, (Option<RelayBarrier>, u64)>>>;
 
-/// Make every read of the session's git state that still runs stale. `None`
-/// when the connection does not follow the session. A number is never used
-/// twice, so a session closed and loaded again takes nothing from before.
-fn next_git_generation(live: &LiveSessions, session_id: &str) -> Option<u64> {
+/// Make every read of the session's git state that still runs stale. A number
+/// is never used twice, so a session closed and loaded again takes nothing from
+/// before.
+fn next_git_generation(live: &LiveSessions, session_id: &str) -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let mut live = live.lock().expect("acp live sessions");
-    let (_, generation) = live.get_mut(session_id)?;
+    let (_, generation) = live.entry(session_id.to_string()).or_default();
     *generation = LAST.fetch_add(1, Ordering::Relaxed) + 1;
-    Some(*generation)
+    *generation
 }
 
 /// A relay forwards on its own task, so a turn's last updates could go out
@@ -367,13 +368,8 @@ pub(super) fn send_ext(cx: &ConnectionTo<Client>, method: &str, params: Value) {
     }
 }
 
-/// Push the session context / git status / file diff as `_rig/*` extension
-/// notifications so the chat's Context/Files/Git/Diff tabs update.
-fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
-    send_session_context(cx, session);
-    read_git_state(session, |method, params| send_ext(cx, method, params));
-}
-
+/// Push the session's context as an `_rig/session_context` notification, so the
+/// chat's Context and Files tabs update.
 pub(super) fn send_session_context(cx: &ConnectionTo<Client>, session: &SessionRecord) {
     let Some(payload) = crate::session_data::session_context_payload(session) else {
         return;
@@ -381,19 +377,18 @@ pub(super) fn send_session_context(cx: &ConnectionTo<Client>, session: &SessionR
     send_ext(cx, "_rig/session_context", payload);
 }
 
-/// Send the git status and file diff of a session this connection just loaded,
-/// off the dispatch loop: git takes far longer than the rest of a load. They
-/// are dropped when the client closed the session, loaded it again or saw a
-/// turn end in the meantime.
+/// Send the git status and file diff of a session this connection just loaded
+/// or ended a turn of, so the chat's Git and Diff tabs update. Git takes far
+/// longer than the rest of either, so it runs on its own and never holds up the
+/// answer. The state is dropped when the client closed the session, loaded it
+/// again or saw a later turn end in the meantime.
 pub(super) fn send_git_state_later(
     cx: &ConnectionTo<Client>,
     live_sessions: LiveSessions,
     session: SessionRecord,
 ) -> Result<(), agent_client_protocol::Error> {
     let session_id = session.id.clone();
-    let Some(generation) = next_git_generation(&live_sessions, &session_id) else {
-        return Ok(());
-    };
+    let generation = next_git_generation(&live_sessions, &session_id);
     let client = cx.clone();
     cx.spawn(async move {
         let frames = tokio::task::spawn_blocking(move || {
@@ -473,7 +468,7 @@ pub(super) async fn run_prompt_turn(
         .lock()
         .expect("acp live sessions")
         .get(&session_id)
-        .map(|(relay, _)| relay.clone());
+        .and_then(|(relay, _)| relay.clone());
     // Subscribe before the turn is admitted so no update is missed.
     let mut updates = bridge.subscribe(&session_id);
     // Drop any stale queued updates; this turn's arrive through the live
@@ -559,12 +554,12 @@ pub(super) async fn run_prompt_turn(
     // Keep the queued-update buffer from growing across a session's turns.
     let _ = bridge.drain_updates(&session_id);
 
-    if let Ok(Some(fresh)) = registry.get(&session_id) {
-        next_git_generation(&live_sessions, &session_id);
-        send_rig_notifications(&cx, &fresh);
+    let fresh = registry.get(&session_id).ok().flatten();
+    if let Some(fresh) = &fresh {
+        send_session_context(&cx, fresh);
     }
 
-    match outcome {
+    let answered = match outcome {
         Outcome::Done(result) if result.stop_reason == "error" => {
             responder.respond_with_result(Err(internal_error(result.output)))
         }
@@ -576,6 +571,11 @@ pub(super) async fn run_prompt_turn(
             .respond_with_result(Ok(
                 PromptResponse::new(StopReason::Cancelled).meta(turn_meta(&turn_id))
             )),
+    };
+    answered?;
+    match fresh {
+        Some(fresh) => send_git_state_later(&cx, live_sessions, fresh),
+        None => Ok(()),
     }
 }
 

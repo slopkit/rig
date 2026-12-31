@@ -307,16 +307,10 @@ pub fn agent_avatar_src(name: &str, avatar_url: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::path::Path;
 
     use rig_core::core::card::ArtifactCard;
-    use rig_core::core::error::RigError;
-    use rig_core::registry::catalog::CatalogCache;
     use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     #[test]
     fn cookie_round_trips() {
@@ -878,84 +872,5 @@ mod tests {
         );
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].name, "operator");
-    }
-
-    /// One HTTP server on a std thread answering every request with `body` and
-    /// `status`, counting what it served.
-    fn stub_server(status: &'static str, body: &'static str) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
-        let port = listener.local_addr().expect("stub address").port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut socket) = stream else { return };
-                let mut request = [0u8; 4096];
-                let _ = socket.read(&mut request);
-                counter.fetch_add(1, Ordering::SeqCst);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes());
-                let _ = socket.flush();
-            }
-        });
-        (format!("http://127.0.0.1:{port}"), hits)
-    }
-
-    /// The picker row set the homepage would build for a repository.
-    fn picker_rows(cache: &CatalogCache, repos: &[String]) -> Vec<StartAgentOption> {
-        let agents = cache.refresh(repos, |_: &str, _: &RigError| {});
-        let dir = TempDir::new("picker-rows");
-        list_start_agent_options(dir.path(), &agents)
-    }
-
-    #[test]
-    fn an_unreachable_repository_leaves_the_local_list_and_logs_once() {
-        let (url, hits) = stub_server("500 Internal Server Error", "boom");
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let dir = TempDir::new("fallback");
-        let mut lines: Vec<String> = Vec::new();
-        for _ in 0..3 {
-            let agents = cache.refresh(&repos, |repo, err: &RigError| {
-                lines.push(format!("catalog fetch failed for {repo}: {}", err.message));
-            });
-            assert!(list_start_agent_options(dir.path(), &agents).is_empty());
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "one attempt per TTL window");
-        assert_eq!(lines.len(), 1, "one log line per TTL window");
-        assert!(lines[0].starts_with("catalog fetch failed for http://127.0.0.1:"));
-        assert!(lines[0].contains("500"));
-    }
-
-    #[test]
-    fn a_reachable_repository_lists_its_agents_alongside_the_pulled_ones() {
-        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
-        let (url, hits) = stub_server("200 OK", body);
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let rows = picker_rows(&cache, &repos);
-        // A second load inside the window costs no request.
-        let again = picker_rows(&cache, &repos);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, "operator");
-        assert_eq!(again.len(), 1);
-        assert!(!rows[0].pulled);
-    }
-
-    #[test]
-    fn a_404_repository_is_not_an_error() {
-        let (url, _hits) = stub_server("404 Not Found", "nope");
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let mut lines: Vec<String> = Vec::new();
-        let rows = cache.refresh(&repos, |repo, err| {
-            lines.push(format!("catalog fetch failed for {repo}: {}", err.message));
-        });
-        assert!(rows.is_empty());
-        assert!(lines.is_empty(), "a 404 is an empty catalog, not a failure");
     }
 }

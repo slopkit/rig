@@ -680,10 +680,10 @@ mod tests {
             false
         )
         .is_ok());
-        // What deploy.nix sets for production.
-        let production =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../deploy.nix"))
-                .unwrap();
+        // What deploy.nix sets for production. Cargo runs tests in the crate's
+        // directory. `env!("CARGO_MANIFEST_DIR")` would compile the checkout's
+        // path in, and mbx would share these tests with no other checkout.
+        let production = std::fs::read_to_string("../../../deploy.nix").unwrap();
         let entries: Vec<&str> = production
             .lines()
             .map(str::trim)

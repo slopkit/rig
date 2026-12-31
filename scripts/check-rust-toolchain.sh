@@ -20,7 +20,7 @@ cd "$root"
 # The revs every file below has to carry. rust-overlay publishes one manifest
 # per release, so the rev must be cut after the pinned release ships; bumping
 # the release means bumping this rev in every file at once.
-overlay_rev="67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56" # 2026-11-15
+overlay_rev="a1f0647af3cee99ebb5588c72b326ec46437bd9f" # 2026-12-31
 nixpkgs_rev="d2f67949798825fe853f7c5d0492b8bf016d3f88" # 2026-08-29
 
 overlay_ref="github:oxalica/rust-overlay/$overlay_rev"
@@ -45,6 +45,7 @@ places=(
 flake_files=(
   scripts/lib/rust-toolchain.sh
   scripts/measure-rust-toolchains.sh
+  nix/rust-platform.nix
 )
 
 status=0
@@ -63,8 +64,8 @@ for place in "${places[@]}"; do
     status=1
   fi
 
-  # Both spellings name the same release: `channel = "1.99.1"` in a toolchain
-  # file and `rust-bin.stable."1.99.1"` in Nix.
+  # Both spellings name the same release: `channel = "1.101.0"` in a toolchain
+  # file and `rust-bin.stable."1.101.0"` in Nix.
   versions=()
   while IFS= read -r version; do
     [[ -n "$version" ]] && versions+=("$version")

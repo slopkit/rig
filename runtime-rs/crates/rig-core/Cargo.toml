@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 rig-nix = { path = "../rig-nix" }
-slopkit-analytics = { git = "https://gitlab.techtailors.net/slopkit/analytics.git", rev = "bc9201af5b1c893bb1513f9d08cc066f339bb0fb" }
+slopkit-analytics = { git = "https://gitlab.techtailors.net/slopkit/analytics-rs.git", tag = "v0.3.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
@@ -45,6 +45,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # use only the dotenv/env providers.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 secretspec = { version = "0.21", default-features = false, features = ["keyring"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 secretspec = { version = "0.21", default-features = false }

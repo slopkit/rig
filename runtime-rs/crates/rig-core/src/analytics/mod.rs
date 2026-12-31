@@ -10,3 +10,5 @@ pub mod event;
 pub mod install_id;
 pub mod lifecycle;
 pub mod sanitize;
+#[cfg(target_os = "linux")]
+pub mod sender;

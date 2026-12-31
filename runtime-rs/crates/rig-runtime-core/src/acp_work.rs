@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::lines::next_line;
 use crate::log::runtime_log;
@@ -164,6 +165,9 @@ fn flatten_select_options(options: Option<&Value>, out: &mut Vec<HarnessModel>) 
     }
 }
 
+/// The harness sent nothing for as long as it may.
+struct Silent;
+
 struct UpdateSlot {
     updates: Vec<Value>,
     on_update: Option<UpdateCallback>,
@@ -188,6 +192,8 @@ struct Inner {
     /// What the harness said it offers, refreshed by its
     /// `config_option_update` notifications.
     models: Mutex<Option<HarnessModels>>,
+    /// When the harness last sent anything.
+    heard: Mutex<Instant>,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
@@ -352,11 +358,15 @@ impl AcpWorkClient {
     }
 
     /// Send a prompt and collect updates until the agent ends the turn.
+    ///
+    /// `idle_ms` is how long the harness may stay silent before the turn is
+    /// cancelled. A turn that keeps sending has no limit here: whoever started
+    /// it cancels it.
     pub async fn prompt(
         &self,
         message: &str,
         on_update: Option<UpdateCallback>,
-        timeout_ms: Option<u64>,
+        idle_ms: Option<u64>,
     ) -> AcpWorkResult {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         // `streamed_updates` may only be true if a callback actually consumes
@@ -369,6 +379,7 @@ impl AcpWorkClient {
         });
         let rx = self.expect_reply(id);
         let session_id = self.session_id();
+        *self.inner.heard.lock().expect("acp heard") = Instant::now();
         self.write_line(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -377,30 +388,34 @@ impl AcpWorkClient {
         }))
         .await;
 
-        let response = match timeout_ms {
+        let response = match idle_ms {
             None => rx.await.ok(),
-            Some(timeout_ms) => {
-                match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-                    Ok(Ok(value)) => Some(value),
-                    Ok(Err(_)) => None,
-                    Err(_) => {
-                        let permissions: Vec<u64> = self
-                            .inner
-                            .permission_ids
-                            .lock()
-                            .expect("acp permissions")
-                            .iter()
-                            .copied()
-                            .collect();
-                        for permission_id in permissions {
-                            self.write_line(&json!({"jsonrpc": "2.0", "id": permission_id, "result": {"outcome": {"outcome": "cancelled"}}})).await;
-                        }
-                        self.write_line(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})).await;
-                        let updates = self.take_updates();
-                        return AcpWorkResult::failed("acp work timeout", updates, streamed);
+            Some(idle_ms) => match self.reply_unless_silent(rx, idle_ms).await {
+                Ok(value) => value,
+                Err(Silent) => {
+                    let permissions: Vec<u64> = self
+                        .inner
+                        .permission_ids
+                        .lock()
+                        .expect("acp permissions")
+                        .iter()
+                        .copied()
+                        .collect();
+                    for permission_id in permissions {
+                        self.write_line(&json!({"jsonrpc": "2.0", "id": permission_id, "result": {"outcome": {"outcome": "cancelled"}}})).await;
                     }
+                    self.write_line(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})).await;
+                    let updates = self.take_updates();
+                    return AcpWorkResult::failed(
+                        format!(
+                            "the harness stalled: no message for {idle_ms}ms after {} update(s)",
+                            updates.len()
+                        ),
+                        updates,
+                        streamed,
+                    );
                 }
-            }
+            },
         };
 
         let mut updates = self.take_updates();
@@ -444,6 +459,25 @@ impl AcpWorkClient {
         }
     }
 
+    /// The reply to a prompt, `None` when the harness is gone, or [`Silent`]
+    /// once it has sent nothing at all for `idle_ms`.
+    async fn reply_unless_silent(
+        &self,
+        mut rx: oneshot::Receiver<Value>,
+        idle_ms: u64,
+    ) -> Result<Option<Value>, Silent> {
+        let idle = Duration::from_millis(idle_ms);
+        loop {
+            let deadline = *self.inner.heard.lock().expect("acp heard") + idle;
+            if let Ok(reply) = tokio::time::timeout_at(deadline, &mut rx).await {
+                return Ok(reply.ok());
+            }
+            if *self.inner.heard.lock().expect("acp heard") + idle <= Instant::now() {
+                return Err(Silent);
+            }
+        }
+    }
+
     fn take_updates(&self) -> Vec<Value> {
         self.inner
             .updates
@@ -481,6 +515,7 @@ pub async fn connect_acp_work(
         permission_ids: Mutex::new(HashSet::new()),
         session_id: Mutex::new(String::new()),
         models: Mutex::new(None),
+        heard: Mutex::new(Instant::now()),
         next_id: AtomicU64::new(1),
         closed: AtomicBool::new(false),
     });
@@ -578,6 +613,7 @@ fn spawn_reader(inner: Arc<Inner>, stdout: ChildStdout) {
     tokio::spawn(async move {
         let mut stdout = BufReader::new(stdout);
         while let Ok(Some(line)) = next_line(&mut stdout, MAX_MESSAGE_BYTES).await {
+            *inner.heard.lock().expect("acp heard") = Instant::now();
             if line.cut {
                 runtime_log(format!(
                     "a harness sent a message over {MAX_MESSAGE_BYTES} bytes; dropped it"
@@ -1090,6 +1126,40 @@ done
 
         let silent = client.prompt("no-usage", None, Some(5_000)).await;
         assert!(silent.updates.is_empty(), "{:?}", silent.updates);
+        client.close();
+    }
+
+    /// Works for about 1.5 s on a prompt and sends something every 0.3 s. A
+    /// prompt with `hang` gets one update and then nothing.
+    const AGENT_THAT_TAKES_ITS_TIME: &str = r#"
+update() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fresh","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$1"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+    *hang*) update a ;;
+    *'"method":"session/prompt"'*)
+      for part in a b c d e; do update "$part"; sleep 0.3; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn a_turn_ends_for_silence_and_not_for_its_length() {
+        let (client, _child) = connect(AGENT_THAT_TAKES_ITS_TIME, None).await;
+        let started = Instant::now();
+        let long = client.prompt("work", None, Some(1_000)).await;
+        assert_eq!((long.code, long.output.as_str()), (0, "abcde"));
+        assert!(started.elapsed() > Duration::from_millis(1_000));
+
+        let hung = client.prompt("hang", None, Some(1_000)).await;
+        assert_eq!((hung.code, hung.stop_reason.as_str()), (1, "error"));
+        assert_eq!(
+            hung.output,
+            "the harness stalled: no message for 1000ms after 1 update(s)"
+        );
         client.close();
     }
 

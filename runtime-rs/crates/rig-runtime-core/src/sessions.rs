@@ -315,12 +315,7 @@ impl SessionRegistry {
     }
 
     pub(crate) fn take_names(&self) -> Result<HashSet<String>, RigError> {
-        Ok(self
-            .db
-            .list()?
-            .into_iter()
-            .filter_map(|record| record.name)
-            .collect())
+        self.db.names()
     }
 
     pub(crate) fn lock_for(&self, session_id: &str) -> Arc<AsyncMutex<()>> {

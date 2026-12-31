@@ -37,7 +37,7 @@ use crate::registry::card_build::{
     website_url, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::render_artifact_card;
-use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
+use crate::registry::catalog::{agent_infos, layer_infos, AgentInfo, LayerInfo};
 use crate::registry::catalog_store::CatalogStore;
 use crate::registry::layer_source::{copy_dir_all, LayerSource};
 use crate::registry::pull::{
@@ -1251,7 +1251,12 @@ pub fn plan_publish_all(
     tags: &[String],
     system: Option<NixSystem>,
 ) -> Result<PublishPlan, RigError> {
-    let selection = bulk_publish_selection(&list_layers(root)?, &list_agents(root)?);
+    // The whole catalog, which `publish_images` reads next: evaluated once.
+    let catalog = eval_catalog(root)?;
+    let selection = bulk_publish_selection(
+        &layer_infos(root, catalog.layers),
+        &agent_infos(root, catalog.agents),
+    );
     for skipped in &selection.skipped {
         log(&format!(
             "skip {} {}: {}",

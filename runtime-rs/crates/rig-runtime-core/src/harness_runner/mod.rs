@@ -414,15 +414,15 @@ fn env_ms(name: &str, default: u64) -> u64 {
 }
 
 /// `RIG_SERVICE_WORK_TIMEOUT_MS` — how long a work POST may take to answer with
-/// response headers, and how long one ACP prompt may run before it is
-/// cancelled. Default 10 minutes. It is not a deadline over a streamed body:
-/// see [`WorkTimeouts`].
+/// response headers. Default 10 minutes. It is not a deadline over a streamed
+/// body: see [`WorkTimeouts`].
 pub fn service_work_timeout_ms() -> u64 {
     env_ms("RIG_SERVICE_WORK_TIMEOUT_MS", 10 * 60_000)
 }
 
 /// `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` — how long a streamed work turn may stay
-/// silent between frames before it fails. Default 60 minutes.
+/// silent between frames, or an ACP harness between messages, before the turn
+/// fails. Default 60 minutes.
 pub fn service_work_idle_timeout_ms() -> u64 {
     env_ms(
         "RIG_SERVICE_WORK_IDLE_TIMEOUT_MS",
@@ -675,7 +675,8 @@ async fn read_ndjson_work(
     let mut cursor: Option<Value> = None;
     let mut cost_usd: Option<f64> = None;
     let mut final_record = Value::Null;
-    let mut buffer = String::new();
+    // The start of a record whose newline has not arrived.
+    let mut unfinished: Vec<u8> = Vec::new();
     let mut chunks: u64 = 0;
     let mut stream = response.bytes_stream();
     loop {
@@ -715,10 +716,18 @@ async fn read_ndjson_work(
             Ok(Some(Ok(chunk))) => chunk,
         };
         chunks += 1;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        let mut lines: Vec<String> = buffer.split('\n').map(str::to_string).collect();
-        buffer = lines.pop().unwrap_or_default();
-        for line in lines {
+        // A record can span thousands of chunks (a screenshot in a tool's
+        // output), so only the new bytes are searched. It is decoded once it is
+        // whole: a chunk may end inside a character.
+        let Some(newline) = chunk.iter().rposition(|byte| *byte == b'\n') else {
+            unfinished.extend_from_slice(&chunk);
+            continue;
+        };
+        let (end, start) = chunk.split_at(newline + 1);
+        unfinished.extend_from_slice(end);
+        let records = std::mem::replace(&mut unfinished, start.to_vec());
+        for line in records.split(|byte| *byte == b'\n') {
+            let line = String::from_utf8_lossy(line);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -761,10 +770,8 @@ async fn read_ndjson_work(
             }
         }
     }
-    if !buffer.trim().is_empty() {
-        if let Ok(record) = serde_json::from_str::<Value>(buffer.trim()) {
-            final_record = record;
-        }
+    if let Ok(record) = serde_json::from_str::<Value>(String::from_utf8_lossy(&unfinished).trim()) {
+        final_record = record;
     }
     let streamed = !collected.is_empty() && on_update.is_some();
     let mut record = final_record;
@@ -937,7 +944,7 @@ pub async fn run_session_harness(
                     ));
                 };
                 let result = client
-                    .prompt(&prompt, on_update, Some(service_work_timeout_ms()))
+                    .prompt(&prompt, on_update, Some(service_work_idle_timeout_ms()))
                     .await;
                 return Ok(HarnessRunResult {
                     code: result.code,
@@ -1268,6 +1275,75 @@ mod tests {
             script(&mut socket);
         });
         port
+    }
+
+    /// Write `bytes` as chunks of `size`, wherever a record or a character ends.
+    fn write_chunks(socket: &mut std::net::TcpStream, bytes: &[u8], size: usize) {
+        use std::io::Write;
+        for chunk in bytes.chunks(size) {
+            let _ = socket.write_all(format!("{:x}\r\n", chunk.len()).as_bytes());
+            let _ = socket.write_all(chunk);
+            let _ = socket.write_all(b"\r\n");
+            let _ = socket.flush();
+        }
+    }
+
+    /// What a turn makes of a stream cut into chunks of `size`: the texts of
+    /// its updates and its output.
+    async fn read_in_chunks(stream: Vec<u8>, size: usize) -> (Vec<String>, String) {
+        let port = ndjson_stub(move |socket| {
+            use std::io::Write;
+            write_chunks(socket, &stream, size);
+            let _ = socket.write_all(b"0\r\n\r\n");
+        });
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let on_update: UpdateCallback = {
+            let seen = seen.clone();
+            Arc::new(move |update: &Value| {
+                let text = update["text"].as_str().unwrap_or("none");
+                seen.lock().unwrap().push(text.to_string());
+            })
+        };
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            Some(on_update),
+            WorkProgress::default(),
+            Some(WorkTimeouts {
+                start_ms: 5_000,
+                idle_ms: 5_000,
+            }),
+        )
+        .await;
+        let seen = seen.lock().unwrap().clone();
+        (seen, result.output)
+    }
+
+    #[tokio::test]
+    async fn records_come_out_whole_wherever_the_stream_is_cut() {
+        let texts = ["zażółć 🦀 gęślą", "", "second", "日本語"];
+        let mut stream = String::from("\n \r\n");
+        for text in texts {
+            stream.push_str(&format!("{}\r\n", json!({"update": {"text": text}})));
+        }
+        // The last record has no newline behind it.
+        stream.push_str(&json!({"ok": true, "output": "koń 🐎"}).to_string());
+        for size in [1, 2, 3, 5, 7, 64, stream.len()] {
+            let (seen, output) = read_in_chunks(stream.clone().into_bytes(), size).await;
+            assert_eq!(seen, texts, "chunks of {size}");
+            assert_eq!(output, "koń 🐎", "chunks of {size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_byte_or_record_costs_no_more_than_itself() {
+        let mut stream = b"{\"update\":{\"text\":\"a\xffb\"}}\nnot json\n".to_vec();
+        stream.extend(format!("{}\n{}\n", json!({"update": {"text": "c"}}), settlement()).bytes());
+        for size in [1, 4, stream.len()] {
+            let (seen, output) = read_in_chunks(stream.clone(), size).await;
+            assert_eq!(seen, ["a\u{fffd}b", "c"], "chunks of {size}");
+            assert_eq!(output, "settled", "chunks of {size}");
+        }
     }
 
     fn settlement() -> Value {

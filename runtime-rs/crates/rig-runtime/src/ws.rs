@@ -625,13 +625,22 @@ pub async fn tty_ws(
     ws.on_upgrade(move |socket| pty_loop(socket, argv, guest_workdir))
 }
 
+/// How much output waits for a client, in reads of [`PTY_READ`] bytes at most.
+/// When it is full the program waits, as it would for a slow terminal: a client
+/// on a slow link otherwise watches megabytes it interrupted long ago.
+const PTY_OUTPUT_READS: usize = 64;
+const PTY_READ: usize = 4096;
+
 /// A command running under a PTY: its output arrives on `output` until the
-/// terminal closes.
+/// terminal closes, and what is sent on `input` is typed into it.
+///
+/// Keep receiving `output` while `input` has no room: a program that waits for
+/// its output to be taken reads no input.
 pub(crate) struct PtyProcess {
     master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    pub(crate) input: tokio::sync::mpsc::Sender<Vec<u8>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
-    pub(crate) output: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    pub(crate) output: tokio::sync::mpsc::Receiver<Vec<u8>>,
     reader: tokio::task::JoinHandle<()>,
 }
 
@@ -675,15 +684,32 @@ impl PtyProcess {
         drop(command);
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pty.master.take_writer().map_err(|e| e.to_string())?;
-        let (tx, output) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let mut writer = pty.master.take_writer().map_err(|e| e.to_string())?;
+        // A thread of its own: a write waits for as long as the program reads
+        // nothing. It ends with the terminal or when `input` is dropped.
+        let (input, mut typed) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        std::thread::Builder::new()
+            .name("pty-input".into())
+            .spawn(move || {
+                while let Some(data) = typed.blocking_recv() {
+                    if writer
+                        .write_all(&data)
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let (tx, output) = tokio::sync::mpsc::channel::<Vec<u8>>(PTY_OUTPUT_READS);
         let reader = tokio::task::spawn_blocking(move || {
-            let mut buffer = [0u8; 4096];
+            let mut buffer = [0u8; PTY_READ];
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx.send(buffer[..n].to_vec()).is_err() {
+                        if tx.blocking_send(buffer[..n].to_vec()).is_err() {
                             break;
                         }
                     }
@@ -692,16 +718,11 @@ impl PtyProcess {
         });
         Ok(Self {
             master: pty.master,
-            writer,
+            input,
             child,
             output,
             reader,
         })
-    }
-
-    pub(crate) fn write(&mut self, data: &[u8]) {
-        let _ = self.writer.write_all(data);
-        let _ = self.writer.flush();
     }
 
     pub(crate) fn resize(&self, cols: u16, rows: u16) {
@@ -740,8 +761,15 @@ async fn pty_loop(socket: WebSocket, argv: Vec<String>, guest_workdir: String) {
     };
     let (mut sink, mut stream) = socket.split();
     let _ = sink.send(Message::Text(PTY_READY.into())).await;
+    // Input the program has no room for yet; nothing more is read until it has.
+    let mut typed: Option<Vec<u8>> = None;
     loop {
         tokio::select! {
+            room = pty.input.clone().reserve_owned(), if typed.is_some() => {
+                if let (Ok(room), Some(data)) = (room, typed.take()) {
+                    room.send(data);
+                }
+            }
             res = pty.output.recv() => match res {
                 Some(bytes) => {
                     if sink.send(Message::Binary(bytes.into())).await.is_err() {
@@ -753,12 +781,12 @@ async fn pty_loop(socket: WebSocket, argv: Vec<String>, guest_workdir: String) {
                     break;
                 }
             },
-            message = stream.next() => match message {
+            message = stream.next(), if typed.is_none() => match message {
                 Some(Ok(Message::Binary(data))) => {
                     if let Some((cols, rows)) = resize_frame(&data) {
                         pty.resize(cols, rows);
                     } else {
-                        pty.write(&data);
+                        typed = Some(data.into());
                     }
                 }
                 Some(Ok(Message::Text(text))) => {
@@ -768,7 +796,7 @@ async fn pty_loop(socket: WebSocket, argv: Vec<String>, guest_workdir: String) {
                             let rows = value.get("rows").and_then(|r| r.as_u64()).unwrap_or(24) as u16;
                             pty.resize(cols, rows);
                         }
-                        _ => pty.write(text.as_bytes()),
+                        _ => typed = Some(text.as_bytes().to_vec()),
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -940,6 +968,72 @@ mod tests {
         assert!(lines[6].starts_with("/dev/pts/"), "{printed}");
         assert_eq!(lines[7], "31 93");
         assert_eq!(pty.wait().await, 7);
+    }
+
+    /// `script` under a PTY, with `$1` = `arg` and this process's `PATH`.
+    fn pty_script(script: &str, arg: &std::path::Path) -> PtyProcess {
+        let path = std::env::var("PATH").unwrap();
+        let shell = std::env::split_paths(&path)
+            .map(|dir| dir.join("sh"))
+            .find(|sh| sh.is_file())
+            .unwrap();
+        // Without a `--setenv` the arguments reach `sh` as they are.
+        let argv = [
+            &*shell.to_string_lossy(),
+            "-c",
+            &format!("PATH='{path}'; {script}"),
+            "sh",
+            &arg.to_string_lossy(),
+        ]
+        .map(String::from);
+        PtyProcess::spawn(&argv, "/no/such/dir", 80, 24).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_program_waits_for_a_client_that_takes_no_output() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let mut pty = pty_script(r#"head -c 5000000 /dev/zero; : > "$1""#, &done);
+        assert!(pty.output.recv().await.is_some());
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!done.exists(), "5 MB were queued for the client");
+        let mut left = 0;
+        while let Some(bytes) = pty.output.recv().await {
+            left += bytes.len();
+        }
+        assert!(left > 4_900_000, "{left}");
+        assert!(done.exists());
+    }
+
+    #[tokio::test]
+    async fn a_large_paste_into_a_program_that_prints_it_does_not_stop() {
+        const PASTE: usize = 2_000_000;
+        let dir = crate::test_support::tempdir().unwrap();
+        let script = format!("stty raw -echo; printf ready; head -c {PASTE}");
+        let mut pty = pty_script(&script, dir.path());
+        let mut printed = Vec::new();
+        while !printed.ends_with(b"ready") {
+            printed.extend(pty.output.recv().await.unwrap());
+        }
+        let mut paste = Some(vec![b'x'; PASTE]);
+        let mut back = 0;
+        let echo = async {
+            loop {
+                tokio::select! {
+                    room = pty.input.reserve(), if paste.is_some() => {
+                        room.unwrap().send(paste.take().unwrap());
+                    }
+                    bytes = pty.output.recv() => match bytes {
+                        Some(bytes) => back += bytes.len(),
+                        None => break,
+                    },
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), echo)
+            .await
+            .expect("the terminal stopped");
+        assert_eq!(back, PASTE);
     }
 
     #[test]

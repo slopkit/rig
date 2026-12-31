@@ -20,6 +20,10 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 A default-branch push that changes code bumps the root `VERSION` (`set-version` runs `scripts/bump-version.ts patch`, `commit-version` pushes `chore(release): <version> [skip ci]`) and publishes the runtime binaries to the generic package `rig-runtime/<version>`. That is how already-running background runtimes get replaced, and why there is no capability negotiation.
 
+## Memory allocator
+
+The released runtime is a static musl binary, and musl's allocator takes one lock for the whole process. So on Linux the runtime allocates with mimalloc (`rig-runtime/src/allocator.rs`), in every build, so that tests and local runs use what ships. Freed memory goes back to the system at once (`purge_delay` 0). A glibc build of `main` has other costs than the shipped binary, so its timings say little about it (`scripts/build-runtime-musl.sh` builds what ships).
+
 ## Can the runtime run in a container?
 
 **Yes, with limits:**

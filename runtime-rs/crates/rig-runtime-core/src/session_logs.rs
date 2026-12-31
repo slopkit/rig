@@ -254,6 +254,33 @@ impl SessionLogStore {
             .subscribe()
     }
 
+    /// Free the rings of parked sessions: up to 1.5 MB of text each, and several
+    /// times that in small frames. The next reader gets the process frames from
+    /// the store again. The ACP frames are not stored: they go as they would
+    /// with a restart, and the transcript has what they said. An open log page
+    /// keeps following. Call it off the async workers: a ring has thousands of
+    /// frames to free.
+    pub fn release(&self, sessions: &[String]) {
+        let mut rings: Vec<Bucket> = Vec::new();
+        let mut inner = self.inner.lock().expect("session log store");
+        if inner.store.is_none() {
+            return;
+        }
+        for id in sessions {
+            rings.extend(inner.buckets.remove(id));
+            inner.loaded.remove(id);
+            if inner
+                .senders
+                .get(id)
+                .is_some_and(|sender| sender.receiver_count() == 0)
+            {
+                inner.senders.remove(id);
+            }
+        }
+        // Every session that logs waits for the lock, so the rings go after it.
+        drop(inner);
+    }
+
     pub fn clear(&self, session_id: &str) {
         let mut inner = self.inner.lock().expect("session log store");
         inner.buckets.remove(session_id);
@@ -395,6 +422,38 @@ mod tests {
         let tail = db.tail_session_log_frames("s1", 12).unwrap();
         let tail: Vec<&str> = tail.iter().map(|frame| frame.text.as_str()).collect();
         assert_eq!(tail, ["0097\n", "0098\n", "0099\n"]);
+    }
+
+    #[test]
+    fn a_released_ring_is_read_again_and_its_open_page_keeps_following() {
+        let line = |text: &str| LogAppend::process(ProcessChannel::Stdout, text);
+        let texts = |store: &SessionLogStore, id: &str| -> Vec<String> {
+            let frames = store.backlog(id, None);
+            frames.into_iter().map(|frame| frame.text).collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLogStore::new(1024);
+        store.append("s1", line("unstored\n"));
+        store.release(&["s1".to_string()]);
+        assert_eq!(texts(&store, "s1"), ["unstored\n"], "no store to read from");
+
+        let store = SessionLogStore::new(1024);
+        store.set_store(crate::store::SessionStore::open(dir.path()).unwrap());
+        for id in ["s1", "s2", "live"] {
+            store.append(id, line("one\n"));
+        }
+        let mut page = store.subscribe("s1");
+        drop(store.subscribe("s2"));
+        store.release(&["s1", "s2", "unknown"].map(str::to_string));
+        {
+            let inner = store.inner.lock().unwrap();
+            let held: Vec<&String> = inner.buckets.keys().collect();
+            assert_eq!(held, ["live"]);
+            assert!(!inner.senders.contains_key("s2"));
+        }
+        store.append("s1", line("two\n"));
+        assert_eq!(page.try_recv().unwrap().text, "two\n");
+        assert_eq!(texts(&store, "s1"), ["one\n", "two\n"]);
     }
 
     #[test]

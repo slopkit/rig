@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use slopkit_analytics::{create_analytics, Analytics, AnalyticsOptions, EventCall};
 use tokio::task::JoinHandle;
@@ -19,7 +20,7 @@ use super::event::{metrics_from_event, AnalyticsEvent, MetricPoint as RigMetricP
 pub const DEFAULT_ANALYTICS_HOST: &str = "https://analytics.slopkit.dev";
 pub const DEFAULT_ANALYTICS_WRITE_KEY: &str = "sk_6740c26539eaf391f80516df050c67942dfa337077a076b1";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchOptions {
     pub host: String,
     pub write_key: String,
@@ -83,9 +84,14 @@ pub fn metric_points(event: &AnalyticsEvent) -> Vec<slopkit_analytics::MetricPoi
 /// or unreachable collector can never delay the command's output or exit code.
 pub const TELEMETRY_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Best-effort dispatch of one event under a single, shared time budget. Every
-/// failure is swallowed.
+/// Best-effort dispatch of one event, under a single, shared time budget. The
+/// CLI on Linux hands it to a child process instead and goes on. Every failure
+/// is swallowed.
 pub fn record_and_dispatch(event: &AnalyticsEvent) {
+    #[cfg(target_os = "linux")]
+    if super::sender::send(event) {
+        return;
+    }
     let analytics = queue_events(resolve_options(), std::slice::from_ref(event));
     block_on(async {
         let _ = tokio::time::timeout(TELEMETRY_TIMEOUT, analytics.flush()).await;
@@ -93,7 +99,7 @@ pub fn record_and_dispatch(event: &AnalyticsEvent) {
 }
 
 /// A client with the events, and the metrics that go with them, in its queue.
-fn queue_events(options: DispatchOptions, events: &[AnalyticsEvent]) -> Analytics {
+pub(super) fn queue_events(options: DispatchOptions, events: &[AnalyticsEvent]) -> Analytics {
     let analytics = create_analytics(AnalyticsOptions {
         host: options.host,
         write_key: Some(options.write_key),

@@ -4,6 +4,7 @@
 pub(super) const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
   import "@slopkit/chat";
   import { acpChat } from "@slopkit/chat/transport";
+  import { showSession } from "/assets/session-data.js";
   const chat = document.getElementById("pane-session");
   const sessionId = __SESSION_ID__;
   const agent = __AGENT__;
@@ -16,9 +17,9 @@ pub(super) const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
   scheme.addEventListener("change", () => chat?.setAttribute("theme", scheme.matches ? "dark" : "light"));
   if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
-    // Same-origin page: the session data routes authenticate by cookie, so the
-    // element can fetch context/git itself and fill its own tabs.
-    chat.setSession({ baseUrl: location.origin, sessionId, agent, uptime, image, status });
+    chat.setSession({ sessionId, agent, uptime, image, status });
+    // Same-origin page: the session data routes authenticate by cookie.
+    showSession(chat, { baseUrl: location.origin, sessionId });
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const acp = acpChat({ url: proto + "//" + location.host + "/v1/acp", sessionId });
     // Pass the whole client, not just its source: the element then owns the

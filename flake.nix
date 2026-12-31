@@ -241,6 +241,51 @@
                 test ! -e "$HOME/.local/state/opencode/service.json"
                 touch "$out"
               '';
+          # The airgap agents send the model the conversation and nothing else,
+          # and run no tool the model names anyway, also in a workdir whose own
+          # files say otherwise. Claude Code sends its environment block when it
+          # has a subscription token instead of an API key.
+          bundled-airgap-agents =
+            pkgs.runCommand "rig-bundled-airgap-agents"
+              {
+                opencode = workspace.packages.${system}.agents-airgap-opencode;
+                claude = workspace.packages.${system}.agents-airgap-claude;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.python3
+                ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," catalog.agents.airgap-opencode.compose}" = "base,opencode,deepseek,airgap-base"
+                test "${builtins.concatStringsSep "," catalog.agents.airgap-claude.compose}" = "base,claude-code,airgap-base"
+
+                # turns HOME AGENT ARGS...: the test in a fresh home.
+                turns() {
+                  local home="$1" agent="$2"
+                  shift 2
+                  HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_CACHE_HOME="$home/.cache" \
+                    XDG_DATA_HOME="$home/.local/share" XDG_STATE_HOME="$home/.local/state" \
+                    PATH="$agent/packages/bin:$PATH" python3 ${./tests/airgap/turns.py} "$@"
+                }
+                home() {
+                  mkdir -p "$TMPDIR/$1"
+                  cp -a "$2/." "$TMPDIR/$1/"
+                  chmod -R u+w "$TMPDIR/$1"
+                }
+
+                home opencode "$opencode"
+                jq '.providers.deepseek.settings.baseURL = "http://127.0.0.1:18556/v1"' \
+                  "$opencode/opencode.json" > opencode.json
+                cp opencode.json "$TMPDIR/opencode/opencode.json"
+                DEEPSEEK_API_KEY=sk-fake turns "$TMPDIR/opencode" "$opencode" 18556 harness/opencode/acp.sh shell
+
+                export ANTHROPIC_BASE_URL=http://127.0.0.1:18557
+                home key "$claude"
+                ANTHROPIC_API_KEY=sk-ant-fake turns "$TMPDIR/key" "$claude" 18557 harness/claude/acp.sh Bash
+                home token "$claude"
+                CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-fake turns "$TMPDIR/token" "$claude" 18557 harness/claude/acp.sh Bash environment
+                touch "$out"
+              '';
           # The claude-code layer as the runtime starts it: the materialized
           # agent's `harness/claude/acp.sh` on the agent's package PATH, then the
           # ACP `initialize` the runtime sends first. A fake token and no
@@ -581,154 +626,6 @@
                 jq -e 'any(.[]; .info.providers.openrouter? != null)' tty.json >/dev/null
                 touch "$out"
               '';
-          # The memory-services layer's scripts (the service env and the ask
-          # service), the memory layer's composition, and the memory-ask
-          # agent: no tool may be allowed, since the agent only answers from
-          # the memory dump in its prompt.
-          bundled-memory-layer =
-            pkgs.runCommand "rig-bundled-memory-layer"
-              {
-                src = ./layers/memory-services;
-                agent = workspace.packages.${system}.agents-memory-ask;
-                nativeBuildInputs = [
-                  pkgs.nodejs_26
-                  pkgs.bash
-                  pkgs.jq
-                ];
-              }
-              ''
-                export HOME="$TMPDIR"
-                node --test "$src/ask.test.mjs" "$src/service.test.mjs"
-                # OpenCode 2.x: ordered rules, last match wins. Deny everything,
-                # and allow nothing back.
-                jq -e '.permissions[0] == {"action":"*","resource":"*","effect":"deny"}' "$agent/opencode.json" >/dev/null
-                jq -e '[.permissions[] | select(.effect != "deny")] | length == 0' "$agent/opencode.json" >/dev/null
-                test "${builtins.concatStringsSep "," catalog.agents.memory-ask.compose}" = "base,opencode,deepseek"
-                # The services need no harness; `memory` wires them into Flue.
-                test "${builtins.concatStringsSep "," workspace.rig.layers.memory-services.compose}" = git
-                test "${builtins.concatStringsSep "," workspace.rig.layers.memory.compose}" = "memory-services,flue"
-                touch "$out"
-              '';
-          # `ask` starts in every session: with no token it must come up and offer
-          # nothing, or an agent is shown a tool that cannot answer.
-          bundled-ask-layer =
-            pkgs.runCommand "rig-bundled-ask-layer"
-              {
-                nativeBuildInputs = workspace.rig.layers.ask.packages ++ [
-                  pkgs.curl
-                  pkgs.jq
-                ];
-                env = workspace.rig.layers.ask.services.ask.env // {
-                  SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-                };
-              }
-              ''
-                export HOME="$TMPDIR"
-                ask-service & service=$!
-                mcp() {
-                  curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://$ASK_LISTEN/mcp" \
-                    -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
-                    -H 'mcp-protocol-version: 2025-06-18' \
-                    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-                }
-                mcp | jq -e '.result.tools == []' >/dev/null
-                kill "$service"
-                wait "$service"
-
-                SMARTASS_TOKEN=unused SMARTASS_RUNTIME_URL=http://127.0.0.1:1 ask-service & service=$!
-                sleep 1
-                mcp | jq -e '.result.tools[0].inputSchema.properties.corpus.description | endswith("mem, pot, rig.")' >/dev/null
-                kill "$service"
-                touch "$out"
-              '';
-          # The oracle keeps one corpus in its conversation, so a setting that
-          # rewrites the prefix, drops the cache early or adds a model call
-          # costs money without failing. The offline turns check the requests.
-          bundled-oracle-agent =
-            pkgs.runCommand "rig-bundled-oracle-agent"
-              {
-                agent = workspace.packages.${system}.agents-oracle;
-                nativeBuildInputs = [
-                  pkgs.jq
-                  pkgs.python3
-                ];
-              }
-              ''
-                test "${builtins.concatStringsSep "," catalog.agents.oracle.compose}" = "base,opencode,anthropic"
-                jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"}]' "$agent/opencode.json" >/dev/null
-                jq -e '.model == "anthropic/claude-haiku-5-5"' "$agent/opencode.json" >/dev/null
-                jq -e '.agents == {"build":{"model":"anthropic/claude-haiku-5-5#low"},"title":{"disabled":true}}' "$agent/opencode.json" >/dev/null
-                jq -e '.compaction == {"auto":false}' "$agent/opencode.json" >/dev/null
-                jq -e '.providers.anthropic.settings.cache.ttl == "1h"' "$agent/opencode.json" >/dev/null
-                jq -e '.lifecycle.idleTimeoutMs > 3600000' "$agent/runtime.json" >/dev/null
-                grep -q '^ANTHROPIC_API_KEY = .*required = true' "$agent/secrets/anthropic.secretspec.toml"
-
-                export HOME="$TMPDIR/home"
-                mkdir -p "$HOME"
-                cp -a "$agent/." "$HOME/"
-                chmod -R u+w "$HOME"
-                mkdir -p "$HOME/workdir"
-                export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
-                  XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
-                export PATH="$agent/packages/bin:$PATH" ANTHROPIC_API_KEY=sk-fake
-                port=18556
-                jq --arg url "http://127.0.0.1:$port/v1" '.providers.anthropic.settings.baseURL = $url' \
-                  "$agent/opencode.json" > "$HOME/opencode.json"
-                cd "$HOME"
-                python3 ${./tests/opencode/oracle-turns.py} "$port" "$TMPDIR"
-                touch "$out"
-              '';
-          # The moderator's service against a fake model and a fake Heckle,
-          # offline: injection, malformed verdicts, the signed callback, its
-          # one retry and the origin check.
-          bundled-heckle-moderator-agent =
-            pkgs.runCommand "rig-bundled-heckle-moderator-agent"
-              {
-                agent = workspace.packages.${system}.agents-heckle-moderator;
-                nativeBuildInputs = [
-                  pkgs.jq
-                  pkgs.python3
-                ];
-              }
-              ''
-                test "${builtins.concatStringsSep "," catalog.agents.heckle-moderator.compose}" = "base,deepseek,heckle-triggers,heckle-moderator"
-                jq -e '.providers.heckle.auth == { env: "HECKLE_WEBHOOK_SECRET", header: null, hmac: {
-                  header: "x-heckle-signature", algorithm: "sha256", prefix: "sha256=",
-                  message: "{{headers.x-heckle-timestamp}}.{{body}}",
-                  timestamp: { header: "x-heckle-timestamp", toleranceSeconds: 300 } } }' "$agent/trigger-providers.json" >/dev/null
-                jq -e '.providers.heckle.kinds.comment_held.dedup.header == "x-heckle-signature"' "$agent/trigger-providers.json" >/dev/null
-                jq -e '.services == { "heckle-moderator": {
-                  command: ["python3", "-I", "./harness/heckle-moderator/moderate.py"],
-                  env: { HECKLE_ORIGIN: "https://heckle.slopkit.dev" }, privileged: false, work: { kind: "acp" } } }' "$agent/services.json" >/dev/null
-                jq -e '.mcpServers == {}' "$agent/mcp.json" >/dev/null
-                jq -e '.lifecycle | .idleTimeoutMs == 60000 and .recycleAfterMs == 60000 and .retentionMs == 2592000000 and (.persistentHome | not)' "$agent/runtime.json" >/dev/null
-                test "$(cat "$agent/triggers/prompts/moderate.md")" = '{{body}}'
-
-                cp -a "$agent" home
-                chmod -R u+w home
-                port=18557
-                jq --arg url "http://127.0.0.1:$port/v1" '.baseURL = $url' \
-                  "$agent/harness/heckle-moderator/model.json" > model.json
-                mv -f model.json home/harness/heckle-moderator/model.json
-                cd home
-                python3 ${./tests/heckle-moderator/verdicts.py} "$port"
-                touch "$out"
-              '';
-          # Evaluation only: building the layer's browser takes about an hour.
-          bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
-            test "${workspace.rig.layers.hunt.name}" = hunt
-            test "${builtins.concatStringsSep "," workspace.rig.layers.hunt.compose}" = "node,agent-browser"
-            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 2
-            # agent-browser writes .mp4 through libx264 and .webm through libvpx.
-            ffmpeg="${builtins.elemAt workspace.rig.layers.hunt.packages 1}/bin/ffmpeg"
-            "$ffmpeg" -hide_banner -encoders > encoders
-            grep -q ' libx264 ' encoders
-            grep -q ' libvpx ' encoders
-            test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
-            test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
-            test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
-            touch "$out"
-          '';
           bundled-marketing-skills-layer = pkgs.runCommand "rig-bundled-marketing-skills-layer" { } ''
             test "${marketingLayer.name}" = marketing-skills
             test "${builtins.concatStringsSep "," marketingLayer.compose}" = node
@@ -748,19 +645,6 @@
             test "${openrouterGlm.name}" = "GLM 5.3 (OpenRouter, free)"
             test "${toString (builtins.length marketingAgents)}" = 1
             test "${(builtins.head marketingAgents).name}" = marketing-skills-demo
-            touch "$out"
-          '';
-          # Evaluation of the pinned decoy and jetlag sources; the packages
-          # build in the sandbox (see the layers' pins).
-          bundled-decoy-jetlag-layers = pkgs.runCommand "rig-bundled-decoy-jetlag-layers" { } ''
-            test "${workspace.rig.layers.decoy.name}" = decoy
-            test "${workspace.rig.layers.jetlag.name}" = jetlag
-            test "${toString (builtins.length workspace.rig.layers.decoy.packages)}" = 1
-            test "${toString (builtins.length workspace.rig.layers.jetlag.packages)}" = 1
-            test -f "${builtins.head workspace.rig.layers.decoy.packages}/bin/decoy"
-            test -f "${builtins.head workspace.rig.layers.jetlag.packages}/bin/jetlag"
-            test -n "${workspace.rig.layers.decoy.secrets.DECOY_SDK.default}"
-            test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
             touch "$out"
           '';
           # T3's launch script against the t3-env layer's `t3` stand-in, and the

@@ -234,20 +234,26 @@ pub fn pasta_args(net: NetRef) -> Vec<String> {
 
 /// `/proc/<pid>/net/route` shows the namespace's own table.
 fn has_default_route(net: NetRef) -> bool {
-    let v4 = std::fs::read_to_string(format!("/proc/{}/net/route", net.pid))
-        .map(|text| {
-            text.lines()
-                .skip(1)
-                .any(|line| line.split_whitespace().nth(1) == Some("00000000"))
-        })
-        .unwrap_or(false);
-    let v6 = std::fs::read_to_string(format!("/proc/{}/net/ipv6_route", net.pid))
-        .map(|text| {
-            text.lines()
-                .any(|line| line.starts_with("00000000000000000000000000000000 00"))
-        })
-        .unwrap_or(false);
-    v4 || v6
+    let table = |name: &str| {
+        std::fs::read_to_string(format!("/proc/{}/net/{name}", net.pid)).unwrap_or_default()
+    };
+    ipv4_default_route(&table("route")) || ipv6_default_route(&table("ipv6_route"))
+}
+
+fn ipv4_default_route(table: &str) -> bool {
+    table
+        .lines()
+        .skip(1)
+        .any(|line| line.split_whitespace().nth(1) == Some("00000000"))
+}
+
+/// Not the unreachable `::/0` through `lo` that the kernel lists in every
+/// namespace, also in one with no connection at all.
+fn ipv6_default_route(table: &str) -> bool {
+    table.lines().any(|line| {
+        line.starts_with("00000000000000000000000000000000 00 ")
+            && line.split_whitespace().last() != Some("lo")
+    })
 }
 
 /// Nameservers of the pod's `/etc/resolv.conf`, which sessions get too.
@@ -502,6 +508,39 @@ pub fn allowed_host_names(session_id: &str) -> OpenedHosts {
         .get(session_id)
         .cloned()
         .unwrap_or_default()
+}
+
+/// The addresses that rules of `session_id`'s firewall open one by one
+/// (`192.168.8.100/32:tcp:443`): the session's resolver may answer a name
+/// that points at them although they are private. A wider range does not
+/// count, or a session could list the names of a whole network.
+pub fn opened_addresses(session_id: &str) -> std::collections::HashSet<IpAddr> {
+    opened_single()
+        .lock()
+        .expect("opened addresses")
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// What [`opened_addresses`] answers for `rules`.
+fn single_addresses(rules: &[Allow]) -> std::collections::HashSet<IpAddr> {
+    rules
+        .iter()
+        .filter_map(|rule| match &rule.target {
+            Target::Cidr(cidr) if cidr.prefix == if cidr.addr.is_ipv4() { 32 } else { 128 } => {
+                Some(cidr.addr)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`opened_addresses`] of each namespace at its last firewall load.
+fn opened_single() -> &'static Mutex<HashMap<String, std::collections::HashSet<IpAddr>>> {
+    static ADDRS: OnceLock<Mutex<HashMap<String, std::collections::HashSet<IpAddr>>>> =
+        OnceLock::new();
+    ADDRS.get_or_init(Default::default)
 }
 
 /// Each host name of a firewall's rules, with the addresses they opened.
@@ -1059,6 +1098,10 @@ pub fn forget_session_rules(session_id: &str) {
         .lock()
         .expect("opened hosts")
         .remove(session_id);
+    opened_single()
+        .lock()
+        .expect("opened addresses")
+        .remove(session_id);
 }
 
 /// Load (or reload, atomically: `flush ruleset` and the table are one
@@ -1092,6 +1135,10 @@ pub(crate) fn load_firewall(
     }
     let deny = parse_deny(&rig_core::core::env::var(DENY_ENV).unwrap_or_default())
         .map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
+    opened_single().lock().expect("opened addresses").insert(
+        session_id.unwrap_or_default().to_string(),
+        single_addresses(&allow),
+    );
     let hosts = resolve_hosts(&allow);
     let allow = resolve_allow(&allow, &|host| {
         hosts
@@ -1266,6 +1313,40 @@ pub fn socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As `unshare -rn` and pasta show them (Linux 7.3).
+    #[test]
+    fn only_a_rule_for_one_address_lets_its_names_be_known() {
+        let rules = parse_allow(
+            "192.168.8.100/32:tcp:443;10.0.0.0/8:tcp:80;[fd00::1/128]:tcp:443;db.example.net:tcp:5432",
+            true,
+        )
+        .unwrap();
+        let known = single_addresses(&rules);
+        let expected: std::collections::HashSet<IpAddr> = ["192.168.8.100", "fd00::1"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert_eq!(known, expected);
+    }
+
+    #[test]
+    fn a_namespace_without_a_connection_has_no_default_route() {
+        let empty = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";
+        let routed = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000002 00000000 00000003     tap0\n";
+        let near = "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     tap0\n";
+        assert!(!ipv6_default_route(empty));
+        assert!(!ipv6_default_route(&format!("{near}{empty}{empty}")));
+        assert!(ipv6_default_route(&format!("{near}{routed}{empty}")));
+
+        let head =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let near = "tap0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        let routed = "tap0\t00000000\t0202FEA9\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert!(!ipv4_default_route(head));
+        assert!(!ipv4_default_route(&format!("{head}{near}")));
+        assert!(ipv4_default_route(&format!("{head}{routed}{near}")));
+    }
 
     #[test]
     fn the_firewall_blocks_the_pod_and_metadata_and_dns() {

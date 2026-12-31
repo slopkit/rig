@@ -12,4 +12,11 @@ fi
 cwd="${CLAUDE_ACP_CWD:-$HOME/workdir}"
 mkdir -p "$cwd"
 cd "$cwd"
+# The agent's own `claude` (files.nix). Home files are not executable and the
+# adapter needs a program, so it gets a copy.
+if [ -r "$HOME/harness/claude/claude.sh" ]; then
+  CLAUDE_CODE_EXECUTABLE="$(mktemp -d)/claude"
+  install -m 0700 "$HOME/harness/claude/claude.sh" "$CLAUDE_CODE_EXECUTABLE"
+  export CLAUDE_CODE_EXECUTABLE
+fi
 exec claude-agent-acp
