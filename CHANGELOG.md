@@ -95,6 +95,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `layers/rust` and rig's own builds use Rust 1.101.0 (from 1.99.1). Cargo now puts test binaries in `target/<profile>/build/<crate>/<hash>/out/` and no longer in `target/<profile>/deps/`.
 - A turn of an ACP harness (OpenCode, Claude Code) ends when the harness was silent for `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` (60 minutes), no longer 10 minutes after it began. A turn that compiled or tested for longer was cut off with `acp work timeout` ([sessions](docs/architecture/sessions.md)).
 - The memory layers run mem 0.7.0 instead of 0.6.0. An agent gets its memory after fewer git round trips, and a read answers before its log is pushed. mem also sends its anonymous usage events now; `DO_NOT_TRACK=1` turns them off.
 - A streamed work turn may stay silent for 60 minutes before it fails (`RIG_SERVICE_WORK_IDLE_TIMEOUT_MS`), up from 30.

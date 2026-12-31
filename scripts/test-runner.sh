@@ -14,8 +14,10 @@
 # Usage: scripts/test-runner.sh <binary> [args...]
 set -euo pipefail
 
+# Cargo puts a test binary in `build/<crate>/<hash>/out/` since 1.100, and in
+# `deps/` before that. `cargo run` starts `<profile>/<name>`.
 case "$1" in
-*/deps/*) ;;
+*/deps/* | */build/*/*/out/*) ;;
 *) exec "$@" ;;
 esac
 

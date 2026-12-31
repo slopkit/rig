@@ -84,15 +84,15 @@ pub(crate) struct AppState {
 }
 
 /// Tests run in the test harness, which is not the helper: point the sandbox
-/// at the `rig-runtime` binary cargo built beside it. Returns whether it
+/// at the `rig-runtime` binary cargo built in a directory above it: the profile's
+/// (`target/debug`), however deep cargo puts test binaries. Returns whether it
 /// exists (cargo builds it for `cargo test -p rig-runtime`).
 #[cfg(test)]
 pub(crate) fn use_built_sandbox_helper() -> bool {
-    let Some(bin) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("rig-runtime")))
-        .filter(|bin| bin.is_file())
-    else {
+    let Some(bin) = std::env::current_exe().ok().and_then(|exe| {
+        let mut above = exe.ancestors().skip(1).map(|dir| dir.join("rig-runtime"));
+        above.find(|bin| bin.is_file())
+    }) else {
         return false;
     };
     rig_runtime_core::session_ns::enable_helper_at(bin.to_string_lossy().into_owned());

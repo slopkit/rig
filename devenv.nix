@@ -11,9 +11,9 @@ let
   # scripts/lib/rust-toolchain.sh use. The release scripts read that file, not a
   # copy of their own. scripts/check-rust-toolchain.sh fails when they drift.
   rustOverlay = import (
-    builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56"
+    builtins.getFlake "github:oxalica/rust-overlay/a1f0647af3cee99ebb5588c72b326ec46437bd9f"
   );
-  rust = (pkgs.extend rustOverlay).rust-bin.stable."1.99.1".default;
+  rust = (pkgs.extend rustOverlay).rust-bin.stable."1.101.0".default;
 
   # Pin to the Bun this repo is developed against (Cloud Agent / local: 1.4.0).
   # devenv-nixpkgs rolling still ships 1.3.13; override the official release zips.
