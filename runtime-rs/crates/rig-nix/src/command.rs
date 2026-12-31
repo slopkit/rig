@@ -119,7 +119,8 @@ pub fn run(argv: &[String], cache_dir: &Path, cwd: Option<&Path>) -> Result<Outp
 ///
 /// - `flake update <input>` in a working directory (`target` is `None`, `input`
 ///   names it)
-/// - `flake update <flake-path>` (`target` is the flake, no input)
+/// - `flake update --flake <flake-path>` (`target` is the flake, no input; a bare
+///   argument is the name of an input)
 /// - `flake lock <flake-path> [--override-input <input> <ref>] --update-input
 ///   <input>` (`target` and `input` are both set)
 ///
@@ -147,6 +148,7 @@ pub fn flake_update_argv(nix: &Path, update: &FlakeUpdate<'_>) -> Vec<String> {
         }
         (Some(target), None) => {
             argv.push("update".to_string());
+            argv.push("--flake".to_string());
             argv.push(target.to_string_lossy().into_owned());
         }
         (Some(target), Some(input)) => {
@@ -247,6 +249,7 @@ mod tests {
                 "flakes",
                 "flake",
                 "update",
+                "--flake",
                 "/w",
             ])
         );
