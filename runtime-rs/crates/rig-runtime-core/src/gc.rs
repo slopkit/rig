@@ -514,10 +514,30 @@ impl SessionRegistry {
         deleted
     }
 
+    /// The roots of every session as of now: those a create holds, then those
+    /// the records name. In that order, because a create writes its record
+    /// before it lets go of its roots.
+    fn live_store_roots(&self) -> Result<HashSet<String>, RigError> {
+        let mut roots = crate::gc::in_flight_roots();
+        for record in self.db.list_without_secrets()? {
+            if let Some(fs) = &record.as_ref().fs {
+                roots.push(fs.root_store_path.clone());
+                roots.extend(fs.materialize_path.clone());
+            }
+        }
+        Ok(roots
+            .iter()
+            .map(|path| store_basename(path).to_string())
+            .filter(|name| !name.is_empty())
+            .collect())
+    }
+
     /// Store basenames to keep: session roots plus every store path the local
-    /// image index records, plus the closure of all of them. `None` when the
-    /// image index cannot be read or the closure cannot be computed — store GC
-    /// then fails closed and deletes nothing.
+    /// image index records, plus the closure of all of them. The session roots
+    /// are read again here, under the store lock: a session created while the
+    /// pass waited for it is not in `session_roots`. `None` when the records or
+    /// the image index cannot be read or the closure cannot be computed — store
+    /// GC then fails closed and deletes nothing.
     fn referenced_store_keep<F>(
         &self,
         session_roots: &HashSet<String>,
@@ -527,6 +547,16 @@ impl SessionRegistry {
         F: Fn(&HashSet<String>) -> Option<HashSet<String>>,
     {
         let mut keep = session_roots.clone();
+        match self.live_store_roots() {
+            Ok(roots) => keep.extend(roots),
+            Err(err) => {
+                runtime_log(format!(
+                    "gc: store GC skipped: cannot read the session records: {}",
+                    err.message
+                ));
+                return None;
+            }
+        }
         match image_store_references(&self.data_dir) {
             Ok(paths) => keep.extend(
                 paths
@@ -899,12 +929,28 @@ fn session_db_copy(sessions: &Path, id: &str, scratch: &Path) -> Result<Option<P
     let wal = scratch.join(format!("{id}.sqlite-wal"));
     copy_session_file(&session, &format!("{rel}-wal"), &wal).map_err(|err| err.to_string())?;
     let conn = rusqlite::Connection::open(&dest).map_err(|err| err.to_string())?;
+    // The copy is thrown away with the pass: waiting for the disk gains nothing.
+    conn.execute_batch("PRAGMA synchronous=OFF")
+        .map_err(|err| err.to_string())?;
     conn.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))
         .map_err(|err| err.to_string())?;
-    conn.query_row("SELECT count(*) FROM ValidPaths", [], |row| {
-        row.get::<_, i64>(0)
-    })
+    // Only a plain table has a size its file bounds. Nothing before this reads
+    // from either name.
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let tables = count(
+        "SELECT count(*) FROM sqlite_schema \
+         WHERE type = 'table' AND rootpage > 0 AND name IN ('ValidPaths', 'Refs')",
+    )
     .map_err(|err| err.to_string())?;
+    if tables != 2 {
+        return Err("ValidPaths or Refs is not a table".to_string());
+    }
+    let too_long = count("SELECT count(*) FROM ValidPaths WHERE octet_length(path) > 4096")
+        .map_err(|err| err.to_string())?;
+    if too_long != 0 {
+        return Err("a path is longer than 4096 bytes".to_string());
+    }
+    conn.prepare(STORE_PATHS).map_err(|err| err.to_string())?;
     conn.prepare(STORE_REFS).map_err(|err| err.to_string())?;
     Ok(Some(dest))
 }
@@ -919,7 +965,8 @@ fn session_db_copy(sessions: &Path, id: &str, scratch: &Path) -> Result<Option<P
 /// shared path registered by the session's `pins` time (with its closure):
 /// only paths installed after that session last ran can then go, which can
 /// break nothing but that session's own builds. `None` (keep everything)
-/// when the shared database is missing or unreadable, or when a root sits in
+/// when the shared database is missing or unreadable, when the sessions
+/// directory cannot be listed, or when a root sits in
 /// the shared store registered nowhere, so its references are unknown. A
 /// root no store holds at all (an index entry for a path that was never
 /// realized here, such as a card's layer root) needs nothing: it is skipped
@@ -938,15 +985,13 @@ fn closure_basenames(
             return None;
         }
     };
-    let mut ids: Vec<String> = std::fs::read_dir(&sessions_dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut ids = match session_dirs(&sessions_dir) {
+        Ok(ids) => ids,
+        Err(err) => {
+            runtime_log(format!("gc: cannot list the sessions: {err}"));
+            return None;
+        }
+    };
     ids.sort();
     let mut dbs = vec![shared.clone()];
     let mut pin_until: Option<i64> = None;
@@ -969,6 +1014,23 @@ fn closure_basenames(
         roots.extend(registered_until(&shared, until)?);
     }
     store_closure(&dbs, &data_dir.join("store/nix/store"), &roots)
+}
+
+/// The names of the directories in `sessions`; none when it does not exist.
+fn session_dirs(sessions: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(sessions) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            ids.extend(entry.file_name().to_str().map(str::to_string));
+        }
+    }
+    Ok(ids)
 }
 
 /// `<data dir>/.gc-scratch`, made fresh (mode 0700) for one pass and removed
@@ -1019,10 +1081,73 @@ fn registered_until(shared: &Path, until: i64) -> Option<Vec<String>> {
     )
 }
 
-const STORE_REFS: &str = "SELECT target.path FROM ValidPaths source \
-    JOIN Refs ON Refs.referrer = source.id \
-    JOIN ValidPaths target ON target.id = Refs.reference \
-    WHERE source.path = ?1";
+const STORE_PATHS: &str = "SELECT id, path FROM ValidPaths";
+const STORE_REFS: &str = "SELECT referrer, reference FROM Refs";
+
+/// The store paths a set of Nix databases registers and what they reference:
+/// the union over the databases, since a session's can give a path other
+/// references than the shared one does. Each database is read once, whole:
+/// with 200 sessions and 2000 paths, asking every database about every path
+/// is 400,000 queries under the store lock.
+#[derive(Default)]
+struct StoreGraph {
+    /// Basename to its place in `refs`.
+    nodes: HashMap<String, usize>,
+    /// What each node references; `None` for a name no database registers
+    /// as `/nix/store/<name>`.
+    refs: Vec<Option<HashSet<usize>>>,
+}
+
+impl StoreGraph {
+    fn add(&mut self, db: &Path) -> rusqlite::Result<()> {
+        let conn = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // One transaction: both tables as of the same moment.
+        let tx = conn.unchecked_transaction()?;
+        // Row id to the path's node, and whether the row registers that node.
+        let mut ids: HashMap<i64, (usize, bool)> = HashMap::new();
+        let mut stmt = tx.prepare(STORE_PATHS)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let path = row.get_ref(1)?.as_str()?;
+            let name = store_basename(path);
+            if name.is_empty() {
+                continue;
+            }
+            let node = match self.nodes.get(name) {
+                Some(node) => *node,
+                None => {
+                    self.refs.push(None);
+                    self.nodes.insert(name.to_string(), self.refs.len() - 1);
+                    self.refs.len() - 1
+                }
+            };
+            let registers = path.strip_prefix("/nix/store/") == Some(name);
+            if registers {
+                self.refs[node].get_or_insert_default();
+            }
+            ids.insert(row.get(0)?, (node, registers));
+        }
+        let mut stmt = tx.prepare(STORE_REFS)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let (referrer, reference): (i64, i64) = (row.get(0)?, row.get(1)?);
+            if let (Some((from, true)), Some((to, _))) = (ids.get(&referrer), ids.get(&reference)) {
+                self.refs[*from].get_or_insert_default().insert(*to);
+            }
+        }
+        Ok(())
+    }
+
+    /// The node of `name` when a database registers it.
+    fn registered(&self, name: &str) -> Option<usize> {
+        let node = *self.nodes.get(name)?;
+        self.refs[node].is_some().then_some(node)
+    }
+}
 
 /// [`closure_basenames`] over explicit databases; `dbs[0]` is the shared
 /// store's and must exist.
@@ -1037,54 +1162,20 @@ fn store_closure(
     if !dbs.first().is_some_and(|db| db.is_file()) {
         return None;
     }
-    let mut conns = Vec::with_capacity(dbs.len());
+    let mut graph = StoreGraph::default();
     for db in dbs {
-        let opened = rusqlite::Connection::open_with_flags(
-            db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .and_then(|conn| {
-            conn.busy_timeout(std::time::Duration::from_secs(10))?;
-            Ok(conn)
-        });
-        match opened {
-            Ok(conn) => conns.push(conn),
-            Err(err) => {
-                runtime_log(format!("gc: cannot read {}: {err}", db.display()));
-                return None;
-            }
+        if let Err(err) = graph.add(db) {
+            runtime_log(format!("gc: cannot read {}: {err}", db.display()));
+            return None;
         }
     }
-    let registered = |base: &str| -> Option<bool> {
-        let path = format!("/nix/store/{base}");
-        for conn in &conns {
-            let found = conn
-                .query_row("SELECT 1 FROM ValidPaths WHERE path = ?1", [&path], |_| {
-                    Ok(())
-                })
-                .map(|_| true)
-                .or_else(|err| match err {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
-                    err => Err(err),
-                });
-            match found {
-                Ok(true) => return Some(true),
-                Ok(false) => {}
-                Err(err) => {
-                    runtime_log(format!("gc: cannot query a store database: {err}"));
-                    return None;
-                }
-            }
-        }
-        Some(false)
-    };
     let mut keep = HashSet::new();
     let mut queue = Vec::new();
     let mut missing = Vec::new();
     for root in roots {
-        if registered(root)? {
-            keep.insert(root.clone());
-            queue.push(root.clone());
+        if let Some(node) = graph.registered(root) {
+            keep.insert(node);
+            queue.push(node);
         } else if std::fs::symlink_metadata(shared_dir.join(root)).is_ok() {
             runtime_log(format!(
                 "gc: store GC skipped: /nix/store/{root} is in the store but registered in no database"
@@ -1107,30 +1198,21 @@ fn store_closure(
                 .join(", ")
         ));
     }
-    while let Some(base) = queue.pop() {
-        let path = format!("/nix/store/{base}");
-        for conn in &conns {
-            let refs: Result<Vec<String>, rusqlite::Error> =
-                conn.prepare_cached(STORE_REFS).and_then(|mut stmt| {
-                    stmt.query_map([&path], |row| row.get::<_, String>(0))?
-                        .collect()
-                });
-            let refs = match refs {
-                Ok(refs) => refs,
-                Err(err) => {
-                    runtime_log(format!("gc: cannot query a store database: {err}"));
-                    return None;
-                }
-            };
-            for reference in refs {
-                let name = store_basename(&reference).to_string();
-                if !name.is_empty() && keep.insert(name.clone()) {
-                    queue.push(name);
-                }
+    while let Some(node) = queue.pop() {
+        for reference in graph.refs[node].iter().flatten() {
+            if keep.insert(*reference) {
+                queue.push(*reference);
             }
         }
     }
-    Some(keep)
+    Some(
+        graph
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| keep.contains(node))
+            .map(|(name, _)| name)
+            .collect(),
+    )
 }
 
 /// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
@@ -1720,6 +1802,545 @@ mod tests {
         assert_eq!(report.store_paths, 0);
     }
 
+    /// [`store_closure`] said the slow way: every database is asked about
+    /// every path the walk meets.
+    fn closure_by_queries(dbs: &[PathBuf], roots: &HashSet<String>) -> HashSet<String> {
+        let conns: Vec<_> = dbs
+            .iter()
+            .map(|db| rusqlite::Connection::open(db).unwrap())
+            .collect();
+        let ask = |sql: &str, name: &str| -> Vec<String> {
+            conns
+                .iter()
+                .flat_map(|conn| {
+                    conn.prepare_cached(sql)
+                        .unwrap()
+                        .query_map([format!("/nix/store/{name}")], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap()
+                })
+                .map(|path| store_basename(&path).to_string())
+                .collect()
+        };
+        let mut queue: Vec<String> = roots
+            .iter()
+            .filter(|root| !ask("SELECT path FROM ValidPaths WHERE path = ?1", root).is_empty())
+            .cloned()
+            .collect();
+        let mut keep: HashSet<String> = queue.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            let references = ask(
+                "SELECT target.path FROM ValidPaths source \
+                 JOIN Refs ON Refs.referrer = source.id \
+                 JOIN ValidPaths target ON target.id = Refs.reference \
+                 WHERE source.path = ?1",
+                &name,
+            );
+            for reference in references {
+                if keep.insert(reference.clone()) {
+                    queue.push(reference);
+                }
+            }
+        }
+        keep
+    }
+
+    fn names(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_closure_is_the_union_of_what_every_database_registers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let dbs = [
+            dir.path().join("shared.sqlite"),
+            dir.path().join("a.sqlite"),
+            dir.path().join("b.sqlite"),
+        ];
+        nix_db(
+            &dbs[0],
+            &[
+                ("root", &["root", "both"]),
+                ("both", &["shareddep"]),
+                ("shareddep", &["root"]),
+                ("asdep", &["deep"]),
+                ("bsdep", &[]),
+                ("deep", &[]),
+                ("elsewhere", &["orphan"]),
+                ("orphan", &[]),
+            ],
+        );
+        // Other row ids than the shared database, other references of `both`,
+        // and a root only this session has.
+        nix_db(
+            &dbs[1],
+            &[
+                ("aroot", &["both"]),
+                ("asdep", &[]),
+                ("both", &["asdep"]),
+                ("root", &[]),
+            ],
+        );
+        nix_db(&dbs[2], &[("both", &["bsdep"]), ("bsdep", &[])]);
+        let conn = rusqlite::Connection::open(&dbs[2]).unwrap();
+        // A reference to a row that is gone, and a path outside the store
+        // whose last part is the name of one in it.
+        conn.execute_batch(
+            "INSERT INTO Refs VALUES (1, 99), (99, 1);
+             INSERT INTO ValidPaths (id, path) VALUES (50, '/other/both'), (51, '/nix/store/no');
+             INSERT INTO Refs VALUES (50, 51);",
+        )
+        .unwrap();
+        drop(conn);
+
+        for (roots, expected) in [
+            (
+                &["root", "nowhere"][..],
+                &["root", "both", "shareddep", "asdep", "bsdep", "deep"][..],
+            ),
+            (
+                &["aroot"],
+                &[
+                    "aroot",
+                    "both",
+                    "shareddep",
+                    "root",
+                    "asdep",
+                    "bsdep",
+                    "deep",
+                ],
+            ),
+            (&["bsdep"], &["bsdep"]),
+            (&["nowhere"], &[]),
+        ] {
+            let roots = names(roots);
+            assert_eq!(closure_by_queries(&dbs, &roots), names(expected));
+            assert_eq!(store_closure(&dbs, &store, &roots), Some(names(expected)));
+        }
+    }
+
+    /// What a pass over `data` may delete, by the rule of one query per path
+    /// and database; `None` when it must keep everything. `unreadable` holds
+    /// the last run of the sessions whose database cannot be read.
+    fn deletable_by_queries(
+        data: &Path,
+        roots: &HashSet<String>,
+        unreadable: &[i64],
+        grace: i64,
+        now: i64,
+    ) -> Option<HashSet<String>> {
+        let store = data.join("store/nix/store");
+        let shared = data.join("store/nix/var/nix/db/db.sqlite");
+        let conn = rusqlite::Connection::open(&shared).unwrap();
+        let rows: HashMap<String, i64> = conn
+            .prepare("SELECT path, registrationTime FROM ValidPaths")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.map(|(path, at)| (store_basename(&path).to_string(), at)))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let present: HashSet<String> = list_dir(&store).into_iter().map(|(name, _)| name).collect();
+        // An unregistered path has the age of its directory: made just now.
+        let stale = |name: &String| now - rows.get(name).copied().unwrap_or(now) >= grace;
+        let mut roots = roots.clone();
+        roots.extend(
+            present
+                .iter()
+                .filter(|name| rows.contains_key(*name) && !stale(name))
+                .cloned(),
+        );
+        if let Some(until) = unreadable.iter().max() {
+            roots.extend(
+                rows.iter()
+                    .filter(|(_, at)| *at <= until)
+                    .map(|(name, _)| name.clone()),
+            );
+        }
+        let mut dbs = vec![shared];
+        for (_, session) in list_dir(&data.join("sessions")) {
+            let db = session.join("nix/state/db/db.sqlite");
+            if db.is_file() && std::fs::read(&db).unwrap().starts_with(b"SQLite") {
+                dbs.push(db);
+            }
+        }
+        let keep = closure_by_queries(&dbs, &roots);
+        if roots
+            .iter()
+            .any(|r| present.contains(r) && !keep.contains(r))
+        {
+            return None;
+        }
+        let mut doomed: HashSet<String> = present
+            .into_iter()
+            .filter(|name| stale(name) && !keep.contains(name))
+            .collect();
+        // Nothing a registered path that stays still references.
+        loop {
+            let outside: HashSet<String> = rows
+                .keys()
+                .filter(|name| !doomed.contains(*name))
+                .cloned()
+                .collect();
+            let held = closure_by_queries(&dbs[..1], &outside);
+            let before = doomed.len();
+            doomed.retain(|name| !held.contains(name));
+            if doomed.len() == before {
+                return Some(doomed);
+            }
+        }
+    }
+
+    /// Whole passes over generated stores delete what the plain rule deletes:
+    /// shared and session databases that disagree, references to rows that are
+    /// gone, roots registered nowhere or only by a session, paths within the
+    /// grace, and session databases that cannot be read.
+    #[test]
+    fn passes_over_generated_stores_delete_what_the_plain_rule_deletes() {
+        let state = std::cell::Cell::new(0x9e37_79b9_u32);
+        let below = |n: u32| {
+            let mut seed = state.get();
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            state.set(seed);
+            i64::from(seed % n)
+        };
+        let (mut deleted_some, mut kept_all, mut kept_by_reference) = (0, 0, 0);
+        for case in 0..300 {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path();
+            let store = SessionStore::open(data).unwrap();
+            let reg = registry(data);
+            let now = now_secs();
+            let grace = if below(4) == 0 { 0 } else { 3600 };
+            let store_dir = data.join("store/nix/store");
+            std::fs::create_dir_all(&store_dir).unwrap();
+            let fill = |db: &Path, rows: i64, refs: i64| {
+                nix_db(db, &[]);
+                let conn = rusqlite::Connection::open(db).unwrap();
+                for _ in 0..rows {
+                    // One in eight is recent; never near the edge of the grace.
+                    let at = if below(8) == 0 {
+                        now
+                    } else {
+                        now - 7200 - below(9) * 3600
+                    };
+                    conn.execute(
+                        "INSERT OR IGNORE INTO ValidPaths VALUES (?1, ?2, ?3)",
+                        rusqlite::params![below(30), format!("/nix/store/p{}", below(20)), at],
+                    )
+                    .unwrap();
+                }
+                for _ in 0..refs {
+                    conn.execute("INSERT INTO Refs VALUES (?1, ?2)", [below(30), below(30)])
+                        .unwrap();
+                }
+            };
+            let shared = data.join("store/nix/var/nix/db/db.sqlite");
+            fill(&shared, 24, 14);
+            // Nix's foreign keys: both ends of a reference are registered. A
+            // session may have written anything into its own.
+            rusqlite::Connection::open(&shared)
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM Refs WHERE referrer NOT IN (SELECT id FROM ValidPaths)
+                        OR reference NOT IN (SELECT id FROM ValidPaths)",
+                )
+                .unwrap();
+            let mut roots = HashSet::new();
+            let mut unreadable = Vec::new();
+            for n in 0..below(4) {
+                let id = format!("s{n}");
+                let db = data.join(format!("sessions/{id}/nix/state/db/db.sqlite"));
+                let ran = now - 1800 - below(9) * 3600;
+                std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+                match below(8) {
+                    0 => {}
+                    1 => {
+                        std::fs::write(&db, b"not a database").unwrap();
+                        unreadable.push(ran);
+                    }
+                    _ => fill(&db, 10, 16),
+                }
+                let names = [format!("p{}", below(20)), format!("p{}", below(20))];
+                let mut fs = fs_for("", &format!("/nix/store/{}", names[0]));
+                fs.materialize_path = Some(format!("/nix/store/{}", names[1]));
+                let mut record = record(&id, SessionStatus::Stopped, None, Some(fs));
+                record.created_at = chrono::DateTime::from_timestamp(ran, 0)
+                    .unwrap()
+                    .to_rfc3339();
+                store.upsert(&record).unwrap();
+                roots.extend(names);
+            }
+            for n in 0..below(3) {
+                let name = format!("p{}", below(20));
+                pull_image_row(data, &format!("a{n}"), &format!("/nix/store/{name}"));
+                roots.insert(name);
+            }
+            // Nearly always what the shared database registers, so a pass
+            // rarely stops at a root it knows nothing about.
+            for n in 0..20 {
+                let name = format!("p{n}");
+                if registered(&shared, &name) || below(40) == 0 {
+                    std::fs::create_dir_all(store_dir.join(name)).unwrap();
+                }
+            }
+            let present = || -> HashSet<String> {
+                list_dir(&store_dir)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect()
+            };
+            let before = present();
+            let expected = deletable_by_queries(data, &roots, &unreadable, grace, now);
+
+            let report = reg.gc_pass(Duration::from_secs(grace as u64), Duration::ZERO);
+
+            let after = present();
+            let deleted: HashSet<String> = before.difference(&after).cloned().collect();
+            assert_eq!(
+                deleted,
+                expected.clone().unwrap_or_default(),
+                "case {case}: roots {roots:?}"
+            );
+            assert_eq!(report.store_paths, deleted.len(), "case {case}");
+            deleted_some += usize::from(!deleted.is_empty());
+            kept_all += usize::from(expected.is_none());
+            kept_by_reference += usize::from(
+                after
+                    .iter()
+                    .any(|name| !roots.contains(name) && registered(&shared, name)),
+            );
+        }
+        assert!(
+            deleted_some > 100 && kept_all > 5 && kept_by_reference > 100,
+            "{deleted_some} {kept_all} {kept_by_reference}"
+        );
+    }
+
+    /// Install `name` and its dependency as a pull does, registered long ago.
+    fn install(data: &Path, name: &str) {
+        let dep = format!("{name}-dep");
+        let conn = rusqlite::Connection::open(data.join("store/nix/var/nix/db/db.sqlite")).unwrap();
+        conn.busy_timeout(Duration::from_secs(10)).unwrap();
+        for path in [name, &dep] {
+            std::fs::create_dir_all(data.join("store/nix/store").join(path)).unwrap();
+            conn.execute(
+                "INSERT INTO ValidPaths (path) VALUES (?1)",
+                [format!("/nix/store/{path}")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO Refs SELECT a.id, b.id FROM ValidPaths a, ValidPaths b
+             WHERE a.path = ?1 AND b.path = ?2",
+            [format!("/nix/store/{name}"), format!("/nix/store/{dep}")],
+        )
+        .unwrap();
+    }
+
+    fn installed(data: &Path, name: &str) -> bool {
+        [name.to_string(), format!("{name}-dep")]
+            .iter()
+            .all(|path| {
+                data.join("store/nix/store").join(path).exists()
+                    && registered(&data.join("store/nix/var/nix/db/db.sqlite"), path)
+            })
+    }
+
+    /// A pass lists the sessions, then waits for the store lock. A session
+    /// created in between keeps its roots, whether its create still holds them
+    /// or its record names them.
+    #[test]
+    fn a_session_created_while_a_pass_waits_keeps_its_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        nix_db(&dir.path().join("store/nix/var/nix/db/db.sqlite"), &[]);
+        let create = store_lock().blocking_read();
+        for name in ["held-5e2a", "named-5e2a", "orphan-5e2a"] {
+            install(dir.path(), name);
+        }
+        std::thread::scope(|scope| {
+            let pass = scope.spawn(|| reg.gc_pass(Duration::ZERO, Duration::ZERO));
+            // Long enough for the pass to have listed the sessions.
+            std::thread::sleep(Duration::from_millis(500));
+            hold_roots("held", &["/nix/store/held-5e2a"]);
+            let fs = fs_for("", "/nix/store/named-5e2a");
+            store
+                .upsert(&record("named", SessionStatus::Idle, None, Some(fs)))
+                .unwrap();
+            drop(create);
+            pass.join().unwrap();
+        });
+        release_roots("held");
+        assert!(installed(dir.path(), "held-5e2a"));
+        assert!(installed(dir.path(), "named-5e2a"));
+        assert!(!installed(dir.path(), "orphan-5e2a"));
+    }
+
+    /// Creates, an attach's reads and deletes run while passes run one after
+    /// the other: every live session has all its paths at every moment.
+    #[test]
+    fn sessions_created_while_passes_run_keep_every_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let store = SessionStore::open(data).unwrap();
+        let reg = registry(data);
+        nix_db(&data.join("store/nix/var/nix/db/db.sqlite"), &[]);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let (mut live, mut lost) = (Vec::new(), Vec::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    reg.gc_pass(Duration::ZERO, Duration::ZERO);
+                    passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            // Until five passes ran among the creates.
+            for n in 0..5000 {
+                if n >= 40 && passes.load(std::sync::atomic::Ordering::SeqCst) >= 5 {
+                    break;
+                }
+                let (id, root) = (format!("live-{n}"), format!("root-{n}-9b41"));
+                {
+                    // As `Backend::create`: install and hold under the lock.
+                    let _install = store_lock().blocking_read();
+                    install(data, &root);
+                    install(data, &format!("orphan-{n}-9b41"));
+                    hold_roots(&id, &[&format!("/nix/store/{root}")]);
+                }
+                let held = HeldRoots(id.clone());
+                std::thread::sleep(Duration::from_millis(n % 7));
+                let fs = fs_for("", &format!("/nix/store/{root}"));
+                store
+                    .upsert(&record(&id, SessionStatus::Idle, None, Some(fs)))
+                    .unwrap();
+                drop(held);
+                live.push((id, root));
+                if live.len() > 20 {
+                    let (gone, _) = live.remove(0);
+                    store.delete(&gone).unwrap();
+                }
+                // Not an assertion: the passes would never be told to stop.
+                let gone = |(_, root): &&(String, String)| !installed(data, root);
+                lost.extend(live.iter().filter(gone).cloned());
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(lost.is_empty(), "{lost:?}");
+        assert!(passes.into_inner() >= 5);
+        reg.gc_pass(Duration::ZERO, Duration::ZERO);
+        for (id, root) in &live {
+            assert!(installed(data, root), "{id} lost a path");
+        }
+        // Everything else is gone: the passes did delete.
+        let left = list_dir(&data.join("store/nix/store")).len();
+        assert_eq!(left, live.len() * 2);
+    }
+
+    /// A pass that was killed leaves its scratch copies, which were never
+    /// synced: the next one reads none of them.
+    #[test]
+    fn a_pass_does_not_read_what_a_killed_one_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let shared = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        nix_db(&shared, &[]);
+        for name in ["root", "orphan"] {
+            install(dir.path(), name);
+        }
+        let fork = fs_for("", "/nix/store/forkroot");
+        store
+            .upsert(&record("s", SessionStatus::Idle, None, Some(fork)))
+            .unwrap();
+        nix_db(
+            &dir.path().join("sessions/s/nix/state/db/db.sqlite"),
+            &[("forkroot", &["root"]), ("root", &[])],
+        );
+        let left = dir.path().join(".gc-scratch");
+        std::fs::create_dir_all(&left).unwrap();
+        for file in ["s.sqlite", "s.sqlite-wal", "s.sqlite-journal"] {
+            std::fs::write(left.join(file), [0xff; 4096]).unwrap();
+        }
+
+        reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert!(installed(dir.path(), "root"), "the fork needs it");
+        assert!(!installed(dir.path(), "orphan"));
+        assert!(!left.exists());
+    }
+
+    /// Without the list of sessions their databases are missing from the
+    /// closure, and with a damaged shared one nothing is known.
+    #[test]
+    fn a_pass_that_cannot_read_its_sources_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        nix_db(&shared, &[("root", &[])]);
+        let closure = || closure_basenames(dir.path(), &names(&["root"]), &HashMap::new());
+        assert_eq!(closure(), Some(names(&["root"])));
+        std::fs::write(dir.path().join("sessions"), b"not a directory").unwrap();
+        assert_eq!(closure(), None);
+        std::fs::remove_file(dir.path().join("sessions")).unwrap();
+        std::fs::write(&shared, b"not a database").unwrap();
+        assert_eq!(closure(), None);
+    }
+
+    /// A session database that passes the probe of its copy and fails later
+    /// stops the pass: what its paths reference is unknown.
+    #[test]
+    fn a_database_that_fails_while_it_is_read_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        for path in ["root", "orphan"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        let shared = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        nix_db(&shared, &[("root", &[]), ("orphan", &[])]);
+        pull_image_row(dir.path(), "echo", "/nix/store/root");
+        let session = dir.path().join("sessions/s/nix/state/db/db.sqlite");
+        nix_db(&session, &[("root", &["orphan"]), ("orphan", &[])]);
+        let page: u64 = rusqlite::Connection::open(&session)
+            .unwrap()
+            .query_row(
+                "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size \
+                 WHERE name = 'Refs'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap() as u64;
+        let file = std::fs::File::options().write(true).open(&session).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &[0xff; 64], page).unwrap();
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        let copy = session_db_copy(
+            &dir.path().join("sessions"),
+            "s",
+            &dir.path().join("scratch"),
+        );
+        assert!(matches!(copy, Ok(Some(_))), "the probe does not see it");
+
+        let report = reg.gc_pass(Duration::from_secs(3600), Duration::ZERO);
+
+        assert!(store_dir.join("orphan").exists());
+        assert_eq!(report.store_paths, 0);
+
+        // Nor can a pass do without the shared database.
+        assert_eq!(
+            store_closure(&[dir.path().join("gone")], &store_dir, &names(&["root"])),
+            None
+        );
+    }
+
     fn set_registered(db: &std::path::Path, path: &str, secs: i64) {
         let conn = rusqlite::Connection::open(db).unwrap();
         conn.execute(
@@ -1845,6 +2466,26 @@ mod tests {
     #[test]
     fn a_garbage_session_database_is_refused() {
         broken_session_gc(|db, _| std::fs::write(db, b"not a database").unwrap());
+    }
+
+    #[test]
+    fn a_session_database_that_is_not_made_of_tables_is_refused() {
+        for schema in [
+            "CREATE VIEW ValidPaths AS SELECT 1 AS id, '/nix/store/x' AS path;
+             CREATE TABLE Refs (referrer, reference);",
+            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT);
+             CREATE VIEW Refs AS SELECT 1 AS referrer, 1 AS reference;",
+        ] {
+            broken_session_gc(|db, _| {
+                let conn = rusqlite::Connection::open(db).unwrap();
+                conn.execute_batch(schema).unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn a_session_database_with_an_overlong_path_is_refused() {
+        broken_session_gc(|db, _| nix_db(db, &[(&"x".repeat(5000), &[])]));
     }
 
     #[test]
