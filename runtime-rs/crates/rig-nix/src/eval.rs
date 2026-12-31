@@ -399,6 +399,68 @@ fn eval_typed<T: DeserializeOwned>(
         .map_err(|e| Error::new(format!("nix eval returned unexpected JSON: {e}")))
 }
 
+/// What a listing prints of each layer. The rest of a layer (skills, services,
+/// files) is most of the work of evaluating it, and Nix does only what is asked.
+/// `or`: the workspace may lock an engine older than the field.
+const LAYER_SUMMARY: &str = "builtins.mapAttrs (_: l: { description = l.description or \"\"; \
+    compose = l.compose or [ ]; publish = l.publish or true; })";
+const AGENT_SUMMARY: &str = "builtins.mapAttrs (_: a: { compose = a.compose or [ ]; \
+    publish = a.publish or true; })";
+const AGENT_NAMES: &str = "builtins.mapAttrs (_: a: a.name or \"\")";
+
+/// `.#rig.catalog.<kind>` through `apply`.
+fn eval_catalog_part<T: DeserializeOwned>(
+    root: &Path,
+    kind: &str,
+    apply: &str,
+) -> Result<BTreeMap<String, T>, Error> {
+    eval_typed(
+        root,
+        &format!(".#rig.catalog.{kind}"),
+        EvalContext {
+            command: "rig inspect".to_string(),
+            target: "workspace catalog".to_string(),
+            apply: Some(apply.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+/// Every layer by name, with only its description, compose and publish read.
+pub fn eval_layer_summaries(root: &Path) -> Result<BTreeMap<String, LayerMeta>, Error> {
+    eval_catalog_part(root, "layers", LAYER_SUMMARY)
+}
+
+/// Every agent by its directory name, with only its compose and publish read.
+pub fn eval_agent_summaries(root: &Path) -> Result<BTreeMap<String, AgentMeta>, Error> {
+    eval_catalog_part(root, "agents", AGENT_SUMMARY)
+}
+
+/// The name each agent exports, by its directory name.
+pub fn eval_agent_names(root: &Path) -> Result<BTreeMap<String, String>, Error> {
+    eval_catalog_part(root, "agents", AGENT_NAMES)
+}
+
+/// The agent in directory `name`, whole, so a broken one fails here, and
+/// without evaluating any other. Only for a plain name: in the attribute path
+/// Nix gives quotes, `%` and `^` a meaning, and would answer with something
+/// else.
+pub fn eval_one_agent(root: &Path, name: &str) -> Result<AgentMeta, Error> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    if name.is_empty() || !name.bytes().all(plain) {
+        return Err(Error::new(format!("'{name}' is not a plain agent name")));
+    }
+    eval_typed(
+        root,
+        &format!(".#rig.catalog.agents.{}", nix_string(name)),
+        EvalContext {
+            command: "rig inspect".to_string(),
+            target: format!("agent '{name}'"),
+            ..Default::default()
+        },
+    )
+}
+
 /// `.#rig.catalog` as a typed [`Catalog`].
 pub fn eval_catalog(root: &Path) -> Result<Catalog, Error> {
     let mut catalog: Catalog = eval_typed(
@@ -798,6 +860,14 @@ mod tests {
             .map(String::from),
         );
         assert_eq!(eval_argv(nix, ".#rig.catalog", &ctx()), expected);
+    }
+
+    #[test]
+    fn one_agent_is_asked_for_by_a_plain_name_only() {
+        for name in ["", "a%62", "a\"b", "a^out", "a b", "a${b}", "../a"] {
+            let err = eval_one_agent(Path::new("/nowhere"), name).unwrap_err();
+            assert!(err.message.contains("not a plain agent name"), "{name}");
+        }
     }
 
     #[test]
