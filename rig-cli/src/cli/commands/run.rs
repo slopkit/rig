@@ -9,10 +9,11 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rig_core::core::address::{parse_address, Address, Runner};
+use rig_core::core::guest_workdir::guest_workdir_decision;
+use rig_core::core::session_names::image_name_base;
 use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
-use rig_runtime_names::image_session_name;
 use serde_json::{json, Value};
 
 use crate::core::async_rt::block_on;
@@ -47,25 +48,15 @@ pub struct RunArgs<'a> {
     pub runtime: Option<&'a str>,
 }
 
-/// Session names the runtime picks follow `image_name_base`; the CLI mirrors
-/// the part it needs (the artifact name, never the tag) here.
-mod rig_runtime_names {
-    use rig_core::core::image_ref::{parse_image_ref, ImageKind};
-
-    /// `deepwriter`, `ghcr.io/acme/deepwriter:v2`, and a card URL all name the
-    /// session `deepwriter`.
-    pub fn image_session_name(image: &str) -> String {
-        if let Ok(parsed) = parse_image_ref(
-            image,
-            Some("https://repositories.invalid"),
-            ImageKind::Agent,
-        ) {
-            return parsed.name;
-        }
-        let tail = image.rsplit('/').next().unwrap_or(image);
-        let tail = tail.split('#').next().unwrap_or(tail);
-        tail.split(':').next().unwrap_or(tail).to_string()
+/// Session names the runtime picks: the shared derivation first, and the CLI's
+/// tag-stripping tail only when the shared rule refuses the input.
+fn image_session_name(image: &str) -> String {
+    if let Ok(name) = image_name_base(image) {
+        return name;
     }
+    let tail = image.rsplit('/').next().unwrap_or(image);
+    let tail = tail.split('#').next().unwrap_or(tail);
+    tail.split(':').next().unwrap_or(tail).to_string()
 }
 
 /// clap value parser for `--pull`.
@@ -126,27 +117,33 @@ pub fn parse_workdir(raw: &str, clone_depth: Option<u32>) -> Result<WorkdirSpec,
     }
 }
 
-/// Top-level directories a guest workdir cannot shadow (mirrors the runtime's
-/// `bwrap::guest_workdir_error`). A cwd under one of them keeps the default
+/// Whether a cwd may be the guest workdir of a local session: the CLI's boolean
+/// over the shared sandbox layout rule. A refused cwd keeps the default
 /// `/home/agent/workdir` inside the session.
-const RESERVED_GUEST_ROOTS: [&str; 14] = [
-    "etc", "nix", "proc", "dev", "sys", "usr", "bin", "sbin", "lib", "lib64", "tmp", "var", "run",
-    "boot",
-];
-
 pub fn guest_path_allowed(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let mut components = path.components().skip(1);
-    let Some(first) = components.next() else {
-        return false;
-    };
-    let first = first.as_os_str().to_string_lossy();
-    if RESERVED_GUEST_ROOTS.contains(&first.as_ref()) {
-        return false;
+    guest_workdir_decision(&normalized_guest_path(path)).is_ok()
+}
+
+/// The guest path `path` names, with `.` components and repeated separators
+/// dropped the way `Path` compares them, so the shared string rule sees the
+/// same path the CLI always did.
+fn normalized_guest_path(path: &Path) -> String {
+    let mut out = String::new();
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if text == "/" {
+            out.push('/');
+        } else {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(&text);
+        }
     }
-    !path.starts_with("/home/agent")
+    out
 }
 
 /// The workdir a new session gets when `--workdir` is not given.
@@ -1059,6 +1056,17 @@ mod tests {
     }
 
     #[test]
+    fn guest_path_components_are_normalized_like_before() {
+        assert!(!guest_path_allowed(Path::new("/home/agent")));
+        assert!(!guest_path_allowed(Path::new("/home/agent/workdir")));
+        assert!(!guest_path_allowed(Path::new("/home//agent")));
+        assert!(!guest_path_allowed(Path::new("/home/./agent")));
+        assert!(!guest_path_allowed(Path::new("/etc/../x")));
+        assert!(guest_path_allowed(Path::new("/home/agentfoo")));
+        assert!(guest_path_allowed(Path::new("/home/../srv")));
+    }
+
+    #[test]
     fn the_default_session_name_is_the_artifact_name() {
         assert_eq!(image_session_name("deepwriter"), "deepwriter");
         assert_eq!(image_session_name("deepwriter:v2"), "deepwriter");
@@ -1070,6 +1078,30 @@ mod tests {
             image_session_name("https://repo.slopkit.dev/agents/deepwriter/tags/latest"),
             "deepwriter"
         );
+        // The runtime derivation wins where the old CLI parse disagreed.
+        assert_eq!(image_session_name("host.io/tags/x"), "host.io");
+        assert_eq!(image_session_name("https://host.io/tags/x"), "host.io");
+        assert_eq!(
+            image_session_name(
+                "s3://bucket/x/digests/sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ),
+            "x"
+        );
+        assert_eq!(image_session_name("deepwriter!"), "deepwriter");
+        assert_eq!(image_session_name("deep writer"), "deepwriter");
+        assert_eq!(image_session_name("deepwriter@local"), "deepwriter");
+        assert_eq!(
+            image_session_name("ghcr.io/acme/deepwriter@local"),
+            "deepwriter"
+        );
+        assert_eq!(image_session_name("deepwriter//"), "deepwriter");
+    }
+
+    #[test]
+    fn refused_name_inputs_keep_the_fallback_result() {
+        assert_eq!(image_session_name(""), "");
+        assert_eq!(image_session_name("!!!"), "!!!");
+        assert_eq!(image_session_name("/"), "");
     }
 
     #[test]

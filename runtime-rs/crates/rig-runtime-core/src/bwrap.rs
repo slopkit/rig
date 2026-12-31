@@ -8,14 +8,13 @@ use std::path::{Path, PathBuf};
 
 use rig_core::core::env::env_first;
 use rig_core::core::error::RigError;
+use rig_core::core::guest_workdir::{guest_workdir_decision, WorkdirRefusal};
 use rig_nix::bin::which_on_path;
 
 use crate::session_fs::SessionFs;
 
 /// Guest path the session home is bound onto.
-pub const GUEST_HOME: &str = "/home/agent";
-/// Guest working directory — the bind of the session's workdir.
-pub const GUEST_WORKDIR: &str = "/home/agent/workdir";
+pub use rig_core::core::guest_workdir::{GUEST_HOME, GUEST_WORKDIR};
 
 const TLS_CA_BUNDLE: &str = "/etc/ssl/certs/ca-bundle.crt";
 
@@ -347,19 +346,14 @@ pub fn nix_store_bind(root_store_path: &str) -> Vec<String> {
     ]
 }
 
-/// Top-level guest directories a client workdir may not occupy. Each one either
-/// carries the sandbox itself or would be replaced wholesale by a tmpfs.
-const RESERVED_TOP_LEVEL: [&str; 14] = [
-    "etc", "nix", "proc", "dev", "sys", "usr", "bin", "sbin", "lib", "lib64", "tmp", "var", "run",
-    "boot",
-];
-
 /// Why `path` cannot be a guest workdir, or `None` when it can.
 ///
 /// A guest workdir is the client's `cwd`, so it is attacker-controlled from the
 /// runtime's point of view. It must be one normalized absolute path that fits
 /// the sandbox layout: never the agent home (which is bound separately) and
-/// never a top-level directory the sandbox itself needs.
+/// never a top-level directory the sandbox itself needs. The layout decision is
+/// shared with the CLI ([`rig_core::core::guest_workdir`]); this maps its
+/// reasons to the runtime's wording.
 pub fn guest_workdir_error(path: &str) -> Option<String> {
     // The default layout puts the workdir inside the home on purpose. Callers
     // pass the session's resolved guest path here, so refusing this one refused
@@ -370,8 +364,11 @@ pub fn guest_workdir_error(path: &str) -> Option<String> {
     if !path.starts_with('/') {
         return Some(format!("guest workdir must be absolute: {path}"));
     }
-    if path == "/" {
-        return Some("guest workdir cannot be the sandbox root".to_string());
+    let decision = guest_workdir_decision(path);
+    // The root refusal precedes the segment checks; reserved roots and the
+    // agent home follow them, so no message moves.
+    if let Err(WorkdirRefusal::Root) = decision {
+        return Some(refusal_message(WorkdirRefusal::Root));
     }
     for segment in path.split('/').skip(1) {
         if segment.is_empty() {
@@ -385,18 +382,20 @@ pub fn guest_workdir_error(path: &str) -> Option<String> {
             ));
         }
     }
-    let top = path.split('/').nth(1).unwrap_or("");
-    if RESERVED_TOP_LEVEL.contains(&top) {
-        return Some(format!(
-            "guest workdir cannot be under /{top}: the sandbox needs it"
-        ));
+    decision.err().map(refusal_message)
+}
+
+/// The runtime's wording for a shared guest-workdir refusal.
+fn refusal_message(refusal: WorkdirRefusal) -> String {
+    match refusal {
+        WorkdirRefusal::Root => "guest workdir cannot be the sandbox root".to_string(),
+        WorkdirRefusal::ReservedTopLevel { directory } => {
+            format!("guest workdir cannot be under /{directory}: the sandbox needs it")
+        }
+        WorkdirRefusal::AgentHome => {
+            format!("guest workdir cannot be inside the agent home ({GUEST_HOME})")
+        }
     }
-    if path == GUEST_HOME || path.starts_with(&format!("{GUEST_HOME}/")) {
-        return Some(format!(
-            "guest workdir cannot be inside the agent home ({GUEST_HOME})"
-        ));
-    }
-    None
 }
 
 /// Whether `path` lies inside the agent home without being the default
@@ -1957,6 +1956,50 @@ mod tests {
         // A nested path inside the home is still refused: it would land in the
         // home bind rather than being a workdir of its own.
         assert!(guest_workdir_error("/home/agent/nested").is_some());
+    }
+
+    /// The reserved top-level list and the home refusal come from the shared
+    /// rule the CLI reads too; adding a root moves both sides.
+    #[test]
+    fn the_reserved_top_level_list_is_the_shared_one() {
+        for entry in rig_core::core::guest_workdir::reserved_top_level() {
+            let path = format!("/{entry}/app");
+            assert_eq!(
+                guest_workdir_error(&path),
+                Some(format!(
+                    "guest workdir cannot be under /{entry}: the sandbox needs it"
+                )),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            guest_workdir_error("/home/agent/project"),
+            Some(format!(
+                "guest workdir cannot be inside the agent home ({GUEST_HOME})"
+            ))
+        );
+        // The one path the callers disagree on: the runtime's default layout.
+        assert_eq!(guest_workdir_error(GUEST_WORKDIR), None);
+    }
+
+    #[test]
+    fn workdir_refusals_keep_their_messages() {
+        assert_eq!(
+            guest_workdir_error("relative/path"),
+            Some("guest workdir must be absolute: relative/path".to_string())
+        );
+        assert_eq!(
+            guest_workdir_error("/"),
+            Some("guest workdir cannot be the sandbox root".to_string())
+        );
+        assert_eq!(
+            guest_workdir_error("/home//double"),
+            Some("guest workdir must not contain empty segments: /home//double".to_string())
+        );
+        assert_eq!(
+            guest_workdir_error("/etc/../x"),
+            Some("guest workdir must not contain relative segments: /etc/../x".to_string())
+        );
     }
 
     #[test]
