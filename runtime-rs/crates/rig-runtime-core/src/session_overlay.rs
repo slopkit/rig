@@ -169,8 +169,11 @@ impl SessionRegistry {
             }
         };
         let record = &unpacked.record;
-        self.store()
-            .import_session_rows(&id, &unpacked.updates, &unpacked.logs)?;
+        let (store, into) = (self.store().clone(), id.clone());
+        let (updates, logs) = (unpacked.updates, unpacked.logs);
+        tokio::task::spawn_blocking(move || store.import_session_rows(&into, &updates, &logs))
+            .await
+            .map_err(|e| RigError::new(format!("the import task failed: {e}")))??;
         let taken: std::collections::HashSet<String> =
             self.list()?.into_iter().filter_map(|r| r.name).collect();
         let name = match options.name {
