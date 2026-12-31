@@ -23,14 +23,9 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/containers/default.nix"; digest = "732577e2df0208c55bf327df3a40be5061d8ada531c79e7758a7ce32a231bf84"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/deepseek/default.nix"; digest = "1198aa46308fbf67bb5d19d133c72d2f487826ee2b67b6b9922df355a9361bf4"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/echo/default.nix"; digest = "378d3f2fa5707c1bcbba4460174d2e57a25abc6814a36d41af3c884245eb668a"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/forge/default.nix"; digest = "edae3dab6c2159dba5d944960c46913b156e10458844f01d039ee3e1e2ee10ac"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/git-ssh/default.nix"; digest = "6250339c74f3e45495d83dccb66fc689ea9b88a2abe2eccfc1d4f7e9c7e82261"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/git/default.nix"; digest = "654d59b8caad16ecc6fdc0b608c8509c7ca8f1c2e1ff1a68a732cada693c8df8"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/github-skill/default.nix"; digest = "82b355b441ced740d22c0437d0d5dbb28cc52b05620a2facdb3d20bae26cca17"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/github-triggers/default.nix"; digest = "39dff62f1b32d24dbee0e64514726989d9b99b0a0a9b9b68a114b1336f94cb61"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/github/default.nix"; digest = "823af78a988c0e139200aec3c7c9f99f7f404e9c5a5f9d984268eeb5ce526c23"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/gitlab-triggers/default.nix"; digest = "9dd61d7858c5893120d0c2e20daf37f79035671d0ca247529f72e593d2ecf011"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/gitlab/default.nix"; digest = "be8add3eab89e0716d18ed299ea8322dce24f4716060a192003a1b98d3794144"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/go/default.nix"; digest = "6c35d7378e66b24922efe133e7a3af65d24225e2663a72326e7a74b9bd8c9d10"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/kubernetes/default.nix"; digest = "db6d539c6e69f079ceec8ba5cbec7a5dcb415e2a72692ae60b8512faaf4bbd2e"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/node/default.nix"; digest = "871e71ab1de9a2fbea1578698a3effe0d47ee051df5973d2e4b17050e6623722"; }
