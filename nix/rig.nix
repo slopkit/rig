@@ -5,13 +5,10 @@
 # so the box runs the CLI and runtime of the same commit and their versions
 # always agree (a CLI that finds a runtime of another version restarts it).
 #
-# nixpkgs' rustc builds them (1.99.1 at the pinned nixpkgs, older than the
-# release in rust-toolchain.toml), not the rust-overlay toolchain the release
-# scripts use; the box needs no reproducible release bytes. So code that needs a
-# newer release than nixpkgs has breaks this build and no other.
+# The Rust is that of rust-toolchain.toml, as in the release scripts.
 {
   lib,
-  rustPlatform,
+  callPackage,
   makeWrapper,
   pkg-config,
   dbus,
@@ -24,6 +21,7 @@
   version,
 }:
 let
+  rustPlatform = callPackage ./rust-platform.nix { };
   analyticsHash = "sha256-4BQd4jjBqKrv/FbV+tPV1hdH/SANthUTe1yLYdNQ9+k=";
   common = {
     inherit version src;
@@ -31,7 +29,7 @@ let
       pkg-config
       makeWrapper
     ];
-    # nixpkgs' rustPlatform makes -sys crates link system libraries
+    # nixpkgs' build hooks make -sys crates link system libraries
     # (zstd, sqlite) instead of building their vendored copies.
     buildInputs = [
       dbus

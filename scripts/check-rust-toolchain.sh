@@ -45,6 +45,7 @@ places=(
 flake_files=(
   scripts/lib/rust-toolchain.sh
   scripts/measure-rust-toolchains.sh
+  nix/rust-platform.nix
 )
 
 status=0
