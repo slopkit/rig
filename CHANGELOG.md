@@ -154,6 +154,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The `claude-code` layer takes Claude Code from npm, where Anthropic publishes the same program. Its download host refuses some rented servers with a 403, so agents with that layer could not be built there.
 - `disableNativeTools` holds in every workdir. OpenCode applies a workdir's own `opencode.json` after rig's rules, so one that allows all tools gave them back to agents such as `slack-agent`, the shell included.
 - Fixed `rig workspace update` without `--input`: current Nix read the bare path it was given as the name of an input and refused it.
 - `rig` checks a downloaded runtime against its `.sha256` before it writes the file. A download whose checksum differs leaves nothing in the cache.
