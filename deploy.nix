@@ -107,8 +107,8 @@ in
         # below opens them. Push cannot pass the downward API's status.hostIP,
         # so the node's addresses are listed. GitLab and the registry resolve
         # to omega's ingress (192.168.8.100) inside the pod, which serves every
-        # LAN-only host too, so it stays blocked: sessions get their public
-        # (Cloudflare) addresses instead. Cloudflare caps a request body at
+        # LAN-only host too, so it stays blocked (but for Pile's tester, below):
+        # sessions get their public (Cloudflare) addresses instead. Cloudflare caps a request body at
         # 100 MB, so a session cannot push a larger registry layer.
         RIG_SESSION_NET_DENY = "51.255.95.233/32;[2001:41d0:1004:25e9::/64]";
         RIG_SESSION_PUBLIC_DNS = "gitlab.techtailors.net,registry.techtailors.net";
@@ -138,6 +138,11 @@ in
               "51.255.95.233/32:tcp:80,443"
               "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
             ]
+            # Pile's tester compiles what it tries, and the Rust cache
+            # (mbx-cache.techtailors.net) is behind omega's ingress. This opens
+            # every other LAN-only host there to that one role too: the user's
+            # choice of 2026-12-31. Do not widen it to another role without asking.
+            ++ [ "${pile}|repo.slopkit.dev/agency-pile-tester=192.168.8.100/32:tcp:443" ]
             ++ (
               if preview then
                 [ ]

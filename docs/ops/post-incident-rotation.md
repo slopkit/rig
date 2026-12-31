@@ -699,6 +699,8 @@ The probe passes when:
 - It prints `data-refused`.
 - Every target is `blocked`: the metadata address, omega's ingress
   (192.168.8.100), and the node's (51.255.95.233) kubelet and API server.
+  Only `agency-pile-tester` on Pile's token reaches omega's ingress, for the
+  Rust cache.
 
 Delete the probe session and revoke the probe token, then clean up:
 
