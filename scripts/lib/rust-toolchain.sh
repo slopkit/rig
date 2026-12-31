@@ -33,9 +33,9 @@ rust_shell() {
   done
   exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
 let
-  overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
+  overlay = import (builtins.getFlake "github:oxalica/rust-overlay/a1f0647af3cee99ebb5588c72b326ec46437bd9f");
   pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
-  rust = pkgs.rust-bin.stable."1.99.1".default.override {
+  rust = pkgs.rust-bin.stable."1.101.0".default.override {
     targets = ['"$quoted_targets"'];
   };
 in [ rust '"$extra"' ]

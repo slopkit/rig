@@ -10,7 +10,7 @@
 #
 # `--toolchain pinned` reads the channel out of rust-toolchain.toml, so a
 # measurement cannot be labelled with a release the repo does not pin. Any other
-# channel is named the way rust-toolchain.toml names one (`1.99.1`,
+# channel is named the way rust-toolchain.toml names one (`1.101.0`,
 # `nightly-<date>`), and `current-stable` is rust-overlay's `stable.latest`. All
 # runs take the same rev-pinned flakes as scripts/build-*.sh, so only the
 # compiler differs between them.
@@ -47,7 +47,7 @@ Usage:
 
   --toolchain    compiler to measure (required): pinned (rust-toolchain.toml),
                  current-stable (rust-overlay stable.latest), or a channel such
-                 as 1.99.1 or nightly-2026-11-20
+                 as 1.101.0 or nightly-2026-11-20
   --rows         host (default), or all for host plus the three cross builds
   --cross-only   run only the three cross builds, using the scripts in
                  --scripts-dir and whatever toolchain those scripts pick
@@ -341,7 +341,7 @@ main() {
   if (( ! in_shell )); then
     exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
       let
-        overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
+        overlay = import (builtins.getFlake "github:oxalica/rust-overlay/a1f0647af3cee99ebb5588c72b326ec46437bd9f");
         pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
       in [ '"$rust_attr"' pkgs.gcc pkgs.hyperfine ]
     ' -c bash "$script" --in-shell --toolchain "$toolchain" --label "$label" --rows "$rows" --reps "$reps"
