@@ -172,7 +172,7 @@ pub(crate) async fn connect_ws_path(
         secure_connector()?
     });
     let (ws, _response) =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+        tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector)
             .await
             .map_err(|e| RigError::new(connect_error_message(&e.to_string(), endpoint)))?;
     Ok(ws)
@@ -251,7 +251,7 @@ async fn connect(
         secure_connector()?
     });
     let (ws, _response) =
-        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+        tokio_tungstenite::connect_async_tls_with_config(request, None, true, connector)
             .await
             .map_err(|e| RigError::new(format!("attach websocket error: {e}")))?;
     Ok(ws)

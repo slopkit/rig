@@ -278,6 +278,9 @@ fn probe_side(target: &SshTarget, side: Side) -> Result<(), String> {
 
 /// One loopback connection ↔ one `ssh` process.
 fn relay(stream: TcpStream, target: &SshTarget, side: Side) -> Result<(), RigError> {
+    // The runtime's own listeners do the same (`no_delay`): a small frame must
+    // not wait for the reader to acknowledge the one before it.
+    let _ = stream.set_nodelay(true);
     let mut child = spawn(target, side, false)?;
     let mut to_ssh = child.stdin.take().expect("piped");
     let mut from_ssh = child.stdout.take().expect("piped");
