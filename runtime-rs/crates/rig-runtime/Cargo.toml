@@ -41,4 +41,5 @@ mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 rig-client = { path = "../rig-client", features = ["acp"] }
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

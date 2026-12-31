@@ -13,4 +13,7 @@ if [ -r "$HOME/acp-session.json" ]; then
     args=(--resume "$id" --fork-session)
   fi
 fi
+if [ -r "$HOME/harness/claude/claude.sh" ]; then
+  exec sh "$HOME/harness/claude/claude.sh" "${args[@]}"
+fi
 exec claude "${args[@]}"

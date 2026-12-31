@@ -327,6 +327,7 @@ impl SessionRegistry {
                     .collect();
                 let mut roots = referenced_store.clone();
                 roots.extend(fresh.intersection(&registered).cloned());
+                roots.extend(nix_roots(&records).intersection(&registered).cloned());
                 match self.referenced_store_keep(&roots, &closure_of) {
                     Some(keep) => {
                         let mut doomed: Vec<String> = stale
@@ -727,6 +728,21 @@ fn store_basename(path: &str) -> &str {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("")
+}
+
+/// Basenames of the `nix` packages sessions mount: the runtime's own, which the
+/// next create mounts, and those the sessions started with, which are older
+/// after an upgrade. No session root depends on them. A recycled session starts
+/// over with the runtime's own.
+fn nix_roots(records: &[&SessionRecord]) -> HashSet<String> {
+    records
+        .iter()
+        .filter(|record| record.status != SessionStatus::Recycled)
+        .filter_map(|record| record.fs.as_ref()?.nix_bin.as_deref())
+        .filter_map(|bin| Path::new(bin).parent()?.file_name()?.to_str())
+        .map(str::to_string)
+        .chain(crate::session_fs::runtime_nix().map(|(_, name)| name))
+        .collect()
 }
 
 /// Store paths the local pulled-image index references.
@@ -1412,6 +1428,55 @@ mod tests {
         }
         assert!(!store_dir.join("orphan").exists());
         assert_eq!(report.store_paths, 1);
+    }
+
+    /// Sessions mount a `nix` no root depends on: the runtime's own, or an older
+    /// one when they started before an upgrade. Deleted, `nix` is gone from the
+    /// running sessions and the next create copies it again.
+    #[test]
+    fn gc_pass_retains_the_nix_sessions_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let own = crate::session_fs::runtime_nix().map(|(_, name)| name);
+        let own = own.as_deref().unwrap_or("no-nix-in-a-store-here");
+        let store_dir = dir.path().join("store/nix/store");
+        let paths = ["root", "oldnix", "oldnixdep", "recyclednix", own, "halfnix"];
+        for path in paths {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        // `halfnix`: a copy that was cut off, which no database registers.
+        nix_db(
+            &dir.path().join("store/nix/var/nix/db/db.sqlite"),
+            &[
+                ("root", &[]),
+                ("oldnix", &["oldnixdep"]),
+                ("oldnixdep", &[]),
+                ("recyclednix", &[]),
+                (own, &[]),
+            ],
+        );
+        for (id, status, nix) in [
+            ("s1", SessionStatus::Archived, "oldnix"),
+            ("s2", SessionStatus::Recycled, "recyclednix"),
+            ("s3", SessionStatus::Idle, "halfnix"),
+        ] {
+            let mut fs = fs_for("", "/nix/store/root");
+            fs.nix_bin = Some(format!("/nix/store/{nix}/bin"));
+            store.upsert(&record(id, status, None, Some(fs))).unwrap();
+        }
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        for kept in ["root", "oldnix", "oldnixdep"] {
+            assert!(store_dir.join(kept).exists(), "{kept} is still needed");
+        }
+        assert!(!store_dir.join("recyclednix").exists());
+        assert!(!store_dir.join("halfnix").exists());
+        if crate::session_fs::runtime_nix().is_some() {
+            assert!(store_dir.join(own).exists(), "the runtime's own nix");
+            assert_eq!(report.store_paths, 2);
+        }
     }
 
     /// A create holds its roots from resolve to the record write; GC keeps
