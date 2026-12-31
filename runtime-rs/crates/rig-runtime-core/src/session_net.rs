@@ -234,20 +234,26 @@ pub fn pasta_args(net: NetRef) -> Vec<String> {
 
 /// `/proc/<pid>/net/route` shows the namespace's own table.
 fn has_default_route(net: NetRef) -> bool {
-    let v4 = std::fs::read_to_string(format!("/proc/{}/net/route", net.pid))
-        .map(|text| {
-            text.lines()
-                .skip(1)
-                .any(|line| line.split_whitespace().nth(1) == Some("00000000"))
-        })
-        .unwrap_or(false);
-    let v6 = std::fs::read_to_string(format!("/proc/{}/net/ipv6_route", net.pid))
-        .map(|text| {
-            text.lines()
-                .any(|line| line.starts_with("00000000000000000000000000000000 00"))
-        })
-        .unwrap_or(false);
-    v4 || v6
+    let table = |name: &str| {
+        std::fs::read_to_string(format!("/proc/{}/net/{name}", net.pid)).unwrap_or_default()
+    };
+    ipv4_default_route(&table("route")) || ipv6_default_route(&table("ipv6_route"))
+}
+
+fn ipv4_default_route(table: &str) -> bool {
+    table
+        .lines()
+        .skip(1)
+        .any(|line| line.split_whitespace().nth(1) == Some("00000000"))
+}
+
+/// Not the unreachable `::/0` through `lo` that the kernel lists in every
+/// namespace, also in one with no connection at all.
+fn ipv6_default_route(table: &str) -> bool {
+    table.lines().any(|line| {
+        line.starts_with("00000000000000000000000000000000 00 ")
+            && line.split_whitespace().last() != Some("lo")
+    })
 }
 
 /// Nameservers of the pod's `/etc/resolv.conf`, which sessions get too.
@@ -1275,6 +1281,25 @@ pub fn socket_addr(host: &str, port: u16) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As `unshare -rn` and pasta show them (Linux 7.3).
+    #[test]
+    fn a_namespace_without_a_connection_has_no_default_route() {
+        let empty = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";
+        let routed = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000400 00000002 00000000 00000003     tap0\n";
+        let near = "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001     tap0\n";
+        assert!(!ipv6_default_route(empty));
+        assert!(!ipv6_default_route(&format!("{near}{empty}{empty}")));
+        assert!(ipv6_default_route(&format!("{near}{routed}{empty}")));
+
+        let head =
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let near = "tap0\t0000FEA9\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        let routed = "tap0\t00000000\t0202FEA9\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert!(!ipv4_default_route(head));
+        assert!(!ipv4_default_route(&format!("{head}{near}")));
+        assert!(ipv4_default_route(&format!("{head}{routed}{near}")));
+    }
 
     #[test]
     fn the_firewall_blocks_the_pod_and_metadata_and_dns() {

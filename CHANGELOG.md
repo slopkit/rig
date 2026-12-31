@@ -157,6 +157,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `rig acp --ticket` keeps a saved runner's pinned DID when the runner does not answer `/.well-known/rig`.
 - `rig acp --ticket --editor zed` stops with an error when Zed's `settings.json` exists and cannot be read, and leaves the file as it is.
 - A `config.toml` that cannot be read or parsed turns telemetry off. A missing one still means on.
+- A session whose network comes up slowly no longer stops the whole runtime, sessions that start at the same time start side by side, and a session is ready only once its network is.
 - A streamed turn that ends in an error adds only the error to the transcript. Its updates were written a second time.
 - Session git status, the list of untracked files and the file list give names with accents, quotes and ` -> ` as they are, not as git quotes them.
 - A trigger whose prompt file cannot be read answers 500 and says so in the session's trigger log. It queued an empty turn.
