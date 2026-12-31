@@ -469,7 +469,7 @@ pub(super) fn build_agent(
                     .lock()
                     .expect("acp live sessions")
                     .remove(&session.id);
-                if let Some((relay, _)) = relay {
+                if let Some((Some(relay), _)) = relay {
                     relay.end();
                 }
                 // A client that opened a session someone else started (a
@@ -583,9 +583,10 @@ pub(super) fn build_agent(
                         .live_sessions
                         .lock()
                         .expect("acp live sessions");
-                    let first = !live.contains_key(&id);
+                    let (relay, _) = live.entry(id).or_default();
+                    let first = relay.is_none();
                     if first {
-                        live.insert(id, (RelayBarrier(barrier), 0));
+                        *relay = Some(RelayBarrier(barrier));
                     }
                     first
                 };
@@ -1865,6 +1866,108 @@ mod tests {
         }
     }
 
+    /// Prompt a session with no harness to run: its turn ends at once.
+    fn prompt_of(load: &Value) -> Value {
+        json!({
+            "sessionId": load["sessionId"],
+            "prompt": [{"type": "text", "text": "go"}],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_turn_answers_before_it_sends_the_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        for loaded in [false, true] {
+            let dir = crate::test_support::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let (workdir, load) = repository_session(&state, dir.path());
+            let mut wire = Wire::connect(state.registry.clone());
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            if loaded {
+                wire.call("session/load", load.clone()).await;
+                wire.frames().await;
+            }
+            std::fs::write(workdir.join("tracked.txt"), "newer\n").expect("write");
+            let answer = format!("answer {}", wire.send("session/prompt", prompt_of(&load)));
+
+            let frames = wire.frames().await;
+            let names = frame_names(&frames);
+            assert!(
+                names.ends_with(&[
+                    "_rig/session_context".into(),
+                    answer,
+                    "_rig/git_status".into(),
+                    "_rig/file_diff".into()
+                ]),
+                "loaded: {loaded}, {names:?}"
+            );
+            let diff = frames[frames.len() - 1]["params"]["diff"]["diff"].as_str();
+            assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_last_of_two_quick_turns_sends_its_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (workdir, load) = repository_session(&state, dir.path());
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/prompt", prompt_of(&load)).await;
+        std::fs::write(workdir.join("tracked.txt"), "newer\n").expect("write");
+        let answer = format!("answer {}", wire.send("session/prompt", prompt_of(&load)));
+
+        let frames = wire.frames().await;
+        let names = frame_names(&frames);
+        assert!(
+            names.ends_with(&[answer, "_rig/git_status".into(), "_rig/file_diff".into()]),
+            "{names:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "_rig/file_diff")
+                .count(),
+            1,
+            "{names:?}"
+        );
+        let diff = frames[frames.len() - 1]["params"]["diff"]["diff"].as_str();
+        assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
+    }
+
+    #[tokio::test]
+    async fn a_session_loaded_after_a_prompt_is_followed() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, "echo", None);
+        let store = SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Idle;
+        store.upsert(&record).expect("upsert");
+        let load = json!({
+            "sessionId": id, "cwd": "/w", "mcpServers": [],
+            "_meta": {"rig": {"resume": false}},
+        });
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/prompt", prompt_of(&load)).await;
+        wire.call("session/load", load).await;
+        wire.frames().await;
+        state.registry.bridge().push_update(
+            &id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "live"},
+            }),
+        );
+        assert_eq!(frame_names(&wire.frames().await), ["session/update"]);
+    }
+
     #[tokio::test]
     async fn a_turns_git_state_is_not_followed_by_that_of_an_earlier_load() {
         if !sandboxed_git_available() {
@@ -1873,10 +1976,7 @@ mod tests {
         let dir = crate::test_support::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let (workdir, load) = repository_session(&state, dir.path());
-        let prompt = json!({
-            "sessionId": load["sessionId"],
-            "prompt": [{"type": "text", "text": "go"}],
-        });
+        let prompt = prompt_of(&load);
         let mut wire = Wire::connect(state.registry.clone());
         wire.call("initialize", json!({"protocolVersion": 1})).await;
         wire.call("session/load", load).await;
@@ -1888,10 +1988,18 @@ mod tests {
         let frames = wire.frames().await;
         let names = frame_names(&frames);
         assert!(
-            names.ends_with(&["_rig/git_status".into(), "_rig/file_diff".into(), answer]),
+            names.ends_with(&[answer, "_rig/git_status".into(), "_rig/file_diff".into()]),
             "{names:?}"
         );
-        let diff = frames[frames.len() - 2]["params"]["diff"]["diff"].as_str();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "_rig/file_diff")
+                .count(),
+            1,
+            "{names:?}"
+        );
+        let diff = frames[frames.len() - 1]["params"]["diff"]["diff"].as_str();
         assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
     }
 
