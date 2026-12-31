@@ -153,6 +153,7 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: true,
+        session_uses: Default::default(),
         acp_http: Default::default(),
     }
 }
