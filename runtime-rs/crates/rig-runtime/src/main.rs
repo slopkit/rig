@@ -22,6 +22,8 @@ use rig_runtime_core::{
 use serde_json::json;
 
 mod acp_transport;
+#[cfg(target_os = "linux")]
+mod allocator;
 mod auth;
 #[cfg(test)]
 mod client_tests;
@@ -126,6 +128,8 @@ fn main() {
     // `__rig-sandbox …`: this binary as the session sandbox helper. It must run
     // before any thread exists, so before the tokio runtime.
     rig_runtime_core::session_ns::helper_main();
+    #[cfg(target_os = "linux")]
+    allocator::return_freed_memory();
     rig_runtime_core::session_ns::enable_helper();
     let config = match RuntimeConfig::from_env() {
         Ok(config) => config,
