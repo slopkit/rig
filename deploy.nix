@@ -64,7 +64,7 @@ in
         # reaches a session only when its layers declare it, so the agency-*
         # lines hold what any role may get and name no role: which role gets
         # what is decided by its layers, in agency.
-        # slack-agent, gawk, memory-ask and deepwriter are rig's
+        # slack-agent, gawk, memory-ask, deepwriter and airgap-opencode are rig's
         # own and run as the operator (memory-ask sessions on MEM_ASK_TOKEN
         # carry their model key in that token's bag). A role's per-role PAT,
         # in its token's bag or the session env, still wins over GITLAB_TOKEN.
@@ -92,6 +92,7 @@ in
           "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
+          "operator|repo.slopkit.dev/airgap-opencode=DEEPSEEK_API_KEY"
           "jwt:db1440a0557a4e61a01ad92c0bf85591|repo.slopkit.dev/*=DEEPSEEK_API_KEY"
         ];
         # What the administrator's personal homes reach: the operator's own

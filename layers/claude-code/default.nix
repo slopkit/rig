@@ -60,6 +60,7 @@ in
     claude
     adapter
   ];
+  materializeGenerator = import ./files.nix;
 
   # SecretSpec has no "one of" constraint, so both are optional and
   # `harness/claude/acp.sh` refuses to start without either (or a login the
