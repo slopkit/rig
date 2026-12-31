@@ -185,6 +185,9 @@ async fn serve(config: RuntimeConfig) {
         Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
+    if let Err(err) = rig_runtime_core::store::SessionStore::checkpoint_beside(&config.data_dir) {
+        rig_runtime_core::log::runtime_log(err.message);
+    }
     registry.set_transcript_retention(std::time::Duration::from_millis(
         config.transcript_retention_ms,
     ));
