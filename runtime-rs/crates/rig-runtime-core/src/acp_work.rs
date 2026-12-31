@@ -820,15 +820,7 @@ mod tests {
     /// One ACP agent on a real child process: it answers `initialize`, then
     /// either `session/load` or `session/new` depending on `script`.
     async fn connect(script: &str, resume: Option<&str>) -> (AcpWorkClient, tokio::process::Child) {
-        connect_with(script, &[], resume).await
-    }
-
-    async fn connect_with(
-        script: &str,
-        mcp_servers: &[Value],
-        resume: Option<&str>,
-    ) -> (AcpWorkClient, tokio::process::Child) {
-        connect_within(5_000, script, mcp_servers, resume).await
+        connect_within(5_000, script, &[], resume).await
     }
 
     async fn connect_within(
@@ -933,7 +925,7 @@ done
         );
         let servers =
             [json!({"name": "diagram", "command": "/bin/diagram", "args": ["-u"], "env": []})];
-        let (client, _child) = connect_with(&script, &servers, Some("previous-1")).await;
+        let (client, _child) = connect_within(5_000, &script, &servers, Some("previous-1")).await;
         client.close();
         let requests: Vec<Value> = std::fs::read_to_string(&log)
             .expect("requests")

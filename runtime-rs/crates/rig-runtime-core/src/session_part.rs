@@ -1,5 +1,4 @@
 //! Map an ACP session update onto a Session-tab part (text + optional tool).
-//! Ported from `runtime/src/session-part.ts`.
 
 use serde_json::Value;
 

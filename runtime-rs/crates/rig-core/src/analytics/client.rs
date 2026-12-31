@@ -12,6 +12,7 @@ use slopkit_analytics::{create_analytics, Analytics, AnalyticsOptions, EventCall
 use tokio::task::JoinHandle;
 
 use crate::core::async_rt::{block_on, spawn};
+use crate::core::env::env_first;
 
 use super::config;
 use super::event::{metrics_from_event, AnalyticsEvent, MetricPoint as RigMetricPoint};
@@ -37,14 +38,10 @@ pub fn analytics_host(url: &str) -> String {
 pub fn resolve_options() -> DispatchOptions {
     let cfg = config::load().unwrap_or_default();
 
-    let host_source = crate::core::env::var("COLLECTOR_ANALYTICS_INGEST_URL")
-        .ok()
-        .filter(|value| !value.is_empty())
+    let host_source = env_first(&["COLLECTOR_ANALYTICS_INGEST_URL"])
         .or(cfg.ingest_url)
         .unwrap_or_else(|| DEFAULT_ANALYTICS_HOST.to_string());
-    let write_key = crate::core::env::var("COLLECTOR_ANALYTICS_WRITE_KEY")
-        .ok()
-        .filter(|value| !value.is_empty())
+    let write_key = env_first(&["COLLECTOR_ANALYTICS_WRITE_KEY"])
         .or(cfg.write_key)
         .unwrap_or_else(|| DEFAULT_ANALYTICS_WRITE_KEY.to_string());
 

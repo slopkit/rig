@@ -236,9 +236,6 @@ mod tests {
     use axum::http::StatusCode;
     use rig_runtime_core::tokens::TokenSpec;
 
-    /// Every scope against the routes that exist today. The matrix is the guard
-    /// for the one-token-model refactor: a route that stops checking a scope, or
-    /// a token that starts satisfying one it was not minted with, fails here.
     #[test]
     fn enter_routes_are_the_ones_rig_shell_calls() {
         use axum::http::Method;

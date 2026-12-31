@@ -68,9 +68,7 @@ pub fn closure_for_system(
     want: NixSystem,
 ) -> Result<CardSystemClosure, RigError> {
     if let Some(found) = try_closure_for_system(card, want) {
-        if found.store_path.is_some() {
-            return Ok(found);
-        }
+        return Ok(found);
     }
     let mut have: Vec<String> = Vec::new();
     if let Some(system) = &card.system {

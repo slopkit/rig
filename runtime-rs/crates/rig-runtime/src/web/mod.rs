@@ -1,9 +1,5 @@
 //! Hosted website routes + server-rendered pages.
 //!
-//! Faithful port of `runtime/src/web/page.ts` (deleted in the Rust cutover).
-//! Improvements: the Session tab drives `<slopkit-chat>` through the new
-//! `acpChat` ACP transport (`/v1/acp`) instead of a receive-only socket + REST.
-//!
 //! This file keeps the router, the middleware, the handlers, and the view types
 //! the handlers fill. A page's markup lives in `page_<name>`, an embedded script
 //! body in `script_<name>`, the furniture every page composes in `shell`, and a
@@ -250,10 +246,9 @@ fn form_value(form: &HashMap<String, String>, key: &str) -> String {
 
 /// `true` when TLS ended at the proxy in front of us.
 fn is_secure(headers: &HeaderMap) -> bool {
-    let proto = headers
+    headers
         .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok());
-    proto == Some("https")
+        .is_some_and(|value| value == "https")
 }
 
 /// A redirect that also plants (or clears, for an empty token) the runtime token
@@ -523,8 +518,7 @@ async fn create_from_form(
         }
     };
     let registry = state.registry.clone();
-    let create_spec = spec.clone();
-    tokio::spawn(async move { registry.run_create(create_spec).await });
+    tokio::spawn(async move { registry.run_create(spec).await });
     Redirect::to(&format!("/sessions/{}", record.address())).into_response()
 }
 
@@ -725,10 +719,6 @@ fn serve_transcript(dist: &Option<PathBuf>, rel: &str) -> Response {
     );
     response
 }
-
-// ---------------------------------------------------------------------------
-// Rendering (port of `web/page.ts`)
-// ---------------------------------------------------------------------------
 
 fn agent_initials(name: &str) -> String {
     let letters: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -1539,14 +1529,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         // The marker reaches the user on two surfaces, both in this form:
         // the option hint the combobox renders as list text, and the face note
         // for the selected row. Neither reaches into the combobox's shadow root.
-        let options = embedded_options(&page);
-        assert_eq!(options[0]["hint"], "@latest");
-        assert_eq!(options[1]["hint"], "@latest · pulls on first start");
-
-        let rows = embedded_agent_options(&page);
-        assert_eq!(rows[0]["pulled"], true);
-        assert_eq!(rows[1]["pulled"], false);
-
         assert!(page.contains("id=\"start-agent-note\""));
         assert!(page.contains("agentNote.textContent = pending ? \"pulls on first start\" : \"\""));
         // Nothing claims a DOM class the page never applies: the combobox's

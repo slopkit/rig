@@ -22,7 +22,6 @@
   };
   files."bin/kit-ssh-setup" = {
     source = ./kit-ssh-setup.sh;
-    mergeable = false;
   };
   files."AGENTS.md" = {
     source = ./AGENTS.md;

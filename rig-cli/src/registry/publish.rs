@@ -30,7 +30,6 @@ use crate::registry::cache_sync::{
     CardPullSizes,
 };
 
-// `cli/commands/publish.rs` imports this from `publish`; the type lives with the cache sync.
 pub(crate) use crate::registry::cache_sync::SyncedCache;
 
 use crate::registry::card_build::{
@@ -1266,8 +1265,6 @@ pub fn plan_publish_all(
             skipped.reason
         ));
     }
-    let layers = selection.layers.into_iter();
-    let agents = selection.agents.into_iter();
     Ok(PublishPlan {
         repo: parse_image_ref(
             &format!("{}/layers/any:latest", repo.trim_end_matches('/')),
@@ -1275,9 +1272,16 @@ pub fn plan_publish_all(
             ImageKind::Layer,
         )?
         .repo,
-        images: layers
+        images: selection
+            .layers
+            .into_iter()
             .map(|name| (ImageKind::Layer, name))
-            .chain(agents.map(|name| (ImageKind::Agent, name)))
+            .chain(
+                selection
+                    .agents
+                    .into_iter()
+                    .map(|name| (ImageKind::Agent, name)),
+            )
             .collect(),
         tags: normalize_publish_tags(tags),
         probe: TagProbe::Primary,

@@ -478,7 +478,6 @@ pub(super) async fn run_prompt_turn(
     let mut updates_open = true;
     let mut cancel_open = true;
 
-    let notification_session = client_session;
     let send_update = |update: Value| {
         if relay.is_some() {
             return;
@@ -486,7 +485,7 @@ pub(super) async fn run_prompt_turn(
         if update_turn_id(&update) != Some(turn_id.as_str()) {
             return;
         }
-        if let Some(notification) = notification_for(&notification_session, &update) {
+        if let Some(notification) = notification_for(&client_session, &update) {
             let _ = cx.send_notification(notification);
         }
     };

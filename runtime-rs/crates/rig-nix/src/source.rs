@@ -9,6 +9,7 @@ use rnix::ast::{self, HasEntry};
 use rnix::Root;
 use rowan::ast::AstNode as _;
 
+use crate::eval::nix_string;
 use crate::Error;
 
 /// Significant (non-trivia) tokens of Nix source: comments and whitespace are
@@ -139,8 +140,8 @@ pub fn declare_flake_input(text: &str, name: &str, url: &str) -> Result<String, 
     let offset = usize::from(l_curly.text_range().end());
     let declaration = format!(
         "\n  inputs.{}.url = {};\n",
-        json_string(name),
-        json_string(url)
+        nix_string(name),
+        nix_string(url)
     );
     let mut out = String::with_capacity(text.len() + declaration.len());
     out.push_str(&text[..offset]);
@@ -177,11 +178,6 @@ fn attr_name(attr: &ast::Attr) -> Option<String> {
         }
         ast::Attr::Dynamic(_) => None,
     }
-}
-
-/// Quote a value the way `JSON.stringify` does, for the generated declaration.
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
 }
 
 #[cfg(test)]

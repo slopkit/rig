@@ -1,5 +1,4 @@
 //! Harness runner: run/service mode, NDJSON HTTP delivery, per-session FIFO.
-//! Ported from `runtime/src/harness-runner.ts`.
 
 use std::collections::HashMap;
 use std::path::Path;

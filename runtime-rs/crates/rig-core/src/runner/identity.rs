@@ -167,7 +167,10 @@ impl RunnerIdentity {
 
     /// Encrypt `plain` to this runner alone.
     pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, RigError> {
-        let recipient = age::ssh::Recipient::from_str_lossy(&self.ssh_public_key())?;
+        let recipient: age::ssh::Recipient = self
+            .ssh_public_key()
+            .parse()
+            .map_err(|e| RigError::new(format!("invalid SSH recipient: {e:?}")))?;
         let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as _))
             .map_err(|e| RigError::new(format!("cannot encrypt: {e}")))?;
         let mut out = Vec::with_capacity(plain.len() + 256);
@@ -193,17 +196,6 @@ impl RunnerIdentity {
         std::io::Read::read_to_end(&mut reader, &mut plain)
             .map_err(|e| RigError::new(format!("cannot decrypt: {e}")))?;
         Ok(plain)
-    }
-}
-
-trait FromStrLossy: Sized {
-    fn from_str_lossy(line: &str) -> Result<Self, RigError>;
-}
-
-impl FromStrLossy for age::ssh::Recipient {
-    fn from_str_lossy(line: &str) -> Result<Self, RigError> {
-        line.parse()
-            .map_err(|e| RigError::new(format!("invalid SSH recipient: {e:?}")))
     }
 }
 

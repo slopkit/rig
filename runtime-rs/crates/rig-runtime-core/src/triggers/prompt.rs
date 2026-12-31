@@ -402,7 +402,7 @@ async fn settle_trigger_session(
     }
     if is_terminal(&session) {
         let why = format!("settled to {}", session.status.as_str());
-        return reject(registry, &session, why);
+        return reject(&session, why);
     }
     // The trigger's env can carry a fresher credential than the one the
     // session was created with. A failed restart leaves the services stopped;
@@ -459,7 +459,7 @@ async fn create_trigger_session(
                 "failed to create: {}",
                 session.error.clone().unwrap_or_default()
             );
-            reject(registry, &session, why)
+            reject(&session, why)
         }
         Ok(session) => ResolvedTriggerSession {
             status: 202,
@@ -480,25 +480,20 @@ impl ResolvedTriggerSession {
     }
 }
 
-fn reject(
-    registry: &SessionRegistry,
-    session: &SessionRecord,
-    why: String,
-) -> ResolvedTriggerSession {
+fn reject(session: &SessionRecord, why: String) -> ResolvedTriggerSession {
     let message = format!(
         "trigger prompt rejected: session '{}' {why}",
         session.address()
     );
     runtime_log(&message);
-    append_trigger(registry, &session.id, &format!("{message}\n"));
+    append_trigger(&session.id, &format!("{message}\n"));
     ResolvedTriggerSession {
         status: 409,
         session: Some(session.clone()),
     }
 }
 
-fn append_trigger(registry: &SessionRegistry, session_id: &str, text: &str) {
-    let _ = registry;
+fn append_trigger(session_id: &str, text: &str) {
     session_log_store().append(
         session_id,
         LogAppend::process(ProcessChannel::Stdout, text.to_string()).category(LogCategory::Trigger),
@@ -562,7 +557,7 @@ pub async fn deliver_trigger_prompts(
                     session.address()
                 );
                 runtime_log(&message);
-                append_trigger(registry, &session.id, &format!("{message}\n"));
+                append_trigger(&session.id, &format!("{message}\n"));
                 return ResolvedTriggerSession {
                     status: 500,
                     session: Some(session),
@@ -577,7 +572,7 @@ pub async fn deliver_trigger_prompts(
             prompt.len()
         );
         runtime_log(&message);
-        append_trigger(registry, &session.id, &format!("{message}\n"));
+        append_trigger(&session.id, &format!("{message}\n"));
         if let Err(err) = registry
             .enqueue_turn(
                 session.clone(),

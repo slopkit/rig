@@ -2314,7 +2314,7 @@ mod tests {
             Some("slack-agent:slack:webhooks/slack")
         );
         assert_eq!(
-            tenants(&settled),
+            crate::session_secrets::tenants_of_session(&settled),
             ["trigger:slack-agent:slack:webhooks/slack"]
         );
     }
@@ -2340,7 +2340,7 @@ mod tests {
             assert_eq!(stored.trigger_key.as_deref(), trigger);
             assert_eq!(stored.creator_token.as_deref(), creator);
             assert_ne!(
-                tenants(&stored),
+                crate::session_secrets::tenants_of_session(&stored),
                 ["operator"],
                 "never the runtime's operator"
             );

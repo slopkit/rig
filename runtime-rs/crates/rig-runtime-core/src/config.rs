@@ -172,7 +172,7 @@ impl RuntimeConfig {
 }
 
 /// `$RIG_DATA_DIR`/`$KIT_DATA_DIR`, else `$XDG_DATA_HOME/rig`, else
-/// `~/.local/share/rig` — matching the TypeScript `kitDataDir()`.
+/// `~/.local/share/rig`.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = env_first(&["RIG_DATA_DIR", "KIT_DATA_DIR"]) {
         return PathBuf::from(dir);

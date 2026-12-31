@@ -186,28 +186,6 @@ pub fn upload_path(home: &Path, relative: &str) -> Result<(PathBuf, String), Rig
     Ok((host, guest))
 }
 
-/// Resolve a virtual path to a host path without canonicalizing. Kept private
-/// to tests; the public API returns previews.
-#[cfg(test)]
-fn resolve(
-    home: &Path,
-    workdir: &Path,
-    guest_workdir: &str,
-    virtual_path: &str,
-) -> Option<PathBuf> {
-    let relative = virtual_path.trim_start_matches('/');
-    let workdir_prefix = format!("{}/", guest_workdir.trim_start_matches('/'));
-    let (root, rest) = if let Some(rest) = relative.strip_prefix(&workdir_prefix) {
-        (workdir, rest)
-    } else {
-        (home, relative.strip_prefix("home/agent/")?)
-    };
-    if rest.split('/').any(|part| part == "..") {
-        return None;
-    }
-    Some(root.join(rest))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,27 +347,6 @@ mod tests {
         assert_eq!(preview.content, "fn main() {}\n");
         // The old default prefix no longer resolves for this session.
         assert!(read_file(&home, &workdir, guest, "home/agent/workdir/main.rs").is_err());
-    }
-
-    #[test]
-    fn resolve_stays_inside_the_roots() {
-        let (_dir, home, workdir) = fixture();
-        assert_eq!(
-            resolve(
-                &home,
-                &workdir,
-                crate::bwrap::GUEST_WORKDIR,
-                "home/agent/workdir/main.rs"
-            ),
-            Some(workdir.join("main.rs"))
-        );
-        assert!(resolve(
-            &home,
-            &workdir,
-            crate::bwrap::GUEST_WORKDIR,
-            "home/agent/../escape"
-        )
-        .is_none());
     }
 
     #[test]

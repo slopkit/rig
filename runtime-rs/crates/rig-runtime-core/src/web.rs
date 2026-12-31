@@ -3,8 +3,6 @@
 //!
 //! Credentials themselves live in [`crate::tokens`]; the generated avatar mark
 //! lives in [`rig_core::core::avatar`].
-//!
-//! Ported from `runtime/src/web/*.ts`.
 
 use std::collections::HashMap;
 use std::path::Path;

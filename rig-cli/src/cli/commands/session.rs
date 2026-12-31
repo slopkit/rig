@@ -20,7 +20,6 @@ use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
 use rig_core::session_wire::{CreateSessionRequest, SessionWork, WorkdirSpec};
 
-/// One row per session, matching `formatSessionRows` in the TypeScript CLI.
 pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
     if sessions.is_empty() {
         return "(no sessions)".to_string();

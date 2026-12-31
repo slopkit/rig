@@ -922,15 +922,7 @@ mod tests {
         std::sync::Arc<crate::sessions::SessionRegistry>,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let registry = crate::sessions::SessionRegistry::new(
-            dir.path(),
-            dir.path(),
-            crate::sessions::LifecycleDefaults {
-                idle_timeout_ms: 0,
-                recycle_after_ms: 0,
-            },
-        )
-        .unwrap();
+        let registry = registry_at(dir.path());
         (dir, registry)
     }
 

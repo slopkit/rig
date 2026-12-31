@@ -56,8 +56,6 @@ enum AgentSource {
     Catalog(String),
 }
 
-use crate::backends::Fetch as Registries;
-
 /// A root runtime fetches an image as itself, on the pod network: a tenant's
 /// ref naming any host would reach LAN, cluster and metadata addresses and
 /// read the answer back in the error. So a tenant names only a registry the
@@ -183,7 +181,7 @@ impl NixBackend {
         agent: &str,
         workspace: Option<&str>,
         pull: Option<PullPolicy>,
-        registries: Registries,
+        registries: Fetch,
     ) -> Result<ResolvedOutputs, RigError> {
         let backend = NixBackend {
             workspace_root: match workspace {
@@ -203,15 +201,15 @@ impl NixBackend {
                 session_agent_source(&agent, &backend.workspace_root)
             };
             match source {
-                AgentSource::Image(reference) if registries == Registries::StoreOnly => {
+                AgentSource::Image(reference) if registries == Fetch::StoreOnly => {
                     backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), registries)
                 }
                 AgentSource::Image(reference) => {
                     backend.resolve_image_outputs(&reference, pull, registries)
                 }
-                AgentSource::Catalog(_) if registries == Registries::StoreOnly => Err(
-                    RigError::new("an unauthenticated request builds no catalog agent"),
-                ),
+                AgentSource::Catalog(_) if registries == Fetch::StoreOnly => Err(RigError::new(
+                    "an unauthenticated request builds no catalog agent",
+                )),
                 AgentSource::Catalog(name) => {
                     catalog_build_refusal(&backend.workspace_root, &backend.data_dir)?;
                     backend.resolve_catalog_outputs(&name)
@@ -226,7 +224,7 @@ impl NixBackend {
         &self,
         reference: &str,
         pull: Option<PullPolicy>,
-        registries: Registries,
+        registries: Fetch,
     ) -> Result<ResolvedOutputs, RigError> {
         if !is_session_image_ref(reference) {
             return Err(RigError::new(format!("not an image ref: {reference}")));
@@ -285,12 +283,12 @@ impl NixBackend {
         &self,
         reference: &str,
         system: rig_nix::system::NixSystem,
-        registries: Registries,
+        registries: Fetch,
     ) -> Result<(PullResult, RealizedImage), RigError> {
         match registries {
-            Registries::Any => {}
-            Registries::Trusted => untrusted_pull_refusal(reference)?,
-            Registries::StoreOnly => {
+            Fetch::Any => {}
+            Fetch::Trusted => untrusted_pull_refusal(reference)?,
+            Fetch::StoreOnly => {
                 return Err(RigError::new(format!(
                     "{reference} is not in this runtime's store"
                 )))
@@ -594,7 +592,7 @@ impl Backend for NixBackend {
                     &spec.agent,
                     spec.workspace.as_deref(),
                     spec.pull,
-                    Registries::for_tenants(&tenants),
+                    Fetch::for_tenants(&tenants),
                 )
                 .await?;
             // Live until the registry writes the record that names them
@@ -766,9 +764,7 @@ impl Backend for NixBackend {
     }
 
     async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        stop_session_services(record).await;
-        stop_secret_guard_socket(&record.id);
-        crate::session_ns::stop_session_namespace(&record.id);
+        self.park(record).await?;
         record.status = SessionStatus::Stopped;
         Ok(())
     }
@@ -1154,8 +1150,6 @@ mod tests {
     #[test]
     fn a_catalog_ref_create_realizes_and_records_the_image() {
         use crate::test_support::{repo_config_lock, EnvVarGuard};
-        use rig_core::registry::local_images::open_rig_db;
-        use rig_nix::system::host_nix_system;
         let _lock = repo_config_lock();
         let dir = tempfile::tempdir().unwrap();
         let system = host_nix_system().expect("host system");
@@ -1184,21 +1178,20 @@ mod tests {
         let _env = EnvVarGuard::set_config(&cfg);
 
         let reference = format!("{repo}/agents/operator/tags/latest");
-        let never =
-            backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), Registries::Any);
+        let never = backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), Fetch::Any);
         assert!(
             never.is_err_and(|e| e.message.contains("--pull never")),
             "never refuses an image that was never pulled"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let outputs = backend
-            .resolve_image_outputs(&reference, None, Registries::Any)
+            .resolve_image_outputs(&reference, None, Fetch::Any)
             .expect("a reachable repo with a realized store path resolves");
         let fetched = hits.load(std::sync::atomic::Ordering::SeqCst);
         assert!(fetched > 0, "a moving tag asks the registry first");
         for policy in [PullPolicy::Missing, PullPolicy::Never] {
             let again = backend
-                .resolve_image_outputs(&reference, Some(policy), Registries::Any)
+                .resolve_image_outputs(&reference, Some(policy), Fetch::Any)
                 .expect("a pulled image resolves from the inventory");
             assert_eq!(again.root, outputs.root);
         }
@@ -1208,7 +1201,7 @@ mod tests {
             "missing and never resolve a pulled image offline"
         );
         backend
-            .resolve_image_outputs(&reference, Some(PullPolicy::Always), Registries::Any)
+            .resolve_image_outputs(&reference, Some(PullPolicy::Always), Fetch::Any)
             .expect("always pulls again");
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > fetched);
         assert_eq!(
@@ -1239,7 +1232,7 @@ mod tests {
         .unwrap();
         let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         let current = backend
-            .resolve_image_outputs(&old, None, Registries::Any)
+            .resolve_image_outputs(&old, None, Fetch::Any)
             .expect("the old spelling resolves to the current pull");
         assert_eq!(current.root, outputs.root);
         assert!(

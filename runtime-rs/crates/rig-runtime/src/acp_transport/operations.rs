@@ -27,7 +27,7 @@ use crate::workdir_authority::{home_mapping, MappedWorkdir};
 
 use super::admission::{
     adopt_acp_creator, allowed_session, authorized_session, caller_bag, caller_of, creator_of,
-    reaches, reseal, token_scope, SharedScope, META_SESSION_TOKEN,
+    reseal, token_scope, SharedScope, META_SESSION_TOKEN,
 };
 use super::notifications::{
     expired_notice, relay_session_updates, run_prompt_turn, send_ext, send_git_state_later,
@@ -110,10 +110,6 @@ struct ConnectionContext {
 }
 
 impl ConnectionContext {
-    fn reaches(&self, token: &Token, record: &SessionRecord) -> bool {
-        reaches(token, record)
-    }
-
     /// Every session, whoever asks: the caller filters. The records are
     /// decoded on a thread that serves no requests.
     async fn all_sessions(&self) -> Result<Vec<ListedSession>, agent_client_protocol::Error> {
@@ -627,7 +623,7 @@ pub(super) fn build_agent(
                     .filter(|record| {
                         caller
                             .as_ref()
-                            .is_none_or(|token| list_context.reaches(token, record.as_ref()))
+                            .is_none_or(|token| token.reaches_session(record.as_ref()))
                     })
                     .collect();
                 let usage = list_context
@@ -1441,7 +1437,11 @@ mod tests {
         let listed: Vec<SessionRecord> = all
             .into_iter()
             .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
-            .filter(|record| caller.as_ref().is_none_or(|token| reaches(token, record)))
+            .filter(|record| {
+                caller
+                    .as_ref()
+                    .is_none_or(|token| token.reaches_session(record))
+            })
             .collect();
         [
             json!(list_infos(listed, &HashMap::new(), None, None)),
