@@ -552,8 +552,21 @@ pub async fn deliver_trigger_prompts(
         let Some(prompt_rel) = &trigger.prompt else {
             continue;
         };
-        let template =
-            crate::beneath::read_home_text(Path::new(&args.home), prompt_rel).unwrap_or_default();
+        let template = match crate::beneath::read_home_text(Path::new(&args.home), prompt_rel) {
+            Ok(template) => template,
+            Err(err) => {
+                let message = format!(
+                    "trigger prompt rejected: session '{}' cannot read {prompt_rel}: {err}",
+                    session.address()
+                );
+                runtime_log(&message);
+                append_trigger(registry, &session.id, &format!("{message}\n"));
+                return ResolvedTriggerSession {
+                    status: 500,
+                    session: Some(session),
+                };
+            }
+        };
         let prompt = render_template(&template, &args.render_ctx.to_mustache_value());
         let context = context_overrides_from_payload(&args.render_ctx.payload);
         let message = format!(
@@ -617,6 +630,34 @@ mod tests {
             status: SessionStatus::Failed,
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn a_trigger_whose_prompt_is_missing_fails_the_delivery() {
+        let (dir, registry) = crate::test_support::registry();
+        let session = crate::test_support::running_session(&registry, "s1");
+        let triggers = serde_json::from_value(serde_json::json!({"triggers": [
+            {"name": "t", "provider": "p", "kind": "k", "prompt": "triggers/gone.md"}
+        ]}))
+        .unwrap();
+        let delivery = deliver_trigger_prompts(
+            &registry,
+            DeliverPromptsArgs {
+                home: dir.path().to_string_lossy().into_owned(),
+                triggers,
+                provider_id: "p".into(),
+                matched_kind_names: vec!["k".into()],
+                route_params: Default::default(),
+                agent: "a".into(),
+                render_ctx: Default::default(),
+                resolved: Some(ResolvedTriggerSession {
+                    status: 202,
+                    session: Some(session),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(delivery.status, 500);
     }
 
     fn session(agent: &str, trigger_key: Option<&str>) -> SessionRecord {

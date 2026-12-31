@@ -6,7 +6,8 @@
 //!
 //! [`client::record_and_dispatch`] deliberately ignores `[analytics] enabled`.
 //! Every path here gates on [`config_enabled`] first, so `rig config analytics
-//! off` stops all sends. A missing or unreadable config counts as enabled.
+//! off` stops all sends. A missing config counts as enabled, one that cannot be
+//! read or parsed as disabled: it may be the user's opt-out.
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -76,7 +77,8 @@ pub fn should_skip(args: &[String]) -> bool {
         || SKIPPED_COMMANDS.contains(&first.as_str())
 }
 
-/// `[analytics] enabled`, defaulting to `true` when the config is unreadable.
+/// `[analytics] enabled`: `true` without a config, `false` when the config
+/// cannot be read or parsed.
 /// `DO_NOT_TRACK` and `SLOPKIT_ANALYTICS=off` turn it off, as they do for
 /// every SlopKit CLI.
 pub fn config_enabled() -> bool {
@@ -86,9 +88,13 @@ pub fn config_enabled() -> bool {
     ) {
         return false;
     }
-    match config::load() {
+    config_file_enabled(&config::config_path())
+}
+
+fn config_file_enabled(path: &std::path::Path) -> bool {
+    match config::load_from(path) {
         Ok(config) => config.enabled,
-        Err(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -436,6 +442,22 @@ mod tests {
         assert!(!env_opts_out(Some(""), None));
         assert!(env_opts_out(None, Some("off")));
         assert!(!env_opts_out(None, Some("on")));
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(super::config_file_enabled(&path), "no file is the default");
+        for (text, enabled) in [
+            ("[analytics]\nenabled = true\n", true),
+            ("[analytics]\nenabled = false\n", false),
+            ("[analytics]\nenabled = \"false\"\n", false),
+            ("[analytics\n", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(super::config_file_enabled(&path), enabled, "{text}");
+        }
     }
 
     use std::cell::RefCell;

@@ -171,11 +171,25 @@ On OpenCode, `prompt.submit` (`ctx.session.hook("prompt")`) and `permission.ask`
 
 ## Capabilities
 
-`depends`, `home` (what the agent's sessions get as [personal homes](./auth-and-runners.md), on a runner that maps the agent), `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`, and an HTTP service sets `work.replay = true` to accept a replay of an interrupted turn, and `turns` has the runtime tell the service about turns, see [sessions](./sessions.md)), `secrets` (secretspec), `env`, `contextEnv` (env name → dotted `context.json` path; materialize writes it to `runtime.json`; the runtime applies it to the harness and service env — see [sessions](./sessions.md)), `tty` (the harness terminal `rig attach` runs — see [harness surfaces](./sessions.md#harness-surfaces-tty-and-web)), `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` and registers it from `.opencode/plugins/kit-tools.ts` — the attr key is the tool name, e.g. `slack-send-message`; the source default-exports `{ description, input, execute }`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
+`depends`, `home` (what the agent's sessions get as [personal homes](./auth-and-runners.md), on a runner that maps the agent), `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`, and an HTTP service sets `work.replay = true` to accept a replay of an interrupted turn, and `turns` has the runtime tell the service about turns, see [sessions](./sessions.md)), `secrets` (secretspec), `env`, `contextEnv` (env name → dotted `context.json` path; materialize writes it to `runtime.json`; the runtime applies it to the harness and service env — see [sessions](./sessions.md)), `tty` (the harness terminal `rig attach` runs — see [harness surfaces](./sessions.md#harness-surfaces-tty-and-web)), `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` and registers it from `.opencode/plugins/kit-tools.ts` — the attr key is the tool name, e.g. `slack-send-message`; the source default-exports `{ description, input, execute }`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), `chatModules` (how this layer's tool calls look on the session page, below), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
+
+## Cards for a layer's tools
+
+A layer that brings tools can bring how their calls look on the session page: `chatModules = [ ./cards.tsx ]`. Each module imports `registerTool` and the parts of a card from `@slopkit/chat/cards` and registers its cards by tool name (`<server>_<tool>` for an MCP tool). Materialize compiles it with esbuild into `chat-modules/<nn>-<layer>.js`, in compose order, and the page (`web/chat_modules.rs`) puts them before its chat script. rig knows no tool by name, and a call without a card is a plain row.
+
+A module runs with the login of whoever looks at the session, outside the sandbox, so the page takes modules only from an image that a pull from a registry in `RIG_TRUSTED_REGISTRIES` installed (`session_origin::is_from_trusted_registry`), and reads them from the store, never from the session's home. In a session of an uploaded, imported, OCI or locally built image the calls stay plain rows.
 
 ## Remote layers (v1 — core)
 
 Fetching layers from a **named registry** is required from day one (not deferred). Registry entries are **flake refs + locks** (`flake-ref.json` with `url` and `narHash` / rev). `rig pull` caches the ref; it does not feed directory copies into materialize. Local paths and remote flakes compose identically as flake inputs. Hub UI may come later; **registry client + flake lock cache** are in v1.
+
+## Layers of a product
+
+A layer that belongs to one product lives in that product's repository, in `rig/layers/<layer>`, with the agents only it needs in `rig/agents/` and a `rig/flake.nix` that calls `rig.lib.workspace`. So it is built from the product's own source and changes with it. This repository keeps the layers that any agent may want, and does not name the products' ones; `pile` is still here, because its repository cannot be read without a login. A project takes such a layer as the flake input `git+<repository>?dir=rig/layers/<layer>`.
+
+A layer that needs files outside its directory sets `source` to the repository's root, and the root `flake.nix` has the layer as its `layer` output: `rig publish` archives `source`, and the archive has to stand alone. A layer names the layers it composes (`layers.git`) and does not say where they come from; the workspace that takes it has to have them.
+
+`scripts/test-outside-layer.sh` (CI job `outside-layer`) loads a layer from outside in each of these ways, with the made-up product in `tests/outside-layer`. When it fails, the change breaks layers in repositories this one cannot see.
 
 ## Secrets
 
@@ -202,7 +216,7 @@ proxy. `rig shell --raw-secrets` gets the real env and no preload.
 ## Triggers
 
 Agents and layers both declare triggers, many per agent or layer. Vendor layers
-(`slack-triggers`, `gitlab-triggers`, `github-triggers`, `heckle-triggers`) own auth and the trigger kinds they
+(`slack-triggers`, `gitlab-triggers`, `github-triggers`) own auth and the trigger kinds they
 expose, and the webhook endpoint shape is theirs. An optional Mustache `session` names the
 upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Specs:
 [layer triggers](../superpowers/specs/2026-09-12-layer-triggers-design.md),
@@ -213,14 +227,3 @@ A provider that signs the time of sending sets `auth.hmac.timestamp` (`header`, 
 clock with the same `401` as a bad signature, before any session exists. Composition fails when
 `hmac.message` does not contain that header, because a time nobody signed can be rewritten.
 Replays inside the window are the kind's `dedup`.
-
-`heckle-triggers` and `heckle-moderator` ([agent](../../agents/heckle-moderator/default.nix)) judge
-website comments that Heckle held. The agent has no harness: `layers/heckle-moderator` is an ACP
-service that takes the raw webhook body as its prompt, makes one tool-less call to the composed
-`openai-compatible` model with the comment as a JSON value, and accepts only an exact
-`{ action, confidence, reason }` object (anything else is `leave`). The service, not the model,
-adds the comment id from the webhook, signs the verdict and posts it, only to `HECKLE_ORIGIN`, following no redirect and retrying once.
-The session is archived about a minute after the verdict and recycled a minute later. Its
-`context.json` and transcript hold the comment, so `lifecycle.retentionMs` deletes the whole
-session 30 days after its turn ([aging](./sessions.md)).
-

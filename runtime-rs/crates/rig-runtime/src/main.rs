@@ -22,7 +22,11 @@ use rig_runtime_core::{
 use serde_json::json;
 
 mod acp_transport;
+#[cfg(target_os = "linux")]
+mod allocator;
 mod auth;
+#[cfg(test)]
+mod client_tests;
 mod cut_stream;
 mod home_service;
 mod homes;
@@ -124,6 +128,8 @@ fn main() {
     // `__rig-sandbox …`: this binary as the session sandbox helper. It must run
     // before any thread exists, so before the tokio runtime.
     rig_runtime_core::session_ns::helper_main();
+    #[cfg(target_os = "linux")]
+    allocator::return_freed_memory();
     rig_runtime_core::session_ns::enable_helper();
     let config = match RuntimeConfig::from_env() {
         Ok(config) => config,
@@ -179,6 +185,9 @@ async fn serve(config: RuntimeConfig) {
         Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
+    if let Err(err) = rig_runtime_core::store::SessionStore::checkpoint_beside(&config.data_dir) {
+        rig_runtime_core::log::runtime_log(err.message);
+    }
     registry.set_transcript_retention(std::time::Duration::from_millis(
         config.transcript_retention_ms,
     ));

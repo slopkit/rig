@@ -96,7 +96,7 @@ impl TurnRegistry {
 /// turn ran).
 pub(super) fn transcript_notifications(
     session_id: &SessionId,
-    updates: &[AcpUpdate],
+    updates: &[Arc<AcpUpdate>],
 ) -> Vec<SessionNotification> {
     updates
         .iter()

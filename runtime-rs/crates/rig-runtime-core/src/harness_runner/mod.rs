@@ -415,15 +415,15 @@ fn env_ms(name: &str, default: u64) -> u64 {
 }
 
 /// `RIG_SERVICE_WORK_TIMEOUT_MS` — how long a work POST may take to answer with
-/// response headers, and how long one ACP prompt may run before it is
-/// cancelled. Default 10 minutes. It is not a deadline over a streamed body:
-/// see [`WorkTimeouts`].
+/// response headers. Default 10 minutes. It is not a deadline over a streamed
+/// body: see [`WorkTimeouts`].
 pub fn service_work_timeout_ms() -> u64 {
     env_ms("RIG_SERVICE_WORK_TIMEOUT_MS", 10 * 60_000)
 }
 
 /// `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` — how long a streamed work turn may stay
-/// silent between frames before it fails. Default 60 minutes.
+/// silent between frames, or an ACP harness between messages, before the turn
+/// fails. Default 60 minutes.
 pub fn service_work_idle_timeout_ms() -> u64 {
     env_ms(
         "RIG_SERVICE_WORK_IDLE_TIMEOUT_MS",
@@ -938,7 +938,7 @@ pub async fn run_session_harness(
                     ));
                 };
                 let result = client
-                    .prompt(&prompt, on_update, Some(service_work_timeout_ms()))
+                    .prompt(&prompt, on_update, Some(service_work_idle_timeout_ms()))
                     .await;
                 return Ok(HarnessRunResult {
                     code: result.code,

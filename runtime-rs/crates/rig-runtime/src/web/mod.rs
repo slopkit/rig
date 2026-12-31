@@ -9,6 +9,7 @@
 //! body in `script_<name>`, the furniture every page composes in `shell`, and a
 //! block two pages show in its own module (`connect_editor`).
 
+mod chat_modules;
 mod connect_editor;
 mod page_agent;
 mod page_detail;
@@ -98,6 +99,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/transcript/", get(transcript_root))
         .route("/transcript/{*path}", get(transcript_asset))
         .route("/avatars/{file}", get(avatar))
+        .route("/assets/session-data.js", get(session_data_script))
         .layer(axum::middleware::from_fn_with_state(
             state,
             redeem_login_ticket,
@@ -644,6 +646,22 @@ async fn avatar(Path(file): Path<String>) -> Response {
     response
 }
 
+/// The script that fills a `<slopkit-chat>` from this runtime's session routes.
+/// It is code without data, and a page on another origin that shows a session
+/// imports it from here, so any origin may read it.
+async fn session_data_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            // It changes with the runtime, and the routes it calls with it.
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("session-data.js"),
+    )
+        .into_response()
+}
+
 async fn transcript_root(State(state): State<AppState>) -> Response {
     serve_transcript(&state.transcript_dist, "index.html")
 }
@@ -847,6 +865,7 @@ struct SessionDetailView {
     /// Why a create or turn settled as `failed`. Only rendered for `failed`.
     error: Option<String>,
     can_stop: bool,
+    chat_modules: Vec<chat_modules::ChatModule>,
 }
 
 fn detail_view(session: &SessionRecord) -> SessionDetailView {
@@ -868,6 +887,12 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
                 | SessionStatus::Creating
                 | SessionStatus::Failed
         ),
+        chat_modules: session
+            .fs
+            .as_ref()
+            .and_then(|fs| fs.materialize_path.as_deref())
+            .map(|root| chat_modules::chat_modules(std::path::Path::new(root)))
+            .unwrap_or_default(),
     }
 }
 
@@ -1087,7 +1112,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     }
 
     #[test]
-    fn every_runtime_page_carries_the_kit_hooks_and_the_three_modules() {
+    fn every_runtime_page_carries_the_kit_hooks_and_the_four_modules() {
         // One head, four pages: an error page, the list, the detail page, and an
         // agent page all go through the shared builder, so all four carry the
         // same skeleton, the same base, and `@slopkit/chat*` in that order.
@@ -1098,7 +1123,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\""),
         ];
         let map = format!(
-            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{base}\",\"@slopkit/chat\":\"{base}chat/elements.js\",\"@slopkit/chat/transport\":\"{base}chat/transport.js\"}}}}</script>"
+            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{base}\",\"@slopkit/chat\":\"{base}chat/elements.js\",\"@slopkit/chat/transport\":\"{base}chat/transport.js\",\"@slopkit/chat/cards\":\"{base}chat/cards.js\"}}}}</script>"
         );
         let pages = [
             render_error_page("Not found", "no such session", "valid"),
@@ -1110,7 +1135,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             for hook in &hooks {
                 assert!(page.contains(hook), "missing {hook}");
             }
-            assert!(page.contains(&map), "missing the three-entry import map");
+            assert!(page.contains(&map), "missing the four-entry import map");
             // The skeleton is emitted exactly once. `document_head` already opens
             // the document, so a page that wraps it again answers with two
             // doctypes: that is how `/agents/<name>` shipped a whole document
@@ -1188,6 +1213,63 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(!page.contains("&#39;"));
     }
 
+    #[test]
+    fn an_images_cards_register_before_the_chat_starts_and_only_when_it_does() {
+        let mut view = session_detail_fixture();
+        view.chat_modules = vec![chat_modules::ChatModule {
+            name: "00-acme.js".to_string(),
+            source: "registerAcmeCards()".to_string(),
+        }];
+        let page = render_detail_page(&view, "valid");
+        let module = page
+            .find("<script type=\"module\" data-chat-module=\"00-acme.js\">registerAcmeCards()</script>")
+            .expect("the module");
+        assert!(module < page.find("id=\"chat-script\"").expect("the chat script"));
+        // Without a login the chat shows nothing, so nothing needs to run.
+        let signed_out = render_detail_page(&view, "missing");
+        assert!(!signed_out.contains("registerAcmeCards"));
+    }
+
+    #[tokio::test]
+    async fn any_page_may_import_the_session_data_script() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let response = router(test_state(dir.path()))
+            .oneshot(get("/assets/session-data.js", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    }
+
+    #[test]
+    fn cards_come_only_from_an_image_a_trusted_registry_installed() {
+        use rig_core::registry::store_trust::{PathSource, StoreTarget};
+        let data = crate::test_support::tempdir().unwrap();
+        let store = data.path().join("store");
+        let base = "0123456789abcdfghijklmnpqrsvwxyz-kit-agent-acme";
+        let root = store.join("nix/store").join(base);
+        std::fs::create_dir_all(root.join("chat-modules")).unwrap();
+        std::fs::write(root.join("chat-modules/00-acme.js"), "cards()").unwrap();
+        let count = || chat_modules::chat_modules(&root).len();
+        assert_eq!(count(), 0, "nobody is recorded");
+        let target = StoreTarget::chroot(&store);
+        let logical = format!("/nix/store/{base}");
+        let paths = [logical.as_str()];
+        let host = "https://other.example/agents/acme/tags/latest";
+        target.record(paths, PathSource::Untrusted, host).unwrap();
+        assert_eq!(count(), 0, "an upload or another registry");
+        target.record(paths, PathSource::Trusted, host).unwrap();
+        assert_eq!(count(), 0, "a registry the operator no longer trusts");
+        let trusted = "https://repo.slopkit.dev/agents/acme/tags/latest";
+        target.record(paths, PathSource::Trusted, trusted).unwrap();
+        assert_eq!(count(), 1);
+    }
+
     /// The declarations of one CSS rule, without the surrounding braces.
     fn rule_body<'a>(css: &'a str, selector: &str) -> &'a str {
         let Some(start) = css.find(selector) else {
@@ -1226,6 +1308,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
             error: None,
             can_stop: false,
+            chat_modules: Vec::new(),
         }
     }
 

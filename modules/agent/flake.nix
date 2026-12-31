@@ -1,19 +1,28 @@
 {
   description = "rig composition engine";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  outputs = { nixpkgs, ... }:
+  outputs =
+    { nixpkgs, ... }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      mkLib = pkgs: import ./lib.nix { lib = pkgs.lib; inherit pkgs; };
-    in {
+      mkLib =
+        pkgs:
+        import ./lib.nix {
+          lib = pkgs.lib;
+          inherit pkgs;
+        };
+    in
+    {
       modules.options = import ./options.nix;
       layers = { };
       lib = {
-        eval = { pkgs, ... }@args:
-          (mkLib pkgs).eval (builtins.removeAttrs args [ "pkgs" ]);
-        materializeAgent = { pkgs, ... }@args:
-          (mkLib pkgs).materializeAgent (builtins.removeAttrs args [ "pkgs" ]);
+        eval = { pkgs, ... }@args: (mkLib pkgs).eval (builtins.removeAttrs args [ "pkgs" ]);
+        materializeAgent =
+          { pkgs, ... }@args: (mkLib pkgs).materializeAgent (builtins.removeAttrs args [ "pkgs" ]);
         forPkgs = pkgs: mkLib pkgs;
         workspace = import ./workspace.nix {
           lib = nixpkgs.lib;
@@ -21,61 +30,84 @@
         };
       };
       legacyPackages = forAllSystems (system: mkLib nixpkgs.legacyPackages.${system});
-      checks = forAllSystems (system:
+      checks = forAllSystems (
+        system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
           lib = pkgs.lib;
           engine = mkLib pkgs;
           fixture = import ./tests/workspace { inherit lib; };
           testRig.layers.base = fixture.base;
-          workspace = (import ./workspace.nix {
-            inherit lib pkgs;
-          }) {
-            self = ./tests/workspace;
-            rig = testRig;
-            inherit nixpkgs;
-          };
-          remoteWorkspace = (import ./workspace.nix {
-            inherit lib pkgs;
-          }) {
-            self = ./tests/workspace;
-            rig = testRig;
-            inherit nixpkgs;
-            remote = { layer = fixture.notes; };
-          };
+          workspace =
+            (import ./workspace.nix {
+              inherit lib pkgs;
+            })
+              {
+                self = ./tests/workspace;
+                rig = testRig;
+                inherit nixpkgs;
+              };
+          remoteWorkspace =
+            (import ./workspace.nix {
+              inherit lib pkgs;
+            })
+              {
+                self = ./tests/workspace;
+                rig = testRig;
+                inherit nixpkgs;
+                remote = {
+                  layer = fixture.notes;
+                };
+              };
           # Published skill-only flake added the way `rig add` records an input.
-          skillWorkspace = (import ./workspace.nix {
-            inherit lib pkgs;
-          }) {
-            self = ./tests/skill-workspace;
-            rig = testRig;
-            inherit nixpkgs;
-            added = {
-              outPath = ./tests/added-layer;
-              layer = import ./tests/added-layer/default.nix;
-            };
-          };
+          skillWorkspace =
+            (import ./workspace.nix {
+              inherit lib pkgs;
+            })
+              {
+                self = ./tests/skill-workspace;
+                rig = testRig;
+                inherit nixpkgs;
+                added = {
+                  outPath = ./tests/added-layer;
+                  layer = import ./tests/added-layer/default.nix;
+                };
+              };
           # A workspace that takes `base` from another workspace, as every
           # repository beside rig does.
-          consumerWorkspace = (import ./workspace.nix {
-            inherit lib pkgs;
-          }) {
-            self = ./tests/skill-workspace;
-            rig = workspace;
-            inherit nixpkgs;
-            added = {
-              outPath = ./tests/added-layer;
-              layer = import ./tests/added-layer/default.nix;
+          consumerWorkspace =
+            (import ./workspace.nix {
+              inherit lib pkgs;
+            })
+              {
+                self = ./tests/skill-workspace;
+                rig = workspace;
+                inherit nixpkgs;
+                added = {
+                  outPath = ./tests/added-layer;
+                  layer = import ./tests/added-layer/default.nix;
+                };
+              };
+          empty = engine.eval {
+            layerModules = {
+              base = fixture.base;
             };
+            mode = "layers";
           };
-          empty = engine.eval { layerModules = { base = fixture.base; }; mode = "layers"; };
           local = engine.eval {
-            layerModules = { base = fixture.base; notes = fixture.notes; };
+            layerModules = {
+              base = fixture.base;
+              notes = fixture.notes;
+            };
             agentModules = [ fixture.agent ];
             mode = "agent";
           };
           nested = engine.eval {
-            layerModules = { base = fixture.base; git = fixture.git; gitlab = fixture.gitlab; };
+            layerModules = {
+              base = fixture.base;
+              git = fixture.git;
+              gitlab = fixture.gitlab;
+            };
             agentModules = [ fixture.nestedAgent ];
             mode = "agent";
           };
@@ -103,24 +135,46 @@
             layerModules = cineticLayerModules;
             agentModule = cineticAgentModule;
           };
-          cineticDefaults = (engine.eval {
-            layerModules = cineticLayerModules;
-            name = "cinetic";
-            mode = "layer";
-          }).secrets;
+          cineticDefaults =
+            (engine.eval {
+              layerModules = cineticLayerModules;
+              name = "cinetic";
+              mode = "layer";
+            }).secrets;
           flueLayerPkgs = (import ../../layers/flue/default.nix { inherit lib pkgs; }).packages;
-          flueServer = builtins.head (builtins.filter
-            (p: (p.pname or "") == "flue-agent-server")
-            flueLayerPkgs);
+          flueServer = builtins.head (
+            builtins.filter (p: (p.pname or "") == "flue-agent-server") flueLayerPkgs
+          );
           behaviorLayer = {
             hooks = [
-              { id = "tool.before"; command = "echo before"; }
-              { id = "tool.after"; command = "printf '%s' \"$KIT_HOOK_META\" | jq -r '\"after \" + .output.status' >> \"$HOOK_LOG\""; }
-              { id = "prompt.submit"; command = "echo prompt >> \"$HOOK_LOG\""; }
-              { id = "permission.ask"; command = "echo no >&2; exit 1"; }
-              { id = "session.start"; command = "echo start >> \"$HOOK_LOG\""; }
-              { id = "session.idle"; command = "echo idle >> \"$HOOK_LOG\""; }
-              { id = "session.end"; command = "echo end >> \"$HOOK_LOG\""; }
+              {
+                id = "tool.before";
+                command = "echo before";
+              }
+              {
+                id = "tool.after";
+                command = "printf '%s' \"$KIT_HOOK_META\" | jq -r '\"after \" + .output.status' >> \"$HOOK_LOG\"";
+              }
+              {
+                id = "prompt.submit";
+                command = "echo prompt >> \"$HOOK_LOG\"";
+              }
+              {
+                id = "permission.ask";
+                command = "echo no >&2; exit 1";
+              }
+              {
+                id = "session.start";
+                command = "echo start >> \"$HOOK_LOG\"";
+              }
+              {
+                id = "session.idle";
+                command = "echo idle >> \"$HOOK_LOG\"";
+              }
+              {
+                id = "session.end";
+                command = "echo end >> \"$HOOK_LOG\"";
+              }
             ];
             tools.echo = {
               description = "Echo input";
@@ -148,7 +202,10 @@
             printf 'present\n' > "$out/lib/init-marker"
           '';
           initLayer = {
-            packages = [ pkgs.netcat libMarker ];
+            packages = [
+              pkgs.netcat
+              libMarker
+            ];
             materializeGenerator = _: {
               initCapture = [ "init.marker" ];
             };
@@ -158,7 +215,10 @@
                 "-c"
                 "test -f /lib/init-marker && printf 'ok\\n' > \"$HOME/init.marker\" && exec nc -l 127.0.0.1 18421"
               ];
-              ready = { tcp = "127.0.0.1:18421"; timeoutMs = 10000; };
+              ready = {
+                tcp = "127.0.0.1:18421";
+                timeoutMs = 10000;
+              };
             };
           };
           initMat = engine.materializeAgent {
@@ -180,7 +240,11 @@
             };
             agentModule = { layers, ... }: {
               agent.name = "opencode-smoke";
-              agent.compose = [ layers.behavior layers.opencode layers.deepseek ];
+              agent.compose = [
+                layers.behavior
+                layers.opencode
+                layers.deepseek
+              ];
             };
           };
           # Model settings a layer sets and the agent overrides, on a provider
@@ -191,14 +255,28 @@
               opencode = opencodeLayer;
               deepseek = deepseekLayer;
               anthropic = import ../../layers/anthropic/default.nix;
-              tuned.models = { effort = "high"; cacheLifetime = "5m"; };
+              tuned.models = {
+                effort = "high";
+                cacheLifetime = "5m";
+              };
             };
             agentModule = { layers, ... }: {
               agent = {
                 name = "opencode-models-smoke";
-                compose = [ layers.opencode layers.anthropic layers.deepseek layers.tuned ];
-                models = { default = "anthropic/claude-sonnet-5-5"; effort = "low"; };
-                conversation = { autoCompact = false; generateTitle = false; };
+                compose = [
+                  layers.opencode
+                  layers.anthropic
+                  layers.deepseek
+                  layers.tuned
+                ];
+                models = {
+                  default = "anthropic/claude-sonnet-5-5";
+                  effort = "low";
+                };
+                conversation = {
+                  autoCompact = false;
+                  generateTitle = false;
+                };
               };
             };
           };
@@ -211,7 +289,10 @@
             };
             agentModule = { layers, ... }: {
               agent.name = "worktrunk-smoke";
-              agent.compose = [ layers.worktrunk layers.opencode ];
+              agent.compose = [
+                layers.worktrunk
+                layers.opencode
+              ];
             };
           };
           nodeLayerModule = import ../../layers/node/default.nix;
@@ -283,13 +364,19 @@
                 };
                 work = {
                   command = [ "work" ];
-                  work = { kind = "http"; url = "http://127.0.0.1:3000"; };
+                  work = {
+                    kind = "http";
+                    url = "http://127.0.0.1:3000";
+                  };
                 };
               };
             };
             agentModule = { layers, ... }: {
               agent.name = "services-smoke";
-              agent.compose = [ layers.early layers.later ];
+              agent.compose = [
+                layers.early
+                layers.later
+              ];
               agent.services.duplicate.env.FLUE_LISTEN = "127.0.0.1:9";
             };
           };
@@ -297,9 +384,14 @@
           # agent composes neither and gets no `tty` in runtime.json.
           ttyLayers = {
             base = fixture.base;
-            early.tty = { command = [ "early-tui" ]; };
+            early.tty = {
+              command = [ "early-tui" ];
+            };
             later.tty = {
-              command = [ "bash" "./later-tui.sh" ];
+              command = [
+                "bash"
+                "./later-tui.sh"
+              ];
               service = "work";
               env.TUI_MODE = "full";
             };
@@ -323,7 +415,10 @@
             layerModules = ttyLayers;
             agentModule = { layers, ... }: {
               agent.name = "tty-smoke";
-              agent.compose = [ layers.early layers.later ];
+              agent.compose = [
+                layers.early
+                layers.later
+              ];
             };
           };
           ttyNoneMat = engine.materializeAgent {
@@ -358,13 +453,24 @@
                     input = 0.15;
                     output = 0.6;
                     cacheRead = 0.003;
-                    peak = { hours = [ "01:00-04:00" "06:00-10:00" ]; input = 0.3; output = 1.2; };
+                    peak = {
+                      hours = [
+                        "01:00-04:00"
+                        "06:00-10:00"
+                      ];
+                      input = 0.3;
+                      output = 1.2;
+                    };
                   };
                 };
                 # No window of its own: model-windows.json supplies it.
-                models.deepseek-v4-flash = { name = "DeepSeek V4 Flash"; };
+                models.deepseek-v4-flash = {
+                  name = "DeepSeek V4 Flash";
+                };
                 # Neither declared nor in the table: stays unknown.
-                models.deepseek-unlisted = { name = "Unlisted"; };
+                models.deepseek-unlisted = {
+                  name = "Unlisted";
+                };
               };
               flue.services.flue = {
                 command = [ "flue-agent-server" ];
@@ -372,7 +478,10 @@
                   FLUE_LISTEN = "127.0.0.1:3583";
                   CI_PROJECT_DIR = "/home/agent/workdir";
                 };
-                ready = { tcp = "127.0.0.1:3583"; timeoutMs = 60000; };
+                ready = {
+                  tcp = "127.0.0.1:3583";
+                  timeoutMs = 60000;
+                };
                 work = {
                   kind = "http";
                   url = "http://127.0.0.1:3583/v1/prompt";
@@ -394,16 +503,31 @@
             layerModules = {
               base = fixture.base;
               behavior.hooks = [
-                { id = "tool.after"; command = "echo after"; }
-                { id = "session.start"; command = "echo start"; }
-                { id = "permission.ask"; command = "echo denied"; }
-                { id = "tool.before"; command = "echo before"; }
+                {
+                  id = "tool.after";
+                  command = "echo after";
+                }
+                {
+                  id = "session.start";
+                  command = "echo start";
+                }
+                {
+                  id = "permission.ask";
+                  command = "echo denied";
+                }
+                {
+                  id = "tool.before";
+                  command = "echo before";
+                }
               ];
               flue = { };
             };
             agentModule = { layers, ... }: {
               agent.name = "flue-hooks-smoke";
-              agent.compose = [ layers.behavior layers.flue ];
+              agent.compose = [
+                layers.behavior
+                layers.flue
+              ];
             };
           };
           triggerLayer = {
@@ -422,7 +546,7 @@
                   timestamp.header = "x-smoke-time";
                 };
               };
-              routes = [{ path = "webhooks/smoke"; }];
+              routes = [ { path = "webhooks/smoke"; } ];
               kinds.mention.match.payload.type = "mention";
             };
             triggers.eyes = {
@@ -441,46 +565,79 @@
             };
           };
           triggerMat = engine.materializeAgent {
-            layerModules = { base = fixture.base; trigger = triggerLayer; };
+            layerModules = {
+              base = fixture.base;
+              trigger = triggerLayer;
+            };
             agentModule = triggerAgent;
           };
           triggerEval = engine.eval {
-            layerModules = { base = fixture.base; trigger = triggerLayer; };
+            layerModules = {
+              base = fixture.base;
+              trigger = triggerLayer;
+            };
             agentModules = [ triggerAgent ];
             mode = "agent";
           };
-          unknownTrigger = builtins.tryEval (builtins.deepSeq
-            (engine.eval {
-              layerModules = {
-                base = fixture.base;
-                trigger = triggerLayer;
-              };
-              agentModules = [
-                ({ layers, ... }: {
-                  agent.name = "bad-trigger";
-                  agent.compose = [ layers.trigger ];
-                  agent.triggers.bad = {
-                    provider = "smoke";
-                    kind = "missing";
-                    prompt = builtins.toFile "bad.md" "bad\n";
-                  };
-                })
-              ];
-              mode = "agent";
-            }).triggers true);
+          unknownTrigger = builtins.tryEval (
+            builtins.deepSeq
+              (engine.eval {
+                layerModules = {
+                  base = fixture.base;
+                  trigger = triggerLayer;
+                };
+                agentModules = [
+                  ({ layers, ... }: {
+                    agent.name = "bad-trigger";
+                    agent.compose = [ layers.trigger ];
+                    agent.triggers.bad = {
+                      provider = "smoke";
+                      kind = "missing";
+                      prompt = builtins.toFile "bad.md" "bad\n";
+                    };
+                  })
+                ];
+                mode = "agent";
+              }).triggers
+              true
+          );
           # A timestamp the signature does not cover would let anyone redate a
           # captured request.
-          unsignedTimestamp = builtins.tryEval (builtins.deepSeq
-            (engine.eval {
-              layerModules = {
-                base = fixture.base;
-                trigger = lib.recursiveUpdate triggerLayer {
-                  triggerProvider.auth.hmac.message = "{{body}}";
+          unsignedTimestamp = builtins.tryEval (
+            builtins.deepSeq
+              (engine.eval {
+                layerModules = {
+                  base = fixture.base;
+                  trigger = lib.recursiveUpdate triggerLayer {
+                    triggerProvider.auth.hmac.message = "{{body}}";
+                  };
                 };
+                agentModules = [ triggerAgent ];
+                mode = "agent";
+              }).triggerProviders
+              true
+          );
+          chatModulesMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              cards.chatModules = [
+                (builtins.toFile "cards.tsx" ''
+                  import { Card, createElement, registerTool, type ToolSingleProps } from "@slopkit/chat/cards";
+                  const Deploy = ({ tool }: ToolSingleProps) => <Card tool={tool}><>{"</script>"}</></Card>;
+                  registerTool("acme_deploy", { single: Deploy });
+                '')
+              ];
+            };
+            agentModule =
+              { layers, ... }:
+              {
+                agent.name = "chat-modules-smoke";
+                agent.compose = [
+                  layers.base
+                  layers.cards
+                ];
               };
-              agentModules = [ triggerAgent ];
-              mode = "agent";
-            }).triggerProviders true);
+          };
           secretGuardMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -501,11 +658,16 @@
             };
             agentModule = { layers, ... }: {
               agent.name = "secret-guard-smoke";
-              agent.compose = [ layers."secret-guard" layers.protected ];
+              agent.compose = [
+                layers."secret-guard"
+                layers.protected
+              ];
             };
           };
           rootAgent = engine.sessionRootAgent {
-            layerModules = { base = fixture.base; };
+            layerModules = {
+              base = fixture.base;
+            };
             agentModule = { ... }: {
               agent.name = "root-smoke";
               agent.compose = [ ];
@@ -520,7 +682,10 @@
               };
               agentModule = { layers, ... }: {
                 agent.name = "file-conflict";
-                agent.compose = [ layers.a layers.b ];
+                agent.compose = [
+                  layers.a
+                  layers.b
+                ];
               };
             }).drvPath
           );
@@ -532,48 +697,82 @@
             };
             agentModule = { layers, ... }: {
               agent.name = "identical-files";
-              agent.compose = [ layers.a layers.b ];
+              agent.compose = [
+                layers.a
+                layers.b
+              ];
             };
           };
-          cycle = builtins.tryEval ((engine.eval {
-            layerModules = { base = fixture.base; a = fixture.a; b = fixture.b; };
-            agentModules = [ fixture.cycleAgent ];
-            mode = "agent";
-          }).compose);
-          missing = builtins.tryEval ((engine.eval {
-            layerModules = { base = fixture.base; };
-            agentModules = [ fixture.missingAgent ];
-            mode = "agent";
-          }).compose);
-          invalid = builtins.tryEval (builtins.deepSeq
-            ((import ./workspace.nix { inherit lib pkgs; }) {
-              self = ./tests/workspace;
-              rig = testRig;
-              inherit nixpkgs;
-              invalid = { layer = 1; };
-            }).layers true);
-          duplicate = builtins.tryEval (builtins.deepSeq
-            ((import ./workspace.nix { inherit lib pkgs; }) {
-              self = ./tests/workspace;
-              rig = testRig;
-              inherit nixpkgs;
-              notes = { layer = fixture.notes; };
-            }).layers true);
-          reservedBase = builtins.tryEval (builtins.deepSeq
-            ((import ./workspace.nix { inherit lib pkgs; }) {
-              self = ./tests/workspace;
-              rig = testRig;
-              inherit nixpkgs;
-              base = { layer = fixture.notes; };
-            }).layers true);
-          ignoredInput = builtins.tryEval (builtins.deepSeq
-            ((import ./workspace.nix { inherit lib pkgs; }) {
-              self = ./tests/workspace;
-              rig = testRig;
-              inherit nixpkgs;
-              accidental = { packages.${system}.default = pkgs.hello; };
-            }).layers true);
-        in {
+          cycle = builtins.tryEval (
+            (engine.eval {
+              layerModules = {
+                base = fixture.base;
+                a = fixture.a;
+                b = fixture.b;
+              };
+              agentModules = [ fixture.cycleAgent ];
+              mode = "agent";
+            }).compose
+          );
+          missing = builtins.tryEval (
+            (engine.eval {
+              layerModules = {
+                base = fixture.base;
+              };
+              agentModules = [ fixture.missingAgent ];
+              mode = "agent";
+            }).compose
+          );
+          invalid = builtins.tryEval (
+            builtins.deepSeq
+              ((import ./workspace.nix { inherit lib pkgs; }) {
+                self = ./tests/workspace;
+                rig = testRig;
+                inherit nixpkgs;
+                invalid = {
+                  layer = 1;
+                };
+              }).layers
+              true
+          );
+          duplicate = builtins.tryEval (
+            builtins.deepSeq
+              ((import ./workspace.nix { inherit lib pkgs; }) {
+                self = ./tests/workspace;
+                rig = testRig;
+                inherit nixpkgs;
+                notes = {
+                  layer = fixture.notes;
+                };
+              }).layers
+              true
+          );
+          reservedBase = builtins.tryEval (
+            builtins.deepSeq
+              ((import ./workspace.nix { inherit lib pkgs; }) {
+                self = ./tests/workspace;
+                rig = testRig;
+                inherit nixpkgs;
+                base = {
+                  layer = fixture.notes;
+                };
+              }).layers
+              true
+          );
+          ignoredInput = builtins.tryEval (
+            builtins.deepSeq
+              ((import ./workspace.nix { inherit lib pkgs; }) {
+                self = ./tests/workspace;
+                rig = testRig;
+                inherit nixpkgs;
+                accidental = {
+                  packages.${system}.default = pkgs.hello;
+                };
+              }).layers
+              true
+          );
+        in
+        {
           workspace-empty = pkgs.runCommand "rig-workspace-empty" { } ''
             test "${empty.base.name}" = base
             touch "$out"
@@ -596,146 +795,168 @@
             test "${consumerWorkspace.rig.catalog.layers.base.dir}" = "${toString ./tests/workspace/layers/base}"
             touch "$out"
           '';
-          skills-only-added-layer = pkgs.runCommand "rig-skills-only-added-layer"
-            { mat = skillWorkspace.packages.${system}.agents-skillnotes; }
-            ''
-              test "${skillWorkspace.rig.catalog.agents.skillnotes.name}" = skillnotes
-              test "${lib.concatStringsSep "," skillWorkspace.rig.catalog.agents.skillnotes.compose}" = "base,added"
-              test -n "${skillWorkspace.rig.catalog.layers.added.dir}"
-              test "${toString (builtins.length skillWorkspace.rig.catalog.layers.added.packages)}" = 0
-              test "${(builtins.head skillWorkspace.rig.catalog.layers.added.skills).name}" = added-skill
-              test -f "$mat/skills/added-skill/SKILL.md"
-              grep -q added-skill "$mat/skills/added-skill/SKILL.md"
-              touch "$out"
-            '';
-          workspace-generated-agent-build = pkgs.runCommand "rig-workspace-generated-agent-build"
-            { agent = workspace.packages.${system}.agents-notes; }
-            ''
-              test -f "$agent/compose.json"
-              ${pkgs.jq}/bin/jq -e '.compose == ["base","notes"]' "$agent/compose.json" >/dev/null
-              touch "$out"
-            '';
-          layer-store-copies = pkgs.runCommand "rig-layer-store-copies"
-            { mat = copyMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              test -f "$mat/copies.json"
-              jq -e '.["vendor/copied"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
-              test -L "$mat/vendor/copied"
-              test -f "$mat/vendor/copied/marker.txt"
-              grep -qx copied "$mat/vendor/copied/marker.txt"
-              touch "$out"
-            '';
-          home-init = pkgs.runCommand "rig-home-init"
-            { mat = initMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              test -f "$mat/init.marker"
-              grep -qx ok "$mat/init.marker"
-              jq -e '.["init.marker"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
-              touch "$out"
-            '';
-          opencode-generation = pkgs.runCommand "rig-opencode-generation"
-            { mat = opencodeMat; modelsMat = opencodeModelsMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs_26 ]; }
-            ''
-              test -f "$mat/opencode.json"
-              test -f "$mat/.opencode/plugins/kit-hooks.js"
-              test -f "$mat/harness/opencode/hook-meta.mjs"
-              test -f "$mat/.opencode/tools/echo.ts"
-              test -f "$mat/.opencode/plugins/kit-tools.ts"
-              jq -e '.providers.deepseek.package == "@opencode/ai/providers/openai-compatible"' "$mat/opencode.json" >/dev/null
-              jq -e '.providers.deepseek.env == ["DEEPSEEK_API_KEY"]' "$mat/opencode.json" >/dev/null
-              jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"},{"action":"echo","resource":"*","effect":"allow"}]' "$mat/opencode.json" >/dev/null
-              jq -e 'has("plugin") or has("provider") or has("permission") | not' "$mat/opencode.json" >/dev/null
-              jq -e 'has("agents") or has("compaction") | not' "$mat/opencode.json" >/dev/null
-              jq -e '.disabled == true' "$mat/.config/opencode/service.json" >/dev/null
+          skills-only-added-layer =
+            pkgs.runCommand "rig-skills-only-added-layer"
+              { mat = skillWorkspace.packages.${system}.agents-skillnotes; }
+              ''
+                test "${skillWorkspace.rig.catalog.agents.skillnotes.name}" = skillnotes
+                test "${lib.concatStringsSep "," skillWorkspace.rig.catalog.agents.skillnotes.compose}" = "base,added"
+                test -n "${skillWorkspace.rig.catalog.layers.added.dir}"
+                test "${toString (builtins.length skillWorkspace.rig.catalog.layers.added.packages)}" = 0
+                test "${(builtins.head skillWorkspace.rig.catalog.layers.added.skills).name}" = added-skill
+                test -f "$mat/skills/added-skill/SKILL.md"
+                grep -q added-skill "$mat/skills/added-skill/SKILL.md"
+                touch "$out"
+              '';
+          workspace-generated-agent-build =
+            pkgs.runCommand "rig-workspace-generated-agent-build"
+              { agent = workspace.packages.${system}.agents-notes; }
+              ''
+                test -f "$agent/compose.json"
+                ${pkgs.jq}/bin/jq -e '.compose == ["base","notes"]' "$agent/compose.json" >/dev/null
+                touch "$out"
+              '';
+          layer-store-copies =
+            pkgs.runCommand "rig-layer-store-copies"
+              {
+                mat = copyMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                test -f "$mat/copies.json"
+                jq -e '.["vendor/copied"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
+                test -L "$mat/vendor/copied"
+                test -f "$mat/vendor/copied/marker.txt"
+                grep -qx copied "$mat/vendor/copied/marker.txt"
+                touch "$out"
+              '';
+          home-init =
+            pkgs.runCommand "rig-home-init"
+              {
+                mat = initMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                test -f "$mat/init.marker"
+                grep -qx ok "$mat/init.marker"
+                jq -e '.["init.marker"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
+                touch "$out"
+              '';
+          opencode-generation =
+            pkgs.runCommand "rig-opencode-generation"
+              {
+                mat = opencodeMat;
+                modelsMat = opencodeModelsMat;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.nodejs_26
+                ];
+              }
+              ''
+                test -f "$mat/opencode.json"
+                test -f "$mat/.opencode/plugins/kit-hooks.js"
+                test -f "$mat/harness/opencode/hook-meta.mjs"
+                test -f "$mat/.opencode/tools/echo.ts"
+                test -f "$mat/.opencode/plugins/kit-tools.ts"
+                jq -e '.providers.deepseek.package == "@opencode/ai/providers/openai-compatible"' "$mat/opencode.json" >/dev/null
+                jq -e '.providers.deepseek.env == ["DEEPSEEK_API_KEY"]' "$mat/opencode.json" >/dev/null
+                jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"},{"action":"echo","resource":"*","effect":"allow"}]' "$mat/opencode.json" >/dev/null
+                jq -e 'has("plugin") or has("provider") or has("permission") | not' "$mat/opencode.json" >/dev/null
+                jq -e 'has("agents") or has("compaction") | not' "$mat/opencode.json" >/dev/null
+                jq -e '.disabled == true' "$mat/.config/opencode/service.json" >/dev/null
 
-              jq -e '.model == "anthropic/claude-sonnet-5-5"' "$modelsMat/opencode.json" >/dev/null
-              jq -e '.agents == {"build":{"model":"anthropic/claude-sonnet-5-5#low"},"title":{"disabled":true}}' "$modelsMat/opencode.json" >/dev/null
-              jq -e '.compaction == {"auto":false}' "$modelsMat/opencode.json" >/dev/null
-              # No package: OpenCode's built-in Anthropic provider applies.
-              jq -e '.providers.anthropic | has("package") or has("kind") | not' "$modelsMat/opencode.json" >/dev/null
-              jq -e '.providers.anthropic | .env == ["ANTHROPIC_API_KEY"] and .settings == {"cache":{"ttl":"5m"}}' "$modelsMat/opencode.json" >/dev/null
-              jq -e '.providers.deepseek.settings == {"baseURL":"https://api.deepseek.com/v1"}' "$modelsMat/opencode.json" >/dev/null
-              # Without a price OpenCode reports every turn as free.
-              jq -e '.providers.deepseek.models["deepseek-v4-flash"] == {"name":"DeepSeek V4 Flash","cost":{"input":0.15,"output":0.6,"cache":{"read":0.003,"write":0}},"limit":{"context":1000000}}' "$modelsMat/opencode.json" >/dev/null
-              jq -e '.providers.anthropic.models | length > 0 and all(has("limit") or has("cost") | not)' "$modelsMat/opencode.json" >/dev/null
-              grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
-              grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
-              grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
-              if grep -rq "@opencode-ai/plugin" "$mat/.opencode"; then exit 1; fi
-              test -e "$mat/.config/opencode/skills"
-              test -e "$mat/.agents/skills"
-              # 2.x plugins import nothing from npm: no node_modules to install.
-              test ! -e "$mat/.config/opencode/node_modules"
-              test ! -e "$mat/.opencode/node_modules"
-              jq -e '.services.opencode == {"command":["bash","./harness/opencode/acp.sh"],"env":{},"privileged":false,"work":{"kind":"acp"}}' "$mat/services.json" >/dev/null
+                jq -e '.model == "anthropic/claude-sonnet-5-5"' "$modelsMat/opencode.json" >/dev/null
+                jq -e '.agents == {"build":{"model":"anthropic/claude-sonnet-5-5#low"},"title":{"disabled":true}}' "$modelsMat/opencode.json" >/dev/null
+                jq -e '.compaction == {"auto":false}' "$modelsMat/opencode.json" >/dev/null
+                # No package: OpenCode's built-in Anthropic provider applies.
+                jq -e '.providers.anthropic | has("package") or has("kind") | not' "$modelsMat/opencode.json" >/dev/null
+                jq -e '.providers.anthropic | .env == ["ANTHROPIC_API_KEY"] and .settings == {"cache":{"ttl":"5m"}}' "$modelsMat/opencode.json" >/dev/null
+                jq -e '.providers.deepseek.settings == {"baseURL":"https://api.deepseek.com/v1"}' "$modelsMat/opencode.json" >/dev/null
+                # Without a price OpenCode reports every turn as free.
+                jq -e '.providers.deepseek.models["deepseek-v4-flash"] == {"name":"DeepSeek V4 Flash","cost":{"input":0.15,"output":0.6,"cache":{"read":0.003,"write":0}},"limit":{"context":1000000}}' "$modelsMat/opencode.json" >/dev/null
+                jq -e '.providers.anthropic.models | length > 0 and all(has("limit") or has("cost") | not)' "$modelsMat/opencode.json" >/dev/null
+                grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
+                grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
+                grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
+                if grep -rq "@opencode-ai/plugin" "$mat/.opencode"; then exit 1; fi
+                test -e "$mat/.config/opencode/skills"
+                test -e "$mat/.agents/skills"
+                # 2.x plugins import nothing from npm: no node_modules to install.
+                test ! -e "$mat/.config/opencode/node_modules"
+                test ! -e "$mat/.opencode/node_modules"
+                jq -e '.services.opencode == {"command":["bash","./harness/opencode/acp.sh"],"env":{},"privileged":false,"work":{"kind":"acp"}}' "$mat/services.json" >/dev/null
 
-              # Every portable hook through the generated plugin, called the
-              # way OpenCode 2.x calls `setup` and its hooks.
-              mkdir -p .opencode/plugins harness/opencode
-              cp "$mat/.opencode/plugins/kit-hooks.js" .opencode/plugins/kit-hooks.mjs
-              cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
-              cat > hooks-check.mjs <<'MJS'
-              const plugin = (await import("./.opencode/plugins/kit-hooks.mjs")).default;
-              const hooks = {};
-              const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
-              const events = [
-                { type: "session.created", data: {} },
-                { type: "session.text.delta", data: {} },
-                { type: "session.execution.succeeded", data: {} },
-                { type: "session.deleted", data: {} },
-              ];
-              const cleanup = await plugin.setup({
-                tool: domain("tool"),
-                session: domain("session"),
-                permission: domain("permission"),
-                event: { subscribe: async function* () { yield* events; } },
-              });
-              if (plugin.id !== "rig.kit-hooks" || typeof cleanup !== "function") throw new Error("bad plugin shape");
-              await hooks["tool:execute.before"]({ tool: "shell", sessionID: "s", id: "c", input: { command: "ls" } });
-              await hooks["tool:execute.after"]({ tool: "shell", sessionID: "s", id: "c", input: {}, status: "completed", result: {} });
-              await hooks["session:prompt"]({ sessionID: "s", messageID: "m", prompt: {} });
-              const allowed = { effect: "allow", action: "shell", resources: [] };
-              await hooks["permission:evaluate"](allowed);
-              const asked = { effect: "ask", action: "shell", resources: [] };
-              await hooks["permission:evaluate"](asked);
-              if (allowed.effect !== "allow") throw new Error("permission.ask ran on an allow");
-              if (asked.effect !== "deny" || asked.message !== "no") throw new Error("permission.ask did not deny: " + JSON.stringify(asked));
-              await new Promise((resolve) => setTimeout(resolve, 500));
-              cleanup();
-              MJS
-              HOOK_LOG="$PWD/hooks.log" node hooks-check.mjs
-              test "$(sort hooks.log)" = "$(printf 'after completed\nend\nidle\nprompt\nstart\n')"
-              touch "$out"
-            '';
+                # Every portable hook through the generated plugin, called the
+                # way OpenCode 2.x calls `setup` and its hooks.
+                mkdir -p .opencode/plugins harness/opencode
+                cp "$mat/.opencode/plugins/kit-hooks.js" .opencode/plugins/kit-hooks.mjs
+                cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
+                cat > hooks-check.mjs <<'MJS'
+                const plugin = (await import("./.opencode/plugins/kit-hooks.mjs")).default;
+                const hooks = {};
+                const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
+                const events = [
+                  { type: "session.created", data: {} },
+                  { type: "session.text.delta", data: {} },
+                  { type: "session.execution.succeeded", data: {} },
+                  { type: "session.deleted", data: {} },
+                ];
+                const cleanup = await plugin.setup({
+                  tool: domain("tool"),
+                  session: domain("session"),
+                  permission: domain("permission"),
+                  event: { subscribe: async function* () { yield* events; } },
+                });
+                if (plugin.id !== "rig.kit-hooks" || typeof cleanup !== "function") throw new Error("bad plugin shape");
+                await hooks["tool:execute.before"]({ tool: "shell", sessionID: "s", id: "c", input: { command: "ls" } });
+                await hooks["tool:execute.after"]({ tool: "shell", sessionID: "s", id: "c", input: {}, status: "completed", result: {} });
+                await hooks["session:prompt"]({ sessionID: "s", messageID: "m", prompt: {} });
+                const allowed = { effect: "allow", action: "shell", resources: [] };
+                await hooks["permission:evaluate"](allowed);
+                const asked = { effect: "ask", action: "shell", resources: [] };
+                await hooks["permission:evaluate"](asked);
+                if (allowed.effect !== "allow") throw new Error("permission.ask ran on an allow");
+                if (asked.effect !== "deny" || asked.message !== "no") throw new Error("permission.ask did not deny: " + JSON.stringify(asked));
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                cleanup();
+                MJS
+                HOOK_LOG="$PWD/hooks.log" node hooks-check.mjs
+                test "$(sort hooks.log)" = "$(printf 'after completed\nend\nidle\nprompt\nstart\n')"
+                touch "$out"
+              '';
           # What the home holds, not what upstream wrote: four pinned skills,
           # the four OpenCode command files from the same tree, and the
           # AGENTS.md line in compose order. bundled-ponytail-layer proves
           # OpenCode reads the commands.
-          ponytail-layer = pkgs.runCommand "rig-ponytail-layer"
-            { mat = ponytailMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              for name in ponytail ponytail-review ponytail-audit ponytail-debt; do
-                test -f "$mat/skills/$name/SKILL.md"
-                jq -e --arg name "$name" '.repo == "DietrichGebert/ponytail" and .skill == $name
-                  and .rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
-                  and .hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8="' \
-                  "$mat/skills/$name/skill-ref.json" >/dev/null
-                cmd="$mat/.opencode/command/$name.md"
-                test -f "$cmd"
-                case "$(readlink -f "$cmd")" in
-                  /nix/store/*-source/.opencode/command/"$name".md) ;;
-                  *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
-                esac
-              done
-              test "$(ls "$mat/.opencode/command" | wc -l)" = 4
-              test ! -e "$mat/.claude/commands"
-              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
-                = '<!-- rig:layer:ponytail --> <!-- rig:layer:openrouter --> '
-              grep -A1 '^<!-- rig:layer:ponytail -->' "$mat/AGENTS.md" | grep -q '`ponytail` skill at `full` level.*`ponytail-review`'
-              grep -q '^OpenRouter is a model provider' "$mat/AGENTS.md"
-              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
-              touch "$out"
-            '';
+          ponytail-layer =
+            pkgs.runCommand "rig-ponytail-layer"
+              {
+                mat = ponytailMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                for name in ponytail ponytail-review ponytail-audit ponytail-debt; do
+                  test -f "$mat/skills/$name/SKILL.md"
+                  jq -e --arg name "$name" '.repo == "DietrichGebert/ponytail" and .skill == $name
+                    and .rev == "c01848810e995f356b91dfcf5d1d24fa8c5dda67"
+                    and .hash == "sha256-HEOaEVuNmyjMYNSpZwHJxjfgYRbBqvaqqzYOs4zl7g8="' \
+                    "$mat/skills/$name/skill-ref.json" >/dev/null
+                  cmd="$mat/.opencode/command/$name.md"
+                  test -f "$cmd"
+                  case "$(readlink -f "$cmd")" in
+                    /nix/store/*-source/.opencode/command/"$name".md) ;;
+                    *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                  esac
+                done
+                test "$(ls "$mat/.opencode/command" | wc -l)" = 4
+                test ! -e "$mat/.claude/commands"
+                test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                  = '<!-- rig:layer:ponytail --> <!-- rig:layer:openrouter --> '
+                grep -A1 '^<!-- rig:layer:ponytail -->' "$mat/AGENTS.md" | grep -q '`ponytail` skill at `full` level.*`ponytail-review`'
+                grep -q '^OpenRouter is a model provider' "$mat/AGENTS.md"
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+                touch "$out"
+              '';
           # What the home holds and that the skill's scripts run in it, not
           # what upstream wrote: the pinned skill, the five command files from
           # the same tree under both harness directories, the AGENTS.md line,
@@ -743,382 +964,444 @@
           # session's secret defaults and no network (so no Google Fonts), the
           # skill's self-check passes and its exporter writes a PNG from a
           # writable copy of the upstream example.
-          diagram-design-layer = pkgs.runCommand "rig-diagram-design-layer"
-            { mat = diagramDesignMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              skill="$mat/skills/diagram-design"
-              test -f "$skill/SKILL.md"
-              test -d "$skill/references" && test -d "$skill/scripts" && test -d "$skill/assets"
-              jq -e '.repo == "cathrynlavery/diagram-design" and .skill == "diagram-design"
-                and .rev == "aadb0331b392a43329d6bae45f5976e22a519a24"
-                and .hash == "sha256-rWbYda9aQUssgVOplubY/MIyKg6yhypVV5dS2iOspgA="' \
-                "$skill/skill-ref.json" >/dev/null
-              for dir in .claude/commands .opencode/command; do
-                for name in export-diagram import-mermaid import-drawio import-excalidraw import-plantuml; do
-                  cmd="$mat/$dir/$name.md"
-                  test -f "$cmd"
-                  case "$(readlink -f "$cmd")" in
-                    /nix/store/*-source/commands/"$name".md) ;;
-                    *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
-                  esac
+          diagram-design-layer =
+            pkgs.runCommand "rig-diagram-design-layer"
+              {
+                mat = diagramDesignMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                skill="$mat/skills/diagram-design"
+                test -f "$skill/SKILL.md"
+                test -d "$skill/references" && test -d "$skill/scripts" && test -d "$skill/assets"
+                jq -e '.repo == "cathrynlavery/diagram-design" and .skill == "diagram-design"
+                  and .rev == "aadb0331b392a43329d6bae45f5976e22a519a24"
+                  and .hash == "sha256-rWbYda9aQUssgVOplubY/MIyKg6yhypVV5dS2iOspgA="' \
+                  "$skill/skill-ref.json" >/dev/null
+                for dir in .claude/commands .opencode/command; do
+                  for name in export-diagram import-mermaid import-drawio import-excalidraw import-plantuml; do
+                    cmd="$mat/$dir/$name.md"
+                    test -f "$cmd"
+                    case "$(readlink -f "$cmd")" in
+                      /nix/store/*-source/commands/"$name".md) ;;
+                      *) echo "$cmd is not the pinned tree's file" >&2; exit 1 ;;
+                    esac
+                  done
+                  test "$(ls "$mat/$dir" | wc -l)" = 5
                 done
-                test "$(ls "$mat/$dir" | wc -l)" = 5
-              done
-              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
-                = '<!-- rig:layer:diagram-design --> <!-- rig:layer:openrouter --> '
-              grep -A1 '^<!-- rig:layer:diagram-design -->' "$mat/AGENTS.md" | grep -q '`diagram-design` skill.*checks.*default skin'
-              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+                test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                  = '<!-- rig:layer:diagram-design --> <!-- rig:layer:openrouter --> '
+                grep -A1 '^<!-- rig:layer:diagram-design -->' "$mat/AGENTS.md" | grep -q '`diagram-design` skill.*checks.*default skin'
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
 
-              # A session with no env set: both Playwright variables come from
-              # their non-required defaults, and nothing else is required.
-              spec="$mat/secrets/diagram-design.secretspec.toml"
-              python3="$mat/packages/bin/python3"
-              eval "$("$python3" -I -c '
-              import shlex, sys, tomllib
-              defaults = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
-              expected = {"PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"}
-              assert set(defaults) == expected, sorted(defaults)
-              for k, v in defaults.items():
-                  assert v["required"] is False and "default" in v, (k, v)
-                  print("export %s=%s" % (k, shlex.quote(v["default"])))
-              ' "$spec")"
-              test -d "$PLAYWRIGHT_BROWSERS_PATH"
-              test "$PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS" = true
-              "$python3" -c 'import playwright.sync_api'
+                # A session with no env set: both Playwright variables come from
+                # their non-required defaults, and nothing else is required.
+                spec="$mat/secrets/diagram-design.secretspec.toml"
+                python3="$mat/packages/bin/python3"
+                eval "$("$python3" -I -c '
+                import shlex, sys, tomllib
+                defaults = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
+                expected = {"PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"}
+                assert set(defaults) == expected, sorted(defaults)
+                for k, v in defaults.items():
+                    assert v["required"] is False and "default" in v, (k, v)
+                    print("export %s=%s" % (k, shlex.quote(v["default"])))
+                ' "$spec")"
+                test -d "$PLAYWRIGHT_BROWSERS_PATH"
+                test "$PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS" = true
+                "$python3" -c 'import playwright.sync_api'
 
-              # Chromium wants a writable HOME and TMPDIR; the exporter writes
-              # beside its source, so work on a writable copy.
-              export HOME="$TMPDIR/home" TMPDIR="$TMPDIR/tmp"
-              mkdir -p "$HOME" "$TMPDIR"
-              cp -rL "$skill" "$HOME/diagram-design"
-              chmod -R u+w "$HOME/diagram-design"
-              cd "$HOME/diagram-design"
-              "$python3" scripts/self_check.py assets/example-architecture.html
-              "$python3" scripts/export_png.py assets/example-architecture.html "$HOME/architecture.png"
-              test -s "$HOME/architecture.png"
-              echo "exported $HOME/architecture.png ($(wc -c < "$HOME/architecture.png") bytes) with HOME=$HOME TMPDIR=$TMPDIR"
-              touch "$out"
-            '';
-          worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
-            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash pkgs.nodejs_26 ]; }
-            ''
-              test -f "$mat/skills/worktrunk/SKILL.md"
-              grep -q 'name: worktrunk' "$mat/skills/worktrunk/SKILL.md"
-              test -d "$mat/skills/worktrunk/reference"
-              ls "$mat"/skills/worktrunk/reference/*.md >/dev/null
-              test -f "$mat/.rig/worktrunk-git-guard.sh"
-              test -x "$mat/packages/bin/wt"
-              jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("worktrunk-git-guard.sh")' "$mat/.claude/settings.json" >/dev/null
-              grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
-              grep -q 'layer: "worktrunk", input, output' "$mat/.opencode/plugins/kit-hooks.js"
-              grep -q 'Manage worktrees with `wt`' "$mat/AGENTS.md"
-
-              guard="$mat/.rig/worktrunk-git-guard.sh"
-
-              # run_guard <claude|meta> <payload> [stderr-file]: prints the exit code.
-              run_guard() {
-                local rc=0
-                if [ "$1" = meta ]; then
-                  KIT_HOOK_META="$2" bash "$guard" </dev/null >/dev/null 2>"''${3:-/dev/null}" || rc=$?
-                else
-                  printf '%s' "$2" | bash "$guard" >/dev/null 2>"''${3:-/dev/null}" || rc=$?
-                fi
-                printf '%s' "$rc"
+                # Chromium wants a writable HOME and TMPDIR; the exporter writes
+                # beside its source, so work on a writable copy.
+                export HOME="$TMPDIR/home" TMPDIR="$TMPDIR/tmp"
+                mkdir -p "$HOME" "$TMPDIR"
+                cp -rL "$skill" "$HOME/diagram-design"
+                chmod -R u+w "$HOME/diagram-design"
+                cd "$HOME/diagram-design"
+                "$python3" scripts/self_check.py assets/example-architecture.html
+                "$python3" scripts/export_png.py assets/example-architecture.html "$HOME/architecture.png"
+                test -s "$HOME/architecture.png"
+                echo "exported $HOME/architecture.png ($(wc -c < "$HOME/architecture.png") bytes) with HOME=$HOME TMPDIR=$TMPDIR"
+                touch "$out"
+              '';
+          worktrunk-layer =
+            pkgs.runCommand "rig-worktrunk-layer"
+              {
+                mat = worktrunkMat;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.bash
+                  pkgs.nodejs_26
+                ];
               }
+              ''
+                test -f "$mat/skills/worktrunk/SKILL.md"
+                grep -q 'name: worktrunk' "$mat/skills/worktrunk/SKILL.md"
+                test -d "$mat/skills/worktrunk/reference"
+                ls "$mat"/skills/worktrunk/reference/*.md >/dev/null
+                test -f "$mat/.rig/worktrunk-git-guard.sh"
+                test -x "$mat/packages/bin/wt"
+                jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("worktrunk-git-guard.sh")' "$mat/.claude/settings.json" >/dev/null
+                grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
+                grep -q 'layer: "worktrunk", input, output' "$mat/.opencode/plugins/kit-hooks.js"
+                grep -q 'Manage worktrees with `wt`' "$mat/AGENTS.md"
 
-              test "$(run_guard claude '{"tool_name":"Bash","tool_input":{"command":"git worktree add -b x ../r.x"}}' guard-block.err)" = 2
-              grep -q 'wt switch' guard-block.err
-              test "$(run_guard claude '{"tool_name":"Bash","tool_input":{"command":"git status"}}')" = 0
-              test "$(run_guard meta '{"output":{"args":{"command":"git worktree remove ../r.x"}}}')" = 2
-              test "$(run_guard meta '{"output":{"args":{}}}')" = 0
+                guard="$mat/.rig/worktrunk-git-guard.sh"
 
-              cat > plugin-hook-check.mjs <<'MJS'
-              // Load the generated OpenCode 2.x plugin as OpenCode does and
-              // collect the hooks its setup registers.
-              const plugin = (await import("./.opencode/plugins/kit-hooks.js")).default;
-              const hooks = {};
-              const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
-              await plugin.setup({ tool: domain("tool"), session: domain("session"), permission: domain("permission") });
-              const before = hooks["tool:execute.before"];
+                # run_guard <claude|meta> <payload> [stderr-file]: prints the exit code.
+                run_guard() {
+                  local rc=0
+                  if [ "$1" = meta ]; then
+                    KIT_HOOK_META="$2" bash "$guard" </dev/null >/dev/null 2>"''${3:-/dev/null}" || rc=$?
+                  else
+                    printf '%s' "$2" | bash "$guard" >/dev/null 2>"''${3:-/dev/null}" || rc=$?
+                  fi
+                  printf '%s' "$rc"
+                }
 
-              let blocked = "";
-              try {
-                await before({ tool: "shell", sessionID: "ses_1", id: "call_1", input: { command: "git worktree add -b x ../r.x" } });
-              } catch (error) {
-                blocked = String(error.message);
+                test "$(run_guard claude '{"tool_name":"Bash","tool_input":{"command":"git worktree add -b x ../r.x"}}' guard-block.err)" = 2
+                grep -q 'wt switch' guard-block.err
+                test "$(run_guard claude '{"tool_name":"Bash","tool_input":{"command":"git status"}}')" = 0
+                test "$(run_guard meta '{"output":{"args":{"command":"git worktree remove ../r.x"}}}')" = 2
+                test "$(run_guard meta '{"output":{"args":{}}}')" = 0
+
+                cat > plugin-hook-check.mjs <<'MJS'
+                // Load the generated OpenCode 2.x plugin as OpenCode does and
+                // collect the hooks its setup registers.
+                const plugin = (await import("./.opencode/plugins/kit-hooks.js")).default;
+                const hooks = {};
+                const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
+                await plugin.setup({ tool: domain("tool"), session: domain("session"), permission: domain("permission") });
+                const before = hooks["tool:execute.before"];
+
+                let blocked = "";
+                try {
+                  await before({ tool: "shell", sessionID: "ses_1", id: "call_1", input: { command: "git worktree add -b x ../r.x" } });
+                } catch (error) {
+                  blocked = String(error.message);
+                }
+                if (!/wt switch/.test(blocked)) {
+                  console.error("guard did not block through the plugin: " + blocked);
+                  process.exit(1);
+                }
+
+                // An oversized arg must still run the hook: the payload is bounded
+                // instead of failing the spawn with E2BIG.
+                await before({ tool: "shell", sessionID: "ses_1", id: "call_2", input: { command: "git status " + "x".repeat(200000) } });
+                console.log("plugin tool.before ok");
+                MJS
+
+                mkdir -p .opencode/plugins harness/opencode
+                cp "$mat/.opencode/plugins/kit-hooks.js" .opencode/plugins/kit-hooks.js
+                cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
+                HOME="$mat" node plugin-hook-check.mjs
+
+                touch "$out"
+              '';
+          cinetic-layer =
+            pkgs.runCommand "rig-cinetic-layer"
+              {
+                mat = cineticMat;
+                browser = cineticDefaults.CINETIC_BROWSER.default;
+                nodeModules = cineticDefaults.CINETIC_NODE_MODULES.default;
+                root = cineticRoot;
+                agentRoot = cineticAgentRoot;
+                layerClosure = pkgs.writeClosure [ cineticRoot ];
+                agentClosure = pkgs.writeClosure [ cineticAgentRoot ];
               }
-              if (!/wt switch/.test(blocked)) {
-                console.error("guard did not block through the plugin: " + blocked);
-                process.exit(1);
+              ''
+                set -euo pipefail
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME" "$HOME/workdir"
+                cp -a "$mat/." "$HOME/"
+                chmod -R u+w "$HOME"
+                export PATH="$HOME/packages/bin:$PATH"
+
+                test -f "$HOME/skills/cinetic/SKILL.md"
+                test -f "$HOME/skills/cinetic/kit/scripts/frames.mjs"
+                test -f "$HOME/skills/cinetic-studio/SKILL.md"
+                instruction="$(grep -A1 '^<!-- rig:layer:cinetic -->' "$HOME/AGENTS.md")"
+                printf '%s\n' "$instruction" | grep -q '`cinetic` skill'
+                printf '%s\n' "$instruction" | grep -q -- '--no-install'
+                printf '%s\n' "$instruction" | grep -qF '$CINETIC_NODE_MODULES'
+                printf '%s\n' "$instruction" | grep -q 'frames.mjs check'
+
+                ffmpeg -version >/dev/null
+                ffprobe -version >/dev/null
+                python3 -c 'import numpy, cv2'
+
+                browser_store="$(printf '%s' "$browser" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
+                nodeModules_store="$(printf '%s' "$nodeModules" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
+                grep -qxF "$browser_store" "$layerClosure"
+                grep -qxF "$browser_store" "$agentClosure"
+                grep -qxF "$nodeModules_store" "$layerClosure"
+                grep -qxF "$nodeModules_store" "$agentClosure"
+                test -x "$root/bin/chrome-headless-shell"
+                test -x "$agentRoot/bin/chrome-headless-shell"
+                test "$(readlink -f "$root/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
+                test "$(readlink -f "$agentRoot/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
+
+                export CINETIC_BROWSER="$browser"
+                export CINETIC_NODE_MODULES="$nodeModules"
+                version="$("$CINETIC_BROWSER" --version)"
+                echo "$version"
+                case "$version" in *Chrome*) ;; *) echo "unexpected browser version: $version" >&2; exit 1;; esac
+                "$root/bin/chrome-headless-shell" --version | grep -q Chrome
+
+                cd "$HOME/workdir"
+                node "$HOME/skills/cinetic/kit/scripts/new-film.mjs" film --name Test --no-install
+                ln -s "$CINETIC_NODE_MODULES" film/node_modules
+                cd film
+                node node_modules/typescript/bin/tsc --noEmit -p .
+                CINETIC_CONCURRENCY=1 node scripts/frames.mjs still --frame 0
+                test -s out/main-f0.png
+
+                python3 "$HOME/skills/cinetic-studio/scripts/fx_preview.py" --help >/dev/null
+                touch "$out"
+              '';
+          marketing-skills-layer =
+            pkgs.runCommand "rig-marketing-skills-layer"
+              {
+                mat = marketingSkillsMat;
+                only = marketingSkillsOnlyMat;
+                nativeBuildInputs = [ pkgs.jq ];
               }
-
-              // An oversized arg must still run the hook: the payload is bounded
-              // instead of failing the spawn with E2BIG.
-              await before({ tool: "shell", sessionID: "ses_1", id: "call_2", input: { command: "git status " + "x".repeat(200000) } });
-              console.log("plugin tool.before ok");
-              MJS
-
-              mkdir -p .opencode/plugins harness/opencode
-              cp "$mat/.opencode/plugins/kit-hooks.js" .opencode/plugins/kit-hooks.js
-              cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
-              HOME="$mat" node plugin-hook-check.mjs
-
-              touch "$out"
-            '';
-          cinetic-layer = pkgs.runCommand "rig-cinetic-layer"
-            {
-              mat = cineticMat;
-              browser = cineticDefaults.CINETIC_BROWSER.default;
-              nodeModules = cineticDefaults.CINETIC_NODE_MODULES.default;
-              root = cineticRoot;
-              agentRoot = cineticAgentRoot;
-              layerClosure = pkgs.writeClosure [ cineticRoot ];
-              agentClosure = pkgs.writeClosure [ cineticAgentRoot ];
-            }
-            ''
-              set -euo pipefail
-              export HOME="$TMPDIR/home"
-              mkdir -p "$HOME" "$HOME/workdir"
-              cp -a "$mat/." "$HOME/"
-              chmod -R u+w "$HOME"
-              export PATH="$HOME/packages/bin:$PATH"
-
-              test -f "$HOME/skills/cinetic/SKILL.md"
-              test -f "$HOME/skills/cinetic/kit/scripts/frames.mjs"
-              test -f "$HOME/skills/cinetic-studio/SKILL.md"
-              instruction="$(grep -A1 '^<!-- rig:layer:cinetic -->' "$HOME/AGENTS.md")"
-              printf '%s\n' "$instruction" | grep -q '`cinetic` skill'
-              printf '%s\n' "$instruction" | grep -q -- '--no-install'
-              printf '%s\n' "$instruction" | grep -qF '$CINETIC_NODE_MODULES'
-              printf '%s\n' "$instruction" | grep -q 'frames.mjs check'
-
-              ffmpeg -version >/dev/null
-              ffprobe -version >/dev/null
-              python3 -c 'import numpy, cv2'
-
-              browser_store="$(printf '%s' "$browser" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
-              nodeModules_store="$(printf '%s' "$nodeModules" | sed 's#\(/nix/store/[^/]*\)/.*#\1#')"
-              grep -qxF "$browser_store" "$layerClosure"
-              grep -qxF "$browser_store" "$agentClosure"
-              grep -qxF "$nodeModules_store" "$layerClosure"
-              grep -qxF "$nodeModules_store" "$agentClosure"
-              test -x "$root/bin/chrome-headless-shell"
-              test -x "$agentRoot/bin/chrome-headless-shell"
-              test "$(readlink -f "$root/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
-              test "$(readlink -f "$agentRoot/bin/chrome-headless-shell")" = "$(readlink -f "$browser")"
-
-              export CINETIC_BROWSER="$browser"
-              export CINETIC_NODE_MODULES="$nodeModules"
-              version="$("$CINETIC_BROWSER" --version)"
-              echo "$version"
-              case "$version" in *Chrome*) ;; *) echo "unexpected browser version: $version" >&2; exit 1;; esac
-              "$root/bin/chrome-headless-shell" --version | grep -q Chrome
-
-              cd "$HOME/workdir"
-              node "$HOME/skills/cinetic/kit/scripts/new-film.mjs" film --name Test --no-install
-              ln -s "$CINETIC_NODE_MODULES" film/node_modules
-              cd film
-              node node_modules/typescript/bin/tsc --noEmit -p .
-              CINETIC_CONCURRENCY=1 node scripts/frames.mjs still --frame 0
-              test -s out/main-f0.png
-
-              python3 "$HOME/skills/cinetic-studio/scripts/fx_preview.py" --help >/dev/null
-              touch "$out"
-            '';
-          marketing-skills-layer = pkgs.runCommand "rig-marketing-skills-layer"
-            {
-              mat = marketingSkillsMat;
-              only = marketingSkillsOnlyMat;
-              nativeBuildInputs = [ pkgs.jq ];
-            }
-            ''
-              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
-              for skill in product-marketing copywriting copy-editing seo-audit ai-seo schema site-architecture launch; do
-                test -f "$mat/skills/$skill/SKILL.md"
-              done
-              test -f "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs"
-              grep -q '\.agents/product-marketing\.md' "$mat/AGENTS.md"
-              grep -q '`product-marketing` first' "$mat/AGENTS.md"
-              grep -q 'optional' "$mat/AGENTS.md"
-              # The layer adds no egress: the session allowlist is node's alone.
-              jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
-                '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
-                "$only/sandbox.json" >/dev/null
-              # The crawler runs on the node that marketing-skills composes.
-              test -x "$mat/packages/bin/node"
-              # The crawler checks a local robots.txt fixture with no network.
-              printf 'User-agent: OAI-SearchBot\nDisallow: /\n' > robots.txt
-              "$mat/packages/bin/node" "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
-              grep -q 'OAI-SearchBot.*robots=disallowed' report.txt
-              touch "$out"
-            '';
-          services-behavior = pkgs.runCommand "rig-services-behavior"
-            { mat = servicesMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              jq -e '.services.first.work == null or (.services.first | has("work") | not)' "$mat/services.json" >/dev/null
-              jq -e '.services.duplicate.command == ["later"]' "$mat/services.json" >/dev/null
-              jq -e '.services.duplicate.env.KEEP == "yes"' "$mat/services.json" >/dev/null
-              jq -e '.services.duplicate.env.FLUE_AGENT_MODULE == "/lib/demo.ts"' "$mat/services.json" >/dev/null
-              jq -e '.services.duplicate.env.FLUE_LISTEN == "127.0.0.1:9"' "$mat/services.json" >/dev/null
-              jq -e '.services.work.work == {"kind":"http","url":"http://127.0.0.1:3000"}' "$mat/services.json" >/dev/null
-              jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
-              touch "$out"
-            '';
-          tty-surface = pkgs.runCommand "rig-tty-surface"
-            { mat = ttyMat; none = ttyNoneMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              jq -e '.tty == {"command":["bash","./later-tui.sh"],"service":"work","env":{"TUI_MODE":"full"}}' "$mat/runtime.json" >/dev/null
-              jq -e 'has("tty") | not' "$none/runtime.json" >/dev/null
-              jq -e '.home == {"runtimeAccess":false,"workspace":true,"sessionView":false,"service":{"command":["serve"],"stopUnusedAfterMs":60000},"artifacts":{"tool":{"archive":"https://x.invalid/{version}/tool-{platform}.tar.gz","checksums":"https://x.invalid/{version}/SUMS","platforms":{"x86_64-linux":"x64"},"executable":"tool","files":{}}}}' "$mat/runtime.json" >/dev/null
-              jq -e 'has("home") | not' "$none/runtime.json" >/dev/null
-              touch "$out"
-            '';
-          flue-service-env = pkgs.runCommand "rig-flue-service-env"
-            { mat = flueEnvMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              jq -e '.services.flue.command == ["flue-agent-server"]' "$mat/services.json" >/dev/null
-              jq -e '.services.flue.env.FLUE_LISTEN == "127.0.0.1:3583"' "$mat/services.json" >/dev/null
-              jq -e '.services.flue.env.CI_PROJECT_DIR == "/home/agent/workdir"' "$mat/services.json" >/dev/null
-              jq -e '.services.flue.env.FLUE_AGENT_MODULE == "/lib/agents/demo.ts"' "$mat/services.json" >/dev/null
-              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt","replay":true}' "$mat/services.json" >/dev/null
-              jq -e '.contextEnv == {"CI_PROJECT_ID":"projectId"}' "$mat/runtime.json" >/dev/null
-              jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
-              jq -e '.model == "deepseek/deepseek-chat"' "$mat/harness.json" >/dev/null
-              jq -e '.providers.deepseek.kind == "openai-compatible"' "$mat/harness.json" >/dev/null
-              jq -e '.providers.deepseek.apiKeyEnv == "DEEPSEEK_API_KEY"' "$mat/harness.json" >/dev/null
-              jq -e '.providers.deepseek.models["deepseek-chat"].name == "DeepSeek Chat"' "$mat/harness.json" >/dev/null
-              # A declared context window reaches the service (Context pane meter).
-              jq -e '.providers.deepseek.models["deepseek-chat"].contextWindow == 128000' "$mat/harness.json" >/dev/null
-              jq -e '.providers.deepseek.models["deepseek-v4-flash"].contextWindow == 1000000' "$mat/harness.json" >/dev/null
-              jq -e '.providers.deepseek.models["deepseek-unlisted"] | has("contextWindow") | not' "$mat/harness.json" >/dev/null
-              # A declared price reaches the service; unset peak prices and an unpriced model stay out.
-              jq -e '.providers.deepseek.models["deepseek-chat"].cost == {"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0,"peak":{"hours":["01:00-04:00","06:00-10:00"],"days":[1,2,3,4,5],"input":0.3,"output":1.2}}' "$mat/harness.json" >/dev/null
-              jq -e '.providers.deepseek.models["deepseek-v4-flash"] | has("cost") | not' "$mat/harness.json" >/dev/null
-              touch "$out"
-            '';
-          flue-hooks = pkgs.runCommand "rig-flue-hooks"
-            { mat = flueHooksMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              jq -e '.hooks | length == 2' "$mat/harness.json" >/dev/null
-              jq -e '.hooks[] | select(.hook=="tool.after") | .layer == "behavior" and .command == "echo after"' "$mat/harness.json" >/dev/null
-              jq -e '.hooks[] | select(.hook=="session.start") | .command == "echo start"' "$mat/harness.json" >/dev/null
-              jq -e '[.hooks[].hook] | index("permission.ask") == null and index("tool.before") == null' "$mat/harness.json" >/dev/null
-              touch "$out"
-            '';
-          flue-agent-server = pkgs.runCommand "check-flue-agent-server"
-            { inherit flueServer; }
-            ''
-              test -x "$flueServer/bin/flue-agent-server"
-              test -f "$flueServer/lib/layers/flue/server/src/server.mjs"
-              # The hook subscriber and the shared meta contract ship together.
-              grep -q 'installPortableHooks' "$flueServer/lib/layers/flue/server/src/server.mjs"
-              test -f "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
-              grep -q 'createHookHandler' "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
-              # The service resolves the composed model into `FLUE_MODEL` and
-              # registers the composed providers with Pi.
-              grep -q 'loadModel' "$flueServer/lib/layers/flue/server/src/server.mjs"
-              grep -q 'registerProviders' "$flueServer/lib/layers/flue/server/src/server.mjs"
-              test -f "$flueServer/lib/layers/flue/server/src/providers.mjs"
-              test -f "$flueServer/lib/modules/harness/hook-meta.mjs"
-              # Recovery is scoped to this session's own instances.
-              grep -q 'scopeAdapter' "$flueServer/lib/layers/flue/server/src/server.mjs"
-              test -f "$flueServer/lib/layers/flue/server/src/submission-scope.mjs"
-              # Context-window usage reaches the chat as ACP `usage_update`.
-              grep -q 'createUsageRouter' "$flueServer/lib/layers/flue/server/src/server.mjs"
-              test -f "$flueServer/lib/layers/flue/server/src/usage.mjs"
-              # A run stops at its cost limit.
-              grep -q 'createCostMeter' "$flueServer/lib/layers/flue/server/src/server.mjs"
-              test -f "$flueServer/lib/layers/flue/server/src/cost.mjs"
-              touch "$out"
-            '';
-          flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
-            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
-            ''
-              mkdir -p layers/flue/server/src layers/flue/server/test modules/harness
-              cp ${../../layers/flue/server/src/portable-hooks.mjs} layers/flue/server/src/portable-hooks.mjs
-              cp ${../../layers/flue/server/test/portable-hooks.test.mjs} layers/flue/server/test/portable-hooks.test.mjs
-              cp ${../../modules/harness/hook-meta.mjs} modules/harness/hook-meta.mjs
-              node --test layers/flue/server/test/portable-hooks.test.mjs
-              touch "$out"
-            '';
-          flue-providers-unit = pkgs.runCommand "rig-flue-providers-unit"
-            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
-            ''
-              mkdir -p layers/flue/server/src layers/flue/server/test
-              cp ${../../layers/flue/server/src/providers.mjs} layers/flue/server/src/providers.mjs
-              cp ${../../layers/flue/server/test/providers.test.mjs} layers/flue/server/test/providers.test.mjs
-              node --test layers/flue/server/test/providers.test.mjs
-              touch "$out"
-            '';
-          flue-submission-scope-unit = pkgs.runCommand "rig-flue-submission-scope-unit"
-            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
-            ''
-              mkdir -p layers/flue/server/src layers/flue/server/test
-              cp ${../../layers/flue/server/src/submission-scope.mjs} layers/flue/server/src/submission-scope.mjs
-              cp ${../../layers/flue/server/test/submission-scope.test.mjs} layers/flue/server/test/submission-scope.test.mjs
-              node --test layers/flue/server/test/submission-scope.test.mjs
-              touch "$out"
-            '';
-          flue-usage-unit = pkgs.runCommand "rig-flue-usage-unit"
-            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
-            ''
-              mkdir -p layers/flue/server/src layers/flue/server/test
-              cp ${../../layers/flue/server/src/usage.mjs} layers/flue/server/src/usage.mjs
-              cp ${../../layers/flue/server/test/usage.test.mjs} layers/flue/server/test/usage.test.mjs
-              node --test layers/flue/server/test/usage.test.mjs
-              touch "$out"
-            '';
-          flue-cost-unit = pkgs.runCommand "rig-flue-cost-unit"
-            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
-            ''
-              mkdir -p layers/flue/server/src layers/flue/server/test
-              cp ${../../layers/flue/server/src/cost.mjs} layers/flue/server/src/cost.mjs
-              cp ${../../layers/flue/server/test/cost.test.mjs} layers/flue/server/test/cost.test.mjs
-              node --test layers/flue/server/test/cost.test.mjs
-              touch "$out"
-            '';
-          triggers-behavior = pkgs.runCommand "rig-triggers-behavior"
-            {
-              mat = triggerMat;
-              evalJson = pkgs.writeText "trigger-eval.json" (builtins.toJSON triggerEval);
-              nativeBuildInputs = [ pkgs.jq ];
-            }
-            ''
-              jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
-              jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
-              jq -e '.providers.smoke.auth.hmac.timestamp == { header: "x-smoke-time", toleranceSeconds: 300 }' "$mat/trigger-providers.json" >/dev/null
-              jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
-              jq -e '.triggers[] | select(.name=="eyes") | .handler[0] == "qjs"' "$mat/triggers.json" >/dev/null
-              test -f "$mat/triggers/handlers/eyes.js"
-              prompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$mat/triggers.json")
-              test -f "$mat/$prompt"
-              grep -q '{{payload.text}}' "$mat/$prompt"
-              jq -e '.triggerProviders.smoke.kinds.mention' "$evalJson" >/dev/null
-              touch "$out"
-            '';
-          triggers-errors = pkgs.runCommand "rig-triggers-errors"
-            {
-              unknownOk = builtins.toJSON unknownTrigger.success;
-              unsignedTimeOk = builtins.toJSON unsignedTimestamp.success;
-            }
-            ''
-              test "$unknownOk" = false
-              test "$unsignedTimeOk" = false
-              touch "$out"
-            '';
-          secret-guard-behavior = pkgs.runCommand "rig-secret-guard-behavior"
-            { mat = secretGuardMat; nativeBuildInputs = [ pkgs.jq ]; }
-            ''
-              jq -e '.enabled == true' "$mat/secretGuard.json" >/dev/null
-              jq -e '.protect | index("API_TOKEN")' "$mat/secretGuard.json" >/dev/null
-              jq -e '.privileged | index("service:opencode")' "$mat/secretGuard.json" >/dev/null
-              jq -e '.services.opencode.privileged == true' "$mat/services.json" >/dev/null
-              # File secrets: declared for the runtime, still in the manifest.
-              jq -e '.CODEX_AUTH == { file: ".codex/auth.json", mode: "0640" }' "$mat/secretFiles.json" >/dev/null
-              jq -e 'has("API_TOKEN") | not' "$mat/secretFiles.json" >/dev/null
-              grep -q CODEX_AUTH "$mat/secrets/protected.secretspec.toml"
-              touch "$out"
-            '';
+              ''
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+                for skill in product-marketing copywriting copy-editing seo-audit ai-seo schema site-architecture launch; do
+                  test -f "$mat/skills/$skill/SKILL.md"
+                done
+                test -f "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs"
+                grep -q '\.agents/product-marketing\.md' "$mat/AGENTS.md"
+                grep -q '`product-marketing` first' "$mat/AGENTS.md"
+                grep -q 'optional' "$mat/AGENTS.md"
+                # The layer adds no egress: the session allowlist is node's alone.
+                jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON nodeLayer.sandbox.network.allow)} \
+                  '(.networkAllow | map(tojson) | sort) == ($expected | map(tojson) | sort)' \
+                  "$only/sandbox.json" >/dev/null
+                # The crawler runs on the node that marketing-skills composes.
+                test -x "$mat/packages/bin/node"
+                # The crawler checks a local robots.txt fixture with no network.
+                printf 'User-agent: OAI-SearchBot\nDisallow: /\n' > robots.txt
+                "$mat/packages/bin/node" "$mat/skills/ai-seo/scripts/check-ai-crawlers.mjs" https://example.com/ --robots-file robots.txt > report.txt
+                grep -q 'OAI-SearchBot.*robots=disallowed' report.txt
+                touch "$out"
+              '';
+          services-behavior =
+            pkgs.runCommand "rig-services-behavior"
+              {
+                mat = servicesMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                jq -e '.services.first.work == null or (.services.first | has("work") | not)' "$mat/services.json" >/dev/null
+                jq -e '.services.duplicate.command == ["later"]' "$mat/services.json" >/dev/null
+                jq -e '.services.duplicate.env.KEEP == "yes"' "$mat/services.json" >/dev/null
+                jq -e '.services.duplicate.env.FLUE_AGENT_MODULE == "/lib/demo.ts"' "$mat/services.json" >/dev/null
+                jq -e '.services.duplicate.env.FLUE_LISTEN == "127.0.0.1:9"' "$mat/services.json" >/dev/null
+                jq -e '.services.work.work == {"kind":"http","url":"http://127.0.0.1:3000"}' "$mat/services.json" >/dev/null
+                jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+                touch "$out"
+              '';
+          tty-surface =
+            pkgs.runCommand "rig-tty-surface"
+              {
+                mat = ttyMat;
+                none = ttyNoneMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                jq -e '.tty == {"command":["bash","./later-tui.sh"],"service":"work","env":{"TUI_MODE":"full"}}' "$mat/runtime.json" >/dev/null
+                jq -e 'has("tty") | not' "$none/runtime.json" >/dev/null
+                jq -e '.home == {"runtimeAccess":false,"workspace":true,"sessionView":false,"service":{"command":["serve"],"stopUnusedAfterMs":60000},"artifacts":{"tool":{"archive":"https://x.invalid/{version}/tool-{platform}.tar.gz","checksums":"https://x.invalid/{version}/SUMS","platforms":{"x86_64-linux":"x64"},"executable":"tool","files":{}}}}' "$mat/runtime.json" >/dev/null
+                jq -e 'has("home") | not' "$none/runtime.json" >/dev/null
+                touch "$out"
+              '';
+          flue-service-env =
+            pkgs.runCommand "rig-flue-service-env"
+              {
+                mat = flueEnvMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                jq -e '.services.flue.command == ["flue-agent-server"]' "$mat/services.json" >/dev/null
+                jq -e '.services.flue.env.FLUE_LISTEN == "127.0.0.1:3583"' "$mat/services.json" >/dev/null
+                jq -e '.services.flue.env.CI_PROJECT_DIR == "/home/agent/workdir"' "$mat/services.json" >/dev/null
+                jq -e '.services.flue.env.FLUE_AGENT_MODULE == "/lib/agents/demo.ts"' "$mat/services.json" >/dev/null
+                jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt","replay":true}' "$mat/services.json" >/dev/null
+                jq -e '.contextEnv == {"CI_PROJECT_ID":"projectId"}' "$mat/runtime.json" >/dev/null
+                jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+                jq -e '.model == "deepseek/deepseek-chat"' "$mat/harness.json" >/dev/null
+                jq -e '.providers.deepseek.kind == "openai-compatible"' "$mat/harness.json" >/dev/null
+                jq -e '.providers.deepseek.apiKeyEnv == "DEEPSEEK_API_KEY"' "$mat/harness.json" >/dev/null
+                jq -e '.providers.deepseek.models["deepseek-chat"].name == "DeepSeek Chat"' "$mat/harness.json" >/dev/null
+                # A declared context window reaches the service (Context pane meter).
+                jq -e '.providers.deepseek.models["deepseek-chat"].contextWindow == 128000' "$mat/harness.json" >/dev/null
+                jq -e '.providers.deepseek.models["deepseek-v4-flash"].contextWindow == 1000000' "$mat/harness.json" >/dev/null
+                jq -e '.providers.deepseek.models["deepseek-unlisted"] | has("contextWindow") | not' "$mat/harness.json" >/dev/null
+                # A declared price reaches the service; unset peak prices and an unpriced model stay out.
+                jq -e '.providers.deepseek.models["deepseek-chat"].cost == {"input":0.15,"output":0.6,"cacheRead":0.003,"cacheWrite":0,"peak":{"hours":["01:00-04:00","06:00-10:00"],"days":[1,2,3,4,5],"input":0.3,"output":1.2}}' "$mat/harness.json" >/dev/null
+                jq -e '.providers.deepseek.models["deepseek-v4-flash"] | has("cost") | not' "$mat/harness.json" >/dev/null
+                touch "$out"
+              '';
+          flue-hooks =
+            pkgs.runCommand "rig-flue-hooks"
+              {
+                mat = flueHooksMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                jq -e '.hooks | length == 2' "$mat/harness.json" >/dev/null
+                jq -e '.hooks[] | select(.hook=="tool.after") | .layer == "behavior" and .command == "echo after"' "$mat/harness.json" >/dev/null
+                jq -e '.hooks[] | select(.hook=="session.start") | .command == "echo start"' "$mat/harness.json" >/dev/null
+                jq -e '[.hooks[].hook] | index("permission.ask") == null and index("tool.before") == null' "$mat/harness.json" >/dev/null
+                touch "$out"
+              '';
+          flue-agent-server = pkgs.runCommand "check-flue-agent-server" { inherit flueServer; } ''
+            test -x "$flueServer/bin/flue-agent-server"
+            test -f "$flueServer/lib/layers/flue/server/src/server.mjs"
+            # The hook subscriber and the shared meta contract ship together.
+            grep -q 'installPortableHooks' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            test -f "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
+            grep -q 'createHookHandler' "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
+            # The service resolves the composed model into `FLUE_MODEL` and
+            # registers the composed providers with Pi.
+            grep -q 'loadModel' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            grep -q 'registerProviders' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            test -f "$flueServer/lib/layers/flue/server/src/providers.mjs"
+            test -f "$flueServer/lib/modules/harness/hook-meta.mjs"
+            # Recovery is scoped to this session's own instances.
+            grep -q 'scopeAdapter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            test -f "$flueServer/lib/layers/flue/server/src/submission-scope.mjs"
+            # Context-window usage reaches the chat as ACP `usage_update`.
+            grep -q 'createUsageRouter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            test -f "$flueServer/lib/layers/flue/server/src/usage.mjs"
+            # A run stops at its cost limit.
+            grep -q 'createCostMeter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+            test -f "$flueServer/lib/layers/flue/server/src/cost.mjs"
+            touch "$out"
+          '';
+          flue-hooks-unit =
+            pkgs.runCommand "rig-flue-hooks-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+              ''
+                mkdir -p layers/flue/server/src layers/flue/server/test modules/harness
+                cp ${../../layers/flue/server/src/portable-hooks.mjs} layers/flue/server/src/portable-hooks.mjs
+                cp ${../../layers/flue/server/test/portable-hooks.test.mjs} layers/flue/server/test/portable-hooks.test.mjs
+                cp ${../../modules/harness/hook-meta.mjs} modules/harness/hook-meta.mjs
+                node --test layers/flue/server/test/portable-hooks.test.mjs
+                touch "$out"
+              '';
+          flue-providers-unit =
+            pkgs.runCommand "rig-flue-providers-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+              ''
+                mkdir -p layers/flue/server/src layers/flue/server/test
+                cp ${../../layers/flue/server/src/providers.mjs} layers/flue/server/src/providers.mjs
+                cp ${../../layers/flue/server/test/providers.test.mjs} layers/flue/server/test/providers.test.mjs
+                node --test layers/flue/server/test/providers.test.mjs
+                touch "$out"
+              '';
+          flue-submission-scope-unit =
+            pkgs.runCommand "rig-flue-submission-scope-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+              ''
+                mkdir -p layers/flue/server/src layers/flue/server/test
+                cp ${../../layers/flue/server/src/submission-scope.mjs} layers/flue/server/src/submission-scope.mjs
+                cp ${../../layers/flue/server/test/submission-scope.test.mjs} layers/flue/server/test/submission-scope.test.mjs
+                node --test layers/flue/server/test/submission-scope.test.mjs
+                touch "$out"
+              '';
+          flue-usage-unit =
+            pkgs.runCommand "rig-flue-usage-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+              ''
+                mkdir -p layers/flue/server/src layers/flue/server/test
+                cp ${../../layers/flue/server/src/usage.mjs} layers/flue/server/src/usage.mjs
+                cp ${../../layers/flue/server/test/usage.test.mjs} layers/flue/server/test/usage.test.mjs
+                node --test layers/flue/server/test/usage.test.mjs
+                touch "$out"
+              '';
+          flue-cost-unit = pkgs.runCommand "rig-flue-cost-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; } ''
+            mkdir -p layers/flue/server/src layers/flue/server/test
+            cp ${../../layers/flue/server/src/cost.mjs} layers/flue/server/src/cost.mjs
+            cp ${../../layers/flue/server/test/cost.test.mjs} layers/flue/server/test/cost.test.mjs
+            node --test layers/flue/server/test/cost.test.mjs
+            touch "$out"
+          '';
+          session-data-unit =
+            pkgs.runCommand "rig-session-data-unit" { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+              ''
+                mkdir -p src/web tests
+                cp ${../../runtime-rs/crates/rig-runtime/src/web/session-data.js} src/web/session-data.js
+                cp ${../../runtime-rs/crates/rig-runtime/tests/session-data.test.mjs} tests/session-data.test.mjs
+                node --test tests/session-data.test.mjs
+                touch "$out"
+              '';
+          triggers-behavior =
+            pkgs.runCommand "rig-triggers-behavior"
+              {
+                mat = triggerMat;
+                evalJson = pkgs.writeText "trigger-eval.json" (builtins.toJSON triggerEval);
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
+                jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
+                jq -e '.providers.smoke.auth.hmac.timestamp == { header: "x-smoke-time", toleranceSeconds: 300 }' "$mat/trigger-providers.json" >/dev/null
+                jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
+                jq -e '.triggers[] | select(.name=="eyes") | .handler[0] == "qjs"' "$mat/triggers.json" >/dev/null
+                test -f "$mat/triggers/handlers/eyes.js"
+                prompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$mat/triggers.json")
+                test -f "$mat/$prompt"
+                grep -q '{{payload.text}}' "$mat/$prompt"
+                jq -e '.triggerProviders.smoke.kinds.mention' "$evalJson" >/dev/null
+                touch "$out"
+              '';
+          # Plain JavaScript the page can run: no JSX, no type import, the chat
+          # as the only import, and nothing that ends an inline script.
+          chat-modules-behavior =
+            pkgs.runCommand "rig-chat-modules-behavior"
+              {
+                mat = chatModulesMat;
+                without = triggerMat;
+                nativeBuildInputs = [ pkgs.nodejs_26 ];
+              }
+              ''
+                module="$mat/chat-modules/00-cards.js"
+                grep -q '"@slopkit/chat/cards"' "$module"
+                grep -q acme_deploy "$module"
+                ! grep -q 'ToolSingleProps' "$module"
+                ! grep -qi '</script' "$module"
+                cp "$module" module.mjs
+                node --check module.mjs
+                test ! -e "$without/chat-modules"
+                touch "$out"
+              '';
+          triggers-errors =
+            pkgs.runCommand "rig-triggers-errors"
+              {
+                unknownOk = builtins.toJSON unknownTrigger.success;
+                unsignedTimeOk = builtins.toJSON unsignedTimestamp.success;
+              }
+              ''
+                test "$unknownOk" = false
+                test "$unsignedTimeOk" = false
+                touch "$out"
+              '';
+          secret-guard-behavior =
+            pkgs.runCommand "rig-secret-guard-behavior"
+              {
+                mat = secretGuardMat;
+                nativeBuildInputs = [ pkgs.jq ];
+              }
+              ''
+                jq -e '.enabled == true' "$mat/secretGuard.json" >/dev/null
+                jq -e '.protect | index("API_TOKEN")' "$mat/secretGuard.json" >/dev/null
+                jq -e '.privileged | index("service:opencode")' "$mat/secretGuard.json" >/dev/null
+                jq -e '.services.opencode.privileged == true' "$mat/services.json" >/dev/null
+                # File secrets: declared for the runtime, still in the manifest.
+                jq -e '.CODEX_AUTH == { file: ".codex/auth.json", mode: "0640" }' "$mat/secretFiles.json" >/dev/null
+                jq -e 'has("API_TOKEN") | not' "$mat/secretFiles.json" >/dev/null
+                grep -q CODEX_AUTH "$mat/secrets/protected.secretspec.toml"
+                touch "$out"
+              '';
           roots-behavior = pkgs.runCommand "rig-roots-behavior" { root = rootAgent; } ''
             test -x "$root/bin/bash"
             test -x "$root/bin/env"
@@ -1127,37 +1410,42 @@
             test "$(readlink -f "$root/usr/bin/env")" = "$(readlink -f "$root/bin/env")"
             touch "$out"
           '';
-          file-conflicts = pkgs.runCommand "rig-file-conflicts"
-            {
-              differingOk = builtins.toJSON differingFiles.success;
-              identical = identicalFilesMat;
-            }
-            ''
-              test "$differingOk" = false
-              test "$(cat "$identical/same.txt")" = same
-              touch "$out"
-            '';
-          workspace-rejects-base-input = pkgs.runCommand "rig-workspace-rejects-base-input"
-            { reservedBaseOk = builtins.toJSON reservedBase.success; }
-            ''
-              test "$reservedBaseOk" = false
-              touch "$out"
-            '';
-          workspace-errors = pkgs.runCommand "rig-workspace-errors"
-            {
-              cycleOk = builtins.toJSON cycle.success;
-              missingOk = builtins.toJSON missing.success;
-              invalidOk = builtins.toJSON invalid.success;
-              duplicateOk = builtins.toJSON duplicate.success;
-              ignoredInputOk = builtins.toJSON ignoredInput.success;
-            } ''
-            test "$cycleOk" = false
-            test "$missingOk" = false
-            test "$invalidOk" = false
-            test "$duplicateOk" = false
-            test "$ignoredInputOk" = false
-            touch "$out"
-          '';
-        });
+          file-conflicts =
+            pkgs.runCommand "rig-file-conflicts"
+              {
+                differingOk = builtins.toJSON differingFiles.success;
+                identical = identicalFilesMat;
+              }
+              ''
+                test "$differingOk" = false
+                test "$(cat "$identical/same.txt")" = same
+                touch "$out"
+              '';
+          workspace-rejects-base-input =
+            pkgs.runCommand "rig-workspace-rejects-base-input"
+              { reservedBaseOk = builtins.toJSON reservedBase.success; }
+              ''
+                test "$reservedBaseOk" = false
+                touch "$out"
+              '';
+          workspace-errors =
+            pkgs.runCommand "rig-workspace-errors"
+              {
+                cycleOk = builtins.toJSON cycle.success;
+                missingOk = builtins.toJSON missing.success;
+                invalidOk = builtins.toJSON invalid.success;
+                duplicateOk = builtins.toJSON duplicate.success;
+                ignoredInputOk = builtins.toJSON ignoredInput.success;
+              }
+              ''
+                test "$cycleOk" = false
+                test "$missingOk" = false
+                test "$invalidOk" = false
+                test "$duplicateOk" = false
+                test "$ignoredInputOk" = false
+                touch "$out"
+              '';
+        }
+      );
     };
 }

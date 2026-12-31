@@ -1,10 +1,12 @@
 //! Artifact card types mirrored from `rig/src/lib/card.ts` and
-//! `rig/src/lib/nix-system.ts`. Data shapes only — no validation.
+//! `rig/src/lib/nix-system.ts`. Data shapes, and [`ArtifactCard::check`] for a card
+//! somebody else wrote.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::error::RigError;
 use crate::core::image_ref::ImageKind;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +261,46 @@ pub struct ArtifactCard {
     /// Published, self-contained layer composition flake.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flake: Option<CardFlake>,
+}
+
+impl ArtifactCard {
+    /// Refuse a card whose store paths or cache address are not plain ones.
+    /// They become arguments of `nix copy` and names in the store, and whoever
+    /// published the card chose them. Every card from outside passes here once.
+    /// An empty path is a layer without packages.
+    pub fn check(&self) -> Result<(), RigError> {
+        let closures = self.systems.iter().flat_map(BTreeMap::values);
+        let layers = closures.clone().filter_map(|c| c.layers.as_ref());
+        [&self.store_path, &self.materialize_store_path]
+            .into_iter()
+            .chain(self.layers.iter().map(|layer| &layer.store_path))
+            .chain(closures.flat_map(|c| [&c.store_path, &c.materialize_store_path]))
+            .chain(layers.flat_map(BTreeMap::values).map(|l| &l.store_path))
+            .flatten()
+            .filter(|path| !path.is_empty())
+            .try_for_each(|path| rig_nix::store_path::base(path).map(drop))?;
+        match self.cache_url.as_deref() {
+            None | Some("") => Ok(()),
+            Some(url) => check_cache_url(url),
+        }
+    }
+}
+
+/// A binary cache a card names is a plain `http(s)` address. Nix also takes
+/// other kinds of store there (`ssh://`, `local?root=`) and settings after a
+/// `?`, some of which name files to write.
+fn check_cache_url(raw: &str) -> Result<(), RigError> {
+    let plain = url::Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    if plain && !raw.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Ok(());
+    }
+    Err(RigError::new(format!(
+        "{raw:?} is not a plain http(s) binary cache address"
+    )))
 }
 
 /// One artifact in a repository's `catalog.json` (`RepoCatalogEntry` in `card.ts`).

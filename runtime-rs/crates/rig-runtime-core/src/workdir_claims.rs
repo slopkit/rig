@@ -25,11 +25,16 @@ pub const OPERATOR: &str = "operator";
 
 static LOCK: Mutex<()> = Mutex::new(());
 
-fn read(data_dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read(data_dir.join(FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The claims on disk, none without a file. A file that cannot be read is an
+/// error: the next write would drop every claim in it.
+fn read(data_dir: &Path) -> Result<BTreeMap<String, String>, RigError> {
+    let path = data_dir.join(FILE);
+    let failed = |e: String| RigError::new(format!("cannot read {}: {e}", path.display()));
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| failed(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(failed(e.to_string())),
+    }
 }
 
 fn write(data_dir: &Path, claims: &BTreeMap<String, String>) -> Result<(), RigError> {
@@ -44,7 +49,7 @@ fn write(data_dir: &Path, claims: &BTreeMap<String, String>) -> Result<(), RigEr
 /// when it exists from before claims and the caller is not the operator.
 pub fn claim(data_dir: &Path, name: &str, claimant: Option<&str>) -> Result<(), RigError> {
     let _guard = LOCK.lock().expect("workdir claims");
-    let mut claims = read(data_dir);
+    let mut claims = read(data_dir)?;
     let who = claimant.unwrap_or(OPERATOR);
     match claims.get(name) {
         Some(owner) if owner == who || claimant.is_none() => return Ok(()),
@@ -67,7 +72,7 @@ pub fn claim(data_dir: &Path, name: &str, claimant: Option<&str>) -> Result<(), 
 /// Hand every workdir `from` claimed to `to` (a replaced token).
 pub fn transfer(data_dir: &Path, from: &str, to: &str) -> Result<(), RigError> {
     let _guard = LOCK.lock().expect("workdir claims");
-    let mut claims = read(data_dir);
+    let mut claims = read(data_dir)?;
     let mut moved = false;
     for owner in claims.values_mut() {
         if owner == from {
@@ -84,6 +89,21 @@ pub fn transfer(data_dir: &Path, from: &str, to: &str) -> Result<(), RigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_claims_file_is_left_as_it_is() {
+        let data = tempfile::tempdir().unwrap();
+        let data = data.path();
+        claim(data, "shared", Some("jwt:a")).unwrap();
+        let damaged = &std::fs::read(data.join(FILE)).unwrap()[1..];
+        std::fs::write(data.join(FILE), damaged).unwrap();
+        for claimant in [Some("jwt:b"), None] {
+            let err = claim(data, "other", claimant).unwrap_err();
+            assert!(err.message.contains(FILE), "{}", err.message);
+        }
+        assert!(transfer(data, "jwt:a", "jwt:c").is_err());
+        assert_eq!(std::fs::read(data.join(FILE)).unwrap(), damaged);
+    }
 
     #[test]
     fn a_workdir_name_belongs_to_whoever_opened_it_first() {
