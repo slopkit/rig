@@ -5,6 +5,7 @@ kind: task
 spec: trending-2026-12-31
 source_mr_iid: 333
 split_from_mr_iid: 333
+mr_iid: 336
 ---
 # An archify layer explains a branch or MR from its code and ships a proven demo
 
