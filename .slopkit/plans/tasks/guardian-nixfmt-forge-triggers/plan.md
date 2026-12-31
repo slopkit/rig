@@ -33,10 +33,10 @@ The drift is four-space body indentation in all five files.
 
 ## Risks and unknowns
 
-- **Wrong formatter binary.** The adapter resolves `nixfmt` from the protector execution shell's pinned nixpkgs, not from the root flake and not from PATH. A different nixfmt release can lay a file out differently and pass a local check while the gate still reports it. Check: `nixfmt --check` with that shell's binary, plus the MR's `protector:check` job. Fallback: if that binary cannot be reached where the task runs, stop and report the command tried rather than hand-formatting or editing the expect file without its output.
+- **Wrong formatter binary.** The adapter resolves `nixfmt` from the protector execution shell's pinned nixpkgs, the `nixpkgs` input in `.protector/flake.nix` locked to `cachix/devenv-nixpkgs` rev `958ba64a6f8820ccb96a433a2e28bfd5f5e91fd7` in `.protector/flake.lock`, not from the root flake and not from PATH. A different nixfmt release can lay a file out differently and pass a local check while the gate still reports it. Check: `nixfmt --check` with that shell's binary, plus the MR's `protector:check` job. Fallback: if that binary cannot be reached where the task runs, stop and report the command tried rather than hand-formatting or editing the expect file without its output.
 - **Local gate unavailable.** The protector binary in this checkout reports `0.1.0` and rejects `.protector/stack.nix` with `Unknown field backends.gitlab-ci.dependsOn`; that field is legitimate and newer than the local binary, so do not remove it. The MR pipeline's `protector:check` job is the authority for the gate. Check: the job log shows the five findings gone and no new finding. Fallback: if the job reports an unrelated finding, report it; do not re-pin or edit another policy's entry.
 - **Collateral stale waiver.** Formatting one of the five would stale another policy's digest on the same subject if one existed. Verified on main: each of the five subjects appears exactly once in `.protector/expect.nix`, under `nixfmt/nixfmt`, with the digest the spec lists (lines 26, 27, 30, 32 and 33). Check: the same gate run reports no unexpected finding. Fallback: revert that file's formatting and report it; do not touch the other waiver.
-- **Formatter changes more than layout.** nixfmt reflows whitespace, line breaks and commas; it must not alter expression, default, string or comment text. Check: ignoring whitespace and commas, each file is identical to main. Fallback: if any token differs, revert and report rather than commit it.
+- **Formatter changes more than layout.** nixfmt reflows whitespace, line breaks and commas, and can add parentheses that keep an existing grouping. It must not alter expression, default, string or comment text. Check: ignoring whitespace and commas, each file is identical to main, and any added parenthesis only wraps the expression that was already there. Fallback: if any token differs, revert and report rather than commit it.
 
 ## Dependencies
 
@@ -53,15 +53,15 @@ Rejected: refreshing the five digests in place — keeps the waivers and silence
 - Given the five spec subjects, the protector gate with its pinned nixfmt adapter reports no `nixfmt/nixfmt` finding for any of them, and no unexpected finding under any other policy.
 - `.protector/expect.nix` holds no `nixfmt/nixfmt` entry for those five subjects; every other entry is unchanged byte for byte, including the 39 remaining `nixfmt/nixfmt` waivers.
 - Each of the five files is already in the pinned nixfmt's layout: running that formatter on it again produces no change.
-- For each of the five files, ignoring whitespace, line breaks and commas, the content is identical to main — no expression, default, string or comment text changed.
+- For each of the five files, ignoring whitespace, line breaks and commas, the content is identical to main, and any parenthesis the formatter adds only wraps an expression that was already there — no expression, default, string or comment text changed.
 - Agents and layers evaluate and materialize exactly as on main: the composition checks report the same results.
 - `.protector/stack.nix`, `.protector/flake.nix` and `.protector/flake.lock` are unchanged.
 
 ## Proof
 
 - **Gate:** the MR's `protector:check` job log shows the five `nixfmt/nixfmt` findings gone and no new finding. (The local protector binary cannot evaluate `.protector/stack.nix`, so the job is the evidence.)
-- **Formatter:** `nixfmt --check` run with the adapter's binary over the five files — record the command, binary source, and exit status 0.
-- **Layout-only:** a diff of each of the five files against main after stripping whitespace and commas is empty — record the command.
+- **Formatter:** `nixfmt --check` run with the execution shell's binary over the five files: record the command that entered the shell, the binary's path or version, and exit status 0.
+- **Layout-only:** a diff of each of the five files against main after stripping whitespace and commas is empty: record the command, and if the formatter added a parenthesis, show it only groups the expression that was already there.
 - **Expect file:** the `.protector/expect.nix` diff shows exactly the five deletions and no other line changed.
 - **Composition:** `bun run test:nix` (and `nix flake check`) before and after — same checks pass, same output paths.
 - **Scope:** the MR diff lists only the five spec subjects and `.protector/expect.nix`.
