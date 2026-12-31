@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::runtime::attach::connect_ws_path;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::SessionFs;
+use rig_core::session_wire::SessionFsView;
 
 /// The proxy names itself in `agentInfo`, with the agent when `--agent` pins one.
 const AGENT_NAME: &str = "rig";
@@ -183,7 +183,7 @@ impl Relay {
     ///
     /// A pinned session's `session/load` answer is where a token that cannot
     /// read sessions learns where the files live.
-    fn pinned_sync_from(&mut self, frame: &Value) -> Option<(String, String, SessionFs)> {
+    fn pinned_sync_from(&mut self, frame: &Value) -> Option<(String, String, SessionFsView)> {
         let (session, cwd) = self.pending_pinned_sync.take()?;
         let fs = rig_fs_from(frame.get("result"))?;
         Some((session, cwd, fs))
@@ -264,7 +264,10 @@ impl Relay {
 
     /// The session id a `session/new` answer names, if this is that answer,
     /// with the runtime filesystem the answer carries.
-    fn take_new_session(&mut self, frame: &Value) -> Option<(String, String, Option<SessionFs>)> {
+    fn take_new_session(
+        &mut self,
+        frame: &Value,
+    ) -> Option<(String, String, Option<SessionFsView>)> {
         if frame.get("method").is_some() {
             return None;
         }
@@ -588,18 +591,18 @@ pub(crate) fn project_workdir_name(cwd: &str) -> String {
 ///
 /// The proxy starts its file sync from this, so it never has to read the
 /// session over HTTP — which a session-scoped token cannot do.
-fn rig_fs_from(result: Option<&Value>) -> Option<SessionFs> {
+fn rig_fs_from(result: Option<&Value>) -> Option<SessionFsView> {
     serde_json::from_value(result?.get("_meta")?.get("rig")?.clone()).ok()
 }
 
 /// The `_rig/session_fs` notification a runtime sends when a create settles.
-fn session_fs_update(frame: &Value) -> Option<(&str, SessionFs)> {
+fn session_fs_update(frame: &Value) -> Option<(&str, SessionFsView)> {
     if frame.get("method").and_then(Value::as_str) != Some("_rig/session_fs") {
         return None;
     }
     let params = frame.get("params")?;
     let session = params.get("sessionId").and_then(Value::as_str)?;
-    let fs: SessionFs = serde_json::from_value(params.clone()).ok()?;
+    let fs: SessionFsView = serde_json::from_value(params.clone()).ok()?;
     Some((session, fs))
 }
 
@@ -613,7 +616,7 @@ fn start_sync_with(
     sync: &Option<std::sync::Arc<dyn crate::sync::SyncControl>>,
     session: &str,
     client_cwd: &str,
-    fs: &SessionFs,
+    fs: &SessionFsView,
 ) {
     let Some(sync) = sync else { return };
     match fs.guest_workdir.as_deref() {
@@ -639,7 +642,7 @@ fn start_sync_with(
 async fn pinned_session(
     client: &RuntimeClient,
     pinned: &str,
-) -> Result<(String, Option<SessionFs>), RigError> {
+) -> Result<(String, Option<SessionFsView>), RigError> {
     match client.find(pinned).await {
         // A recycled session starts over on the runtime's `session/load`, in a
         // fresh home whose paths arrive as `_rig/session_fs`.
@@ -1837,5 +1840,83 @@ mod tests {
             assert!(name != "." && name != "..", "{path}: {name}");
             assert!(name.starts_with("t3-"), "{path}: {name}");
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingSync {
+        started: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl crate::sync::SyncControl for RecordingSync {
+        fn session_started(&self, session: &str, local: &str, remote: &str) {
+            self.started.lock().unwrap().push((
+                session.to_string(),
+                local.to_string(),
+                remote.to_string(),
+            ));
+        }
+        fn stopped(&self) {}
+    }
+
+    #[test]
+    fn an_absent_guest_workdir_keeps_syncing_and_a_different_one_does_not() {
+        let sparse = json!({
+            "homeDir": "/data/sessions/s1/home",
+            "workdirHostPath": "/data/sessions/s1/workdir",
+        });
+        let fs = rig_fs_from(Some(&json!({ "_meta": { "rig": sparse } }))).expect("paths");
+        assert_eq!(fs.guest_workdir, None);
+
+        let recorder = std::sync::Arc::new(RecordingSync::default());
+        let sync: Option<std::sync::Arc<dyn crate::sync::SyncControl>> = Some(recorder.clone());
+        start_sync_with(&sync, "s1", "/home/dev/project", &fs);
+        assert_eq!(
+            recorder.started.lock().unwrap().as_slice(),
+            [(
+                "s1".to_string(),
+                "/home/dev/project".to_string(),
+                "/data/sessions/s1/workdir".to_string()
+            )]
+        );
+
+        let elsewhere: SessionFsView = serde_json::from_value(json!({
+            "homeDir": "/data/sessions/s2/home",
+            "workdirHostPath": "/data/sessions/s2/workdir",
+            "guestWorkdir": "/srv/other",
+        }))
+        .unwrap();
+        // The mismatched path is skipped with the not-syncing line: nothing
+        // reaches the sync engine.
+        let before = recorder.started.lock().unwrap().len();
+        start_sync_with(&sync, "s2", "/home/dev/project", &elsewhere);
+        assert_eq!(recorder.started.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn a_nine_field_session_fs_parses_every_field_as_sent() {
+        let fs: SessionFsView = serde_json::from_value(json!({
+            "homeDir": "/data/sessions/s1/home",
+            "workdirHostPath": "/data/sessions/s1/workdir",
+            "guestWorkdir": "/home/dev/project",
+            "rootStorePath": "/nix/store/does-not-exist",
+            "nixUpper": "/data/sessions/s1/nix/upper",
+            "nixWork": "/data/sessions/s1/nix/work",
+            "nixState": "/data/sessions/s1/nix/state",
+            "nixBin": "/nix/store/nix/bin",
+            "materializePath": "/data/sessions/s1/materialize",
+        }))
+        .unwrap();
+        assert_eq!(fs.home_dir, "/data/sessions/s1/home");
+        assert_eq!(fs.workdir_host_path, "/data/sessions/s1/workdir");
+        assert_eq!(fs.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert_eq!(fs.root_store_path, "/nix/store/does-not-exist");
+        assert_eq!(fs.nix_upper.as_deref(), Some("/data/sessions/s1/nix/upper"));
+        assert_eq!(fs.nix_work.as_deref(), Some("/data/sessions/s1/nix/work"));
+        assert_eq!(fs.nix_state.as_deref(), Some("/data/sessions/s1/nix/state"));
+        assert_eq!(fs.nix_bin.as_deref(), Some("/nix/store/nix/bin"));
+        assert_eq!(
+            fs.materialize_path.as_deref(),
+            Some("/data/sessions/s1/materialize")
+        );
     }
 }
