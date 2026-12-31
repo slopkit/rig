@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Added the `airgap-opencode` and `airgap-claude` agents, for testing prompts: no tools, and the model gets the conversation and nothing else. They share `layers/airgap-base` and add OpenCode on DeepSeek or Claude Code. What Claude Code still sends is in [layers](docs/architecture/layers.md).
+- `conversation` can be set by a layer, not only by an agent, and has `systemPrompt`: one text, or nothing when it is empty, in place of everything the harness puts before the conversation. The `claude-code` layer now maps `conversation` and `disableNativeTools`, as `opencode` does ([layers](docs/architecture/layers.md)).
 - A layer can bring the cards of its own tools for the session page: `chatModules = [ ./cards.tsx ]`, JSX modules that import their parts from `@slopkit/chat/cards`. A module runs with the viewer's login, so the page takes it only from an image pulled from a registry in `RIG_TRUSTED_REGISTRIES` ([layers](docs/architecture/layers.md)).
 - `GET /assets/session-data.js`: the script that fills a `<slopkit-chat>` from the session routes and the `_rig/*` updates. It was part of `@slopkit/chat`; the session page uses it, and a page on another origin can import it from the runtime it talks to.
 - One client for each language for programs that talk to a runtime: the Rust crate `rig-client` (a Git dependency; sessions, session tokens, uploads, transcripts and, with its feature `acp`, `/v1/acp`), and in `@slopkit/runtime-client` new `get`, `transcript` and `acp` ([ACP](docs/architecture/acp.md)).
@@ -151,6 +153,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `disableNativeTools` holds in every workdir. OpenCode applies a workdir's own `opencode.json` after rig's rules, so one that allows all tools gave them back to agents such as `slack-agent`, the shell included.
 - Fixed `rig workspace update` without `--input`: current Nix read the bare path it was given as the name of an input and refused it.
 - `rig` checks a downloaded runtime against its `.sha256` before it writes the file. A download whose checksum differs leaves nothing in the cache.
 - `POST /v1/tokens` refuses a negative `ttlMs` or `expiresAt` with 400, as it refuses any other expiry in the past. 0 still means no expiry.

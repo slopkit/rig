@@ -120,6 +120,38 @@ let
       + "    })().catch(() => {});\n"
       + "    return () => controller.abort();\n";
 
+  # The `permissions` rules below hide the tools, but a workdir's own
+  # `opencode.json` comes after them and can allow every tool again. This
+  # holds whatever the workdir says.
+  onlyLayerToolsBlock =
+    if !disableNativeTools then
+      ""
+    else
+      "    const layerTools = new Set(${builtins.toJSON toolNames});\n"
+      + "    await ctx.session.hook('context', async (event) => {\n"
+      + "      event.tools = Object.fromEntries(Object.entries(event.tools).filter(([name]) => layerTools.has(name)));\n"
+      + "    });\n"
+      + "    await ctx.tool.hook('execute.before', async (event) => {\n"
+      + "      if (!layerTools.has(event.tool)) throw new Error('this agent has no tool ' + event.tool);\n"
+      + "    });\n";
+  # `system` holds OpenCode's own prompt, every AGENTS.md, the skill and MCP
+  # guidance, the date and the paths. What changes in those later arrives as
+  # a system message inside the conversation.
+  systemPromptBlock =
+    if conversation.systemPrompt == null then
+      ""
+    else
+      let
+        parts = lib.optional (conversation.systemPrompt != "") {
+          type = "text";
+          text = conversation.systemPrompt;
+        };
+      in
+      "    await ctx.session.hook('context', async (event) => {\n"
+      + "      event.system = ${builtins.toJSON parts};\n"
+      + "      event.messages = event.messages.filter((message) => message.role !== 'system');\n"
+      + "    });\n";
+
   # An OpenCode 2.x plugin (`{ id, setup(ctx) }`), found by OpenCode in
   # `.opencode/plugins/`. It imports nothing from npm.
   plugin = ''
@@ -131,7 +163,7 @@ let
     export default {
       id: "rig.kit-hooks",
       async setup(ctx) {
-    ${toolBeforeBlock}${toolAfterBlock}${promptBlock}${permissionBlock}${eventBlock}  },
+    ${onlyLayerToolsBlock}${systemPromptBlock}${toolBeforeBlock}${toolAfterBlock}${promptBlock}${permissionBlock}${eventBlock}  },
     };
   '';
 
