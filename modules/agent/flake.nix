@@ -1093,7 +1093,9 @@
                 esac
                 test -f "$ARCHIFY_BIN"
                 case "$ARCHIFY_CHROME" in
-                  *"/chromium-${pkgs.playwright-driver.browsersJSON.chromium.revision}/${if pkgs.stdenv.hostPlatform.isAarch64 then "chrome-linux-arm64" else "chrome-linux64"}/chrome") ;;
+                  *"/chromium-${pkgs.playwright-driver.browsersJSON.chromium.revision}/${
+                    if pkgs.stdenv.hostPlatform.isAarch64 then "chrome-linux-arm64" else "chrome-linux64"
+                  }/chrome") ;;
                   *) echo "unexpected ARCHIFY_CHROME: $ARCHIFY_CHROME" >&2; exit 1 ;;
                 esac
                 test -x "$ARCHIFY_CHROME"

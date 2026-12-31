@@ -634,7 +634,9 @@
                 esac
                 test '${builtins.toJSON (builtins.attrNames archify.secrets)}' \
                   = '["ARCHIFY_BIN","ARCHIFY_CHROME","ARCHIFY_CHROME_NO_SANDBOX","ARCHIFY_UPDATE_CHECK_DISABLED"]'
-                test "${builtins.toJSON (builtins.any (s: s.required) (builtins.attrValues archify.secrets))}" = false
+                test "${
+                  builtins.toJSON (builtins.any (s: s.required) (builtins.attrValues archify.secrets))
+                }" = false
                 test "${archify.secrets.ARCHIFY_CHROME_NO_SANDBOX.default}" = 1
                 test "${archify.secrets.ARCHIFY_UPDATE_CHECK_DISABLED.default}" = 1
                 case "${archify.secrets.ARCHIFY_BIN.default}" in
