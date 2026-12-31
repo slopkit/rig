@@ -1,6 +1,6 @@
 {
   "name": "slopkit-rig",
-  "version": "0.5.166",
+  "version": "0.5.167",
   "private": true,
   "type": "module",
   "workspaces": [
