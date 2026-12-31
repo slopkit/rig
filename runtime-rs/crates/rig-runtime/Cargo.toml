@@ -30,6 +30,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 agent-client-protocol = "2"
 agent-client-protocol-http = { version = "2", features = ["server"] }
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "std"] }

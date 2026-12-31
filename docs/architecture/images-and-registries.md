@@ -125,7 +125,9 @@ picks the source: inventory first, registry only, or offline. Without it a diges
 resolves locally first, and a tag asks the registry first and falls back to the inventory
 when the registry is unreachable, so a pulled image runs offline.
 `nix copy` walks `narinfo` and stores each path once — two agents that share a
-layer, or two layers that share glibc, reuse the same cache object. The runtime
+layer, or two layers that share glibc, reuse the same cache object. Most nix versions
+walk one round trip at a time, so a second nix (`with_warm_narinfos`, a dry-run build)
+fills nix's narinfo cache beside it, eight requests at a time. It decides nothing. The runtime
 realizes into `$RIG_DATA_DIR/store` (on the relay PVC). Push credentials come from
 the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name:tag` walks
 `repositories` in the user-global config (`$XDG_CONFIG_HOME/rig/config.toml`). See
@@ -148,6 +150,7 @@ A pulled agent needs no workspace flake: the flake is only for authoring images.
 - **Deletion** (`local_images::delete_store_paths`, also behind `rig agent remove`) drops the `ValidPaths`, `Refs` and `DerivationOutputs` rows in one transaction, keeps any path a survivor still references, then removes the directories.
 - **Session databases** are never opened in place: `copy_session_file` opens `sessions/<id>/nix/state/db/db.sqlite` (and `-wal`) beneath the session dir without following links, `O_NONBLOCK`, and copies it only if it is a regular file with one link under 256 MiB into `$RIG_DATA_DIR/.gc-scratch` (0700, removed after the pass), which is checkpointed and probed before use. A session whose copy fails does not stop the pass: GC keeps every shared path registered by that session's last run (`session_pin_secs`: created, last active or stopped; now while it runs), plus its closure, and logs it.
 - **Image refs** (`parse_image_ref`, `OciRef::parse`): every segment must be plain: no `.`, `..`, empty segment, `%` or leading or trailing dot on the host, so the recorded key is exactly the URL fetched.
+- **The pass reads each database once, whole** (`StoreGraph`), since creates wait for it. What a path references is the union over all databases; one that fails while it is read makes the pass keep every path. So does a session list or a `sessions/` directory that cannot be read. The session roots are read again under the store lock (`live_store_roots`), so a session created while the pass waited for it keeps its paths. A session database whose `ValidPaths` or `Refs` is not a real table, or that names a path over 4096 bytes, is refused before that, like one whose copy fails.
 - **Client workspaces on root:** `create_session` refuses `workspace` from a token that is not administrative (403), and `catalog_build_refusal` refuses a workspace under the data dir, because a catalog build evaluates the workspace's flake as the runtime.
 - **Forks** (`session_overlay::unpack_fork`) install their store paths into the fork's own overlay (`seed_session_store`, `StoreInstaller::into_overlay`), never the shared store, and every entry into a session (exec, shell, SSH, trigger handler) mounts that overlay (`nix_store`).
 

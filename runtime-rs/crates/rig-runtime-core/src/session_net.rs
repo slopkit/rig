@@ -510,6 +510,39 @@ pub fn allowed_host_names(session_id: &str) -> OpenedHosts {
         .unwrap_or_default()
 }
 
+/// The addresses that rules of `session_id`'s firewall open one by one
+/// (`192.168.8.100/32:tcp:443`): the session's resolver may answer a name
+/// that points at them although they are private. A wider range does not
+/// count, or a session could list the names of a whole network.
+pub fn opened_addresses(session_id: &str) -> std::collections::HashSet<IpAddr> {
+    opened_single()
+        .lock()
+        .expect("opened addresses")
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// What [`opened_addresses`] answers for `rules`.
+fn single_addresses(rules: &[Allow]) -> std::collections::HashSet<IpAddr> {
+    rules
+        .iter()
+        .filter_map(|rule| match &rule.target {
+            Target::Cidr(cidr) if cidr.prefix == if cidr.addr.is_ipv4() { 32 } else { 128 } => {
+                Some(cidr.addr)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`opened_addresses`] of each namespace at its last firewall load.
+fn opened_single() -> &'static Mutex<HashMap<String, std::collections::HashSet<IpAddr>>> {
+    static ADDRS: OnceLock<Mutex<HashMap<String, std::collections::HashSet<IpAddr>>>> =
+        OnceLock::new();
+    ADDRS.get_or_init(Default::default)
+}
+
 /// Each host name of a firewall's rules, with the addresses they opened.
 pub type OpenedHosts = HashMap<String, std::collections::HashSet<IpAddr>>;
 
@@ -1074,6 +1107,10 @@ pub fn forget_session_rules(session_id: &str) {
         .lock()
         .expect("opened hosts")
         .remove(session_id);
+    opened_single()
+        .lock()
+        .expect("opened addresses")
+        .remove(session_id);
 }
 
 /// Load (or reload, atomically: `flush ruleset` and the table are one
@@ -1107,6 +1144,10 @@ pub(crate) fn load_firewall(
     }
     let deny = parse_deny(&rig_core::core::env::var(DENY_ENV).unwrap_or_default())
         .map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
+    opened_single().lock().expect("opened addresses").insert(
+        session_id.unwrap_or_default().to_string(),
+        single_addresses(&allow),
+    );
     let hosts = resolve_hosts(&allow);
     let allow = resolve_allow(&allow, &|host| {
         hosts
@@ -1283,6 +1324,21 @@ mod tests {
     use super::*;
 
     /// As `unshare -rn` and pasta show them (Linux 7.3).
+    #[test]
+    fn only_a_rule_for_one_address_lets_its_names_be_known() {
+        let rules = parse_allow(
+            "192.168.8.100/32:tcp:443;10.0.0.0/8:tcp:80;[fd00::1/128]:tcp:443;db.example.net:tcp:5432",
+            true,
+        )
+        .unwrap();
+        let known = single_addresses(&rules);
+        let expected: std::collections::HashSet<IpAddr> = ["192.168.8.100", "fd00::1"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert_eq!(known, expected);
+    }
+
     #[test]
     fn a_namespace_without_a_connection_has_no_default_route() {
         let empty = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";

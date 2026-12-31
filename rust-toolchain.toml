@@ -7,8 +7,7 @@
 # source), devenv.nix and layers/rust/default.nix.
 # scripts/check-rust-toolchain.sh fails when those disagree; CI runs it.
 #
-# Repos that pin the same release share mbx cache entries. The other Rust repos in
-# the SlopKit stack still pin 1.99.1 (2026-12-31).
+# Repos that pin the same release share mbx cache entries.
 [toolchain]
 channel = "1.101.0"
 components = ["clippy", "rustfmt"]

@@ -8,6 +8,9 @@ mod runtime;
 mod sync;
 
 fn main() {
+    // `__rig-telemetry`: this binary as the child that sends an event.
+    #[cfg(target_os = "linux")]
+    rig_core::analytics::sender::helper_main();
     // reqwest is built with `rustls-no-provider`: install ring before any client.
     rig_core::core::tls::ensure_crypto_provider();
     // `args[0]` is the binary path; the analytics command path starts at `args[1]`.

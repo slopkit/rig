@@ -143,6 +143,7 @@ in
             # (mbx-cache.techtailors.net) is behind omega's ingress. This opens
             # every other LAN-only host there to that one role too: the user's
             # choice of 2026-12-31. Do not widen it to another role without asking.
+            # The /32 also lets the session look up names that point there.
             ++ [ "${pile}|repo.slopkit.dev/agency-pile-tester=192.168.8.100/32:tcp:443" ]
             ++ (
               if preview then
