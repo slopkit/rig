@@ -151,6 +151,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `rig runtime start` refuses a runtime binary whose `.sha256` file cannot be fetched or is empty, and says what to do. It ran such a binary unchecked, with a warning.
 - Fixed `rig workspace update` without `--input`: current Nix read the bare path it was given as the name of an input and refused it.
 - `rig` checks a downloaded runtime against its `.sha256` before it writes the file. A download whose checksum differs leaves nothing in the cache.
 - `POST /v1/tokens` refuses a negative `ttlMs` or `expiresAt` with 400, as it refuses any other expiry in the past. 0 still means no expiry.
