@@ -4076,6 +4076,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "html-escape",
+ "libc",
  "percent-encoding",
  "quick-xml",
  "regex",
