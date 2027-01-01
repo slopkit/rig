@@ -773,7 +773,8 @@
                 node --test t3-env/test-view.mjs
                 touch "$out"
               '';
-        } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # REA declares its own wrapped CLI (Ghidra, JDK 25, procps), the one
           # pinned skill on the same source hash as pkgs.rea, the four-family
           # MCP entry and no egress; only its demo composes it and the fixture
@@ -785,12 +786,12 @@
               rea = workspace.rig.layers.rea;
               skill = builtins.head rea.skills;
               server = rea.mcp.rea;
-              composers = builtins.filter
-                (n: builtins.elem "rea" catalog.agents.${n}.compose)
-                (builtins.attrNames catalog.agents);
-              fixtureComposers = builtins.filter
-                (n: builtins.elem "rea-demo-fixture" catalog.agents.${n}.compose)
-                (builtins.attrNames catalog.agents);
+              composers = builtins.filter (n: builtins.elem "rea" catalog.agents.${n}.compose) (
+                builtins.attrNames catalog.agents
+              );
+              fixtureComposers = builtins.filter (
+                n: builtins.elem "rea-demo-fixture" catalog.agents.${n}.compose
+              ) (builtins.attrNames catalog.agents);
               root = workspace.packages.${system}.agents-rea-demo-root;
               closure = pkgs.closureInfo { rootPaths = [ root ]; };
             in
@@ -804,7 +805,17 @@
                 test "${builtins.concatStringsSep "," rea.compose}" = ""
                 test "${builtins.toJSON (builtins.length rea.packages > 0)}" = true
                 test "${builtins.toJSON (builtins.length rea.skills == 1)}" = true
-                test '${builtins.toJSON { inherit (skill) name repo rev hash; skill = skill.skill; }}' \
+                test '${
+                  builtins.toJSON {
+                    inherit (skill)
+                      name
+                      repo
+                      rev
+                      hash
+                      ;
+                    skill = skill.skill;
+                  }
+                }' \
                   = '{"hash":"sha256-+DA+CxBJEP01art536xBq9KLHjry7EulyO2Y1nPtB1k=","name":"reverse-engineer-anything","repo":"morluto/rea","rev":"fc6867c5145d81031fe7637a56b75e4b720f20c9","skill":".agents/skills/reverse-engineer-anything"}'
                 test "${pkgs.rea.version}" = "7.0.0"
                 test "${skill.hash}" = "${pkgs.rea.src.outputHash}"
@@ -813,7 +824,11 @@
                 test '${builtins.toJSON server.env}' = '{"REA_MCP_TOOL_FAMILIES":"session,direct,enhanced,electron"}'
                 test '${builtins.toJSON (builtins.attrNames rea.secrets)}' \
                   = '["GHIDRA_INSTALL_DIR","JAVA_HOME"]'
-                test "${builtins.toJSON (builtins.all (s: !s.required && !s.secret && s.default != null) (builtins.attrValues rea.secrets))}" = true
+                test "${
+                  builtins.toJSON (
+                    builtins.all (s: !s.required && !s.secret && s.default != null) (builtins.attrValues rea.secrets)
+                  )
+                }" = true
                 test '${builtins.toJSON rea.sandbox}' \
                   = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
                 test "${builtins.toJSON (builtins.match ".*x86_64-linux.*" rea.description != null)}" = true

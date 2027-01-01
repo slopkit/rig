@@ -22,7 +22,7 @@ let
   # /run/current-system/sw/bin/ps before it looks on PATH, and a rig session
   # has none of those.
   rea =
-    pkgs.runCommand "rea-7.0.0-wrapped"
+    pkgs.runCommand "rea-wrapped"
       {
         nativeBuildInputs = [ pkgs.makeWrapper ];
       }

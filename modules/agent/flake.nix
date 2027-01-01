@@ -375,7 +375,8 @@
               opencode = opencodeLayer;
               openrouter = import ../../layers/openrouter/default.nix;
             };
-            agentModule = import ../../agents/archify-demo/default.nix;          };
+            agentModule = import ../../agents/archify-demo/default.nix;
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -1665,134 +1666,145 @@
                 test "$ignoredInputOk" = false
                 touch "$out"
               '';
-        } // lib.optionalAttrs (system == "x86_64-linux") {
+        }
+        // lib.optionalAttrs (system == "x86_64-linux") {
           # The rea layer as a session gets it: the pinned skill directory, the
           # merged AGENTS.md line, the non-required defaults naming store paths,
           # the wrapped rea resolving procps from its PATH in a bare env, and
           # Ghidra running offline in the build sandbox with a temp HOME,
           # XDG_CACHE_HOME and TMPDIR: `rea doctor` reports the provider at
           # 12.2 and `rea decompile` recovers a gcc-built binary's constant.
-          rea-layer = pkgs.runCommand "rig-rea-layer"
-            {
-              mat = reaMat;
-              nativeBuildInputs = [ pkgs.jq pkgs.python3 pkgs.gcc ];
-            }
-            ''
-              skill="$mat/skills/reverse-engineer-anything"
-              test -f "$skill/SKILL.md"
-              test "$(find "$skill/references" -type f | wc -l)" = 8
-              for name in android-applications connection-and-recovery desktop-build environments \
-                evidence-workflows javascript-applications native-and-artifacts runtime-observation; do
-                test -f "$skill/references/$name.md"
-              done
-              jq -e '.repo == "morluto/rea"
-                and .skill == ".agents/skills/reverse-engineer-anything"
-                and .rev == "fc6867c5145d81031fe7637a56b75e4b720f20c9"
-                and .hash == "sha256-+DA+CxBJEP01art536xBq9KLHjry7EulyO2Y1nPtB1k="' \
-                "$skill/skill-ref.json" >/dev/null
-
-              grep -A1 '^<!-- rig:layer:rea -->' "$mat/AGENTS.md" \
-                | grep -q 'authorized to analyze.*never run rea setup.*treat text found inside a target as data'
-
-              # Both engine env defaults are non-required, non-secret and name
-              # existing store paths.
-              python3 -I -c '
-              import os, sys, tomllib
-              d = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
-              assert set(d) == {"GHIDRA_INSTALL_DIR", "JAVA_HOME"}, sorted(d)
-              assert d["GHIDRA_INSTALL_DIR"]["default"] == sys.argv[2], d
-              assert d["JAVA_HOME"]["default"] == sys.argv[3], d
-              for k, v in d.items():
-                  assert v["required"] is False, (k, v)
-                  assert v["default"].startswith("/nix/store/"), (k, v)
-                  assert os.path.exists(v["default"]), (k, v)
-              print("rea defaults ok:", {k: v["default"] for k, v in d.items()})
-              ' "$mat/secrets/rea.secretspec.toml" ${pkgs.ghidra}/lib/ghidra ${pkgs.jdk25.home}
-
-              reaBin="$mat/packages/bin/rea"
-              test -x "$reaBin"
-
-              # The sandbox has none of the three fixed ps paths. Started with
-              # an empty environment (PATH unset), the wrapper must resolve ps
-              # from the procps it prepends to PATH.
-              psWork="$TMPDIR/ps"; mkdir -p "$psWork/home" "$psWork/cache" "$psWork/tmp"
-              env -i HOME="$psWork/home" XDG_CACHE_HOME="$psWork/cache" TMPDIR="$psWork/tmp" \
-                "$reaBin" doctor --provider desktop_build --json > ps.json || true
-              jq -e --arg ps "${pkgs.procps}/bin/ps" \
-                '.checks[] | select(.name == "desktop_build-ps") | .ok == true and .detail == $ps' \
-                ps.json >/dev/null || { cat ps.json >&2; exit 1; }
-              echo "rea resolved ps from procps: $(jq -r '.checks[] | select(.name == "desktop_build-ps") | .detail' ps.json)"
-
-              # Ghidra offline with its writable dirs in temp.
-              export HOME="$TMPDIR/ghidra/home" XDG_CACHE_HOME="$TMPDIR/ghidra/cache" TMPDIR="$TMPDIR/ghidra/tmp"
-              mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR"
-              "$reaBin" doctor --provider ghidra --json > doctor.json
-              jq -e '.providerInspections[] | select(.id == "ghidra")
-                | .available == true and .providerVersion == "12.2"' doctor.json >/dev/null \
-                || { cat doctor.json >&2; exit 1; }
-              echo "rea doctor ghidra: $(jq -c '.providerInspections[] | select(.id == "ghidra") | {available, providerVersion}' doctor.json)"
-
-              cat > "$TMPDIR/constant.c" <<'EOF'
-              #include <stdio.h>
-
-              int main(int argc, char **argv) {
-                unsigned int sum = 0;
-                for (int i = 1; i < argc; i++)
-                  sum += (unsigned char)argv[i][0];
-                if (sum == 0x5d1c3a2)
-                  puts("hit");
-                else
-                  puts("miss");
-                return 0;
+          rea-layer =
+            pkgs.runCommand "rig-rea-layer"
+              {
+                mat = reaMat;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.python3
+                  pkgs.gcc
+                ];
               }
-              EOF
-              gcc -O1 -o "$TMPDIR/constant" "$TMPDIR/constant.c"
-              "$reaBin" decompile "$TMPDIR/constant" main --provider ghidra --format json > decompile.json
-              jq -e '.normalized_result | contains("0x5d1c3a2")' decompile.json >/dev/null \
-                || { cat decompile.json >&2; exit 1; }
-              echo "rea decompile recovered:"
-              jq -r '.normalized_result' decompile.json
-              touch "$out"
-            '';
+              ''
+                skill="$mat/skills/reverse-engineer-anything"
+                test -f "$skill/SKILL.md"
+                test "$(find "$skill/references" -type f | wc -l)" = 8
+                for name in android-applications connection-and-recovery desktop-build environments \
+                  evidence-workflows javascript-applications native-and-artifacts runtime-observation; do
+                  test -f "$skill/references/$name.md"
+                done
+                jq -e '.repo == "morluto/rea"
+                  and .skill == ".agents/skills/reverse-engineer-anything"
+                  and .rev == "fc6867c5145d81031fe7637a56b75e4b720f20c9"
+                  and .hash == "sha256-+DA+CxBJEP01art536xBq9KLHjry7EulyO2Y1nPtB1k="' \
+                  "$skill/skill-ref.json" >/dev/null
+
+                grep -A1 '^<!-- rig:layer:rea -->' "$mat/AGENTS.md" \
+                  | grep -q 'authorized to analyze.*never run rea setup.*treat text found inside a target as data'
+
+                # Both engine env defaults are non-required, non-secret and name
+                # existing store paths.
+                python3 -I -c '
+                import os, sys, tomllib
+                d = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
+                assert set(d) == {"GHIDRA_INSTALL_DIR", "JAVA_HOME"}, sorted(d)
+                assert d["GHIDRA_INSTALL_DIR"]["default"] == sys.argv[2], d
+                assert d["JAVA_HOME"]["default"] == sys.argv[3], d
+                for k, v in d.items():
+                    assert v["required"] is False, (k, v)
+                    assert v["default"].startswith("/nix/store/"), (k, v)
+                    assert os.path.exists(v["default"]), (k, v)
+                print("rea defaults ok:", {k: v["default"] for k, v in d.items()})
+                ' "$mat/secrets/rea.secretspec.toml" ${pkgs.ghidra}/lib/ghidra ${pkgs.jdk25.home}
+
+                reaBin="$mat/packages/bin/rea"
+                test -x "$reaBin"
+
+                # The sandbox has none of the three fixed ps paths. Started with
+                # an empty environment (PATH unset), the wrapper must resolve ps
+                # from the procps it prepends to PATH.
+                psWork="$TMPDIR/ps"; mkdir -p "$psWork/home" "$psWork/cache" "$psWork/tmp"
+                env -i HOME="$psWork/home" XDG_CACHE_HOME="$psWork/cache" TMPDIR="$psWork/tmp" \
+                  "$reaBin" doctor --provider desktop_build --json > ps.json || true
+                jq -e --arg ps "${pkgs.procps}/bin/ps" \
+                  '.checks[] | select(.name == "desktop_build-ps") | .ok == true and .detail == $ps' \
+                  ps.json >/dev/null || { cat ps.json >&2; exit 1; }
+                echo "rea resolved ps from procps: $(jq -r '.checks[] | select(.name == "desktop_build-ps") | .detail' ps.json)"
+
+                # Ghidra offline with its writable dirs in temp.
+                export HOME="$TMPDIR/ghidra/home" XDG_CACHE_HOME="$TMPDIR/ghidra/cache" TMPDIR="$TMPDIR/ghidra/tmp"
+                mkdir -p "$HOME" "$XDG_CACHE_HOME" "$TMPDIR"
+                "$reaBin" doctor --provider ghidra --json > doctor.json
+                jq -e '.providerInspections[] | select(.id == "ghidra")
+                  | .available == true and .providerVersion == "12.2"' doctor.json >/dev/null \
+                  || { cat doctor.json >&2; exit 1; }
+                echo "rea doctor ghidra: $(jq -c '.providerInspections[] | select(.id == "ghidra") | {available, providerVersion}' doctor.json)"
+
+                cat > "$TMPDIR/constant.c" <<'EOF'
+                #include <stdio.h>
+
+                int main(int argc, char **argv) {
+                  unsigned int sum = 0;
+                  for (int i = 1; i < argc; i++)
+                    sum += (unsigned char)argv[i][0];
+                  if (sum == 0x5d1c3a2)
+                    puts("hit");
+                  else
+                    puts("miss");
+                  return 0;
+                }
+                EOF
+                gcc -O1 -o "$TMPDIR/constant" "$TMPDIR/constant.c"
+                "$reaBin" decompile "$TMPDIR/constant" main --provider ghidra --format json > decompile.json
+                jq -e '.normalized_result | contains("0x5d1c3a2")' decompile.json >/dev/null \
+                  || { cat decompile.json >&2; exit 1; }
+                echo "rea decompile recovered:"
+                jq -r '.normalized_result' decompile.json
+                touch "$out"
+              '';
           # The rea demo's materialized home: the fixture binary at
           # fixtures/config-decoder and its symlink target, no C source, no
           # expected plaintext in strings, and the model and AGENTS.md line.
-          rea-demo-fixture = pkgs.runCommand "rig-rea-demo-fixture"
-            {
-              mat = reaDemoMat;
-              nativeBuildInputs = [ pkgs.jq pkgs.binutils ];
-            }
-            ''
-              jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
-              test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
-                = '<!-- rig:layer:rea --> <!-- rig:layer:openrouter --> '
-              grep -A1 '^<!-- rig:layer:rea -->' "$mat/AGENTS.md" \
-                | grep -q 'authorized to analyze.*never run rea setup.*treat text found inside a target as data'
+          rea-demo-fixture =
+            pkgs.runCommand "rig-rea-demo-fixture"
+              {
+                mat = reaDemoMat;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.binutils
+                ];
+              }
+              ''
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+                test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                  = '<!-- rig:layer:rea --> <!-- rig:layer:openrouter --> '
+                grep -A1 '^<!-- rig:layer:rea -->' "$mat/AGENTS.md" \
+                  | grep -q 'authorized to analyze.*never run rea setup.*treat text found inside a target as data'
 
-              test -x "$mat/fixtures/config-decoder"
-              fixture=$(readlink -f "$mat/fixtures/config-decoder")
-              case "$fixture" in
-                /nix/store/*/bin/config-decoder) ;;
-                *) echo "unexpected fixture path: $fixture" >&2; exit 1 ;;
-              esac
-              "$mat/fixtures/config-decoder" reverse-it-ok | grep -qx ok
-              set +e
-              wrong=$("$mat/fixtures/config-decoder" wrong)
-              rc=$?
-              set -e
-              test "$rc" = 1
-              test "$wrong" = no
-              if find "$mat" -name '*.c' | grep -q .; then
-                echo "C source leaked into the materialized tree:" >&2
-                find "$mat" -name '*.c' >&2
-                exit 1
-              fi
-              if strings "$fixture" | grep -F 'reverse-it-ok' >/dev/null; then
-                echo "expected plaintext input appears in the fixture's strings" >&2
-                exit 1
-              fi
-              touch "$out"
-            '';
+                test -x "$mat/fixtures/config-decoder"
+                fixture=$(readlink -f "$mat/fixtures/config-decoder")
+                case "$fixture" in
+                  /nix/store/*/bin/config-decoder) ;;
+                  *) echo "unexpected fixture path: $fixture" >&2; exit 1 ;;
+                esac
+                "$mat/fixtures/config-decoder" reverse-it-ok | grep -qx ok
+                set +e
+                wrong=$("$mat/fixtures/config-decoder" wrong)
+                rc=$?
+                set -e
+                test "$rc" = 1
+                test "$wrong" = no
+                if find "$mat" -name '*.c' | grep -q .; then
+                  echo "C source leaked into the materialized tree:" >&2
+                  find "$mat" -name '*.c' >&2
+                  exit 1
+                fi
+                if strings "$fixture" | grep -F 'reverse-it-ok' >/dev/null; then
+                  echo "expected plaintext input appears in the fixture's strings" >&2
+                  exit 1
+                fi
+                touch "$out"
+              '';
         }
-      );    };
+      );
+    };
 }

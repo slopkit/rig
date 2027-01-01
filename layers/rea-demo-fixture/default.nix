@@ -25,6 +25,9 @@ in
 {
   description = "REA demo fixture layer: config-decoder, a small ELF built from C at Nix build time and linked into the session home as fixtures/config-decoder.";
 
+  # Demo-only fixture; `rig publish` can still publish it by name.
+  publish = false;
+
   packages = [ fixture ];
 
   materializeGenerator = _: {
