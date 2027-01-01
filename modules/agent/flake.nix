@@ -344,6 +344,18 @@
             };
             agentModule = import ../../agents/diagram-design-demo/default.nix;
           };
+          # The shipped archify demo, built by the engine from its own layers.
+          archifyMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              git = import ../../layers/git/default.nix;
+              node = nodeLayerModule;
+              archify = import ../../layers/archify/default.nix;
+              opencode = opencodeLayer;
+              openrouter = import ../../layers/openrouter/default.nix;
+            };
+            agentModule = import ../../agents/archify-demo/default.nix;
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -1022,6 +1034,194 @@
                 "$python3" scripts/export_png.py assets/example-architecture.html "$HOME/architecture.png"
                 test -s "$HOME/architecture.png"
                 echo "exported $HOME/architecture.png ($(wc -c < "$HOME/architecture.png") bytes) with HOME=$HOME TMPDIR=$TMPDIR"
+                touch "$out"
+              '';
+          # What the home holds and that the pinned CLI runs in it, not what
+          # upstream wrote: the two skill trees from one pin, the four
+          # non-required settings defaults, the AGENTS.md line and the MCP
+          # entry. Then, offline with a fresh HOME, doctor, a two-commit repo's
+          # preflight, code analysis and PR pack build, and finalize through
+          # the wrapper (its update-check default leaves no notice).
+          archify-layer =
+            pkgs.runCommand "rig-archify-layer"
+              {
+                mat = archifyMat;
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.python3
+                ];
+              }
+              ''
+                for file in \
+                  skills/archify/SKILL.md \
+                  skills/archify/bin/archify.mjs \
+                  skills/archify/mcp/server.mjs \
+                  skills/archify-pr/SKILL.md \
+                  skills/archify-pr/bin/archify-pr.mjs; do
+                  test -f "$mat/$file"
+                done
+                jq -e '.repo == "tt-a1i/archify" and .skill == "archify"
+                  and .rev == "4e9bcf344738873b4ae4601aee8be5a47262ddfa"
+                  and .hash == "sha256-C0Yb7zYgXixvi1eLycMShmhcDoJ24T1AAUq9HgfBS70="' \
+                  "$mat/skills/archify/skill-ref.json" >/dev/null
+                jq -e '.skill == "archify-pr"' "$mat/skills/archify-pr/skill-ref.json" >/dev/null
+                test "$(grep -o '^<!-- rig:layer:[a-z-]* -->' "$mat/AGENTS.md" | tr '\n' ' ')" \
+                  = '<!-- rig:layer:archify --> <!-- rig:layer:openrouter --> '
+                grep -A1 '^<!-- rig:layer:archify -->' "$mat/AGENTS.md" | grep -q 'archify-pr skill.*--browser-check'
+                jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$mat/opencode.json" >/dev/null
+                jq -e '.mcpServers.archify.command | endswith("/bin/archify-mcp")' "$mat/mcp.json" >/dev/null
+                test "$(jq '.mcpServers.archify.args | length' "$mat/mcp.json")" = 0
+
+                # A session with no env set: the four settings come from their
+                # non-required defaults; ARCHIFY_CHROME names the host platform's
+                # Chromium directory.
+                spec="$mat/secrets/archify.secretspec.toml"
+                eval "$(python3 -I -c '
+                import shlex, sys, tomllib
+                defaults = tomllib.load(open(sys.argv[1], "rb"))["profiles"]["default"]
+                expected = {"ARCHIFY_BIN", "ARCHIFY_CHROME", "ARCHIFY_CHROME_NO_SANDBOX", "ARCHIFY_UPDATE_CHECK_DISABLED"}
+                assert set(defaults) == expected, sorted(defaults)
+                for k, v in defaults.items():
+                    assert v["required"] is False and "default" in v, (k, v)
+                    print("export %s=%s" % (k, shlex.quote(v["default"])))
+                ' "$spec")"
+                test "$ARCHIFY_CHROME_NO_SANDBOX" = 1
+                test "$ARCHIFY_UPDATE_CHECK_DISABLED" = 1
+                case "$ARCHIFY_BIN" in
+                  */archify/bin/archify.mjs) ;;
+                  *) echo "unexpected ARCHIFY_BIN: $ARCHIFY_BIN" >&2; exit 1 ;;
+                esac
+                test -f "$ARCHIFY_BIN"
+                case "$ARCHIFY_CHROME" in
+                  *"/chromium-${pkgs.playwright-driver.browsersJSON.chromium.revision}/${
+                    if pkgs.stdenv.hostPlatform.isAarch64 then "chrome-linux-arm64" else "chrome-linux64"
+                  }/chrome") ;;
+                  *) echo "unexpected ARCHIFY_CHROME: $ARCHIFY_CHROME" >&2; exit 1 ;;
+                esac
+                test -x "$ARCHIFY_CHROME"
+                echo "ARCHIFY_CHROME=$ARCHIFY_CHROME"
+
+                export HOME="$TMPDIR/home" TMPDIR="$TMPDIR/tmp"
+                mkdir -p "$HOME" "$TMPDIR"
+                export PATH="$mat/packages/bin:$PATH"
+                archify="$mat/packages/bin/archify"
+                archifyPr="$mat/packages/bin/archify-pr"
+
+                # Doctor through the wrapper with no session variables set.
+                doctor=$(env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH="$PATH" "$archify" doctor)
+                printf '%s\n' "$doctor" | tail -1 | grep -qx 'Archify is ready.'
+                echo "doctor: $(printf '%s\n' "$doctor" | tail -1)"
+
+                # finalize on the upstream example, through the wrapper, with no
+                # --no-update-notice. A cached check that would report an update
+                # sits in the default cache directory: only the wrapper's
+                # ARCHIFY_UPDATE_CHECK_DISABLED default keeps it out of the
+                # receipt, so stdout is the receipt alone and carries no update.
+                python3 -I - "$mat/skills/archify/skill-release.json" "$HOME/.cache/archify-skill" <<'PY'
+                import datetime, hashlib, json, os, sys
+                version = json.load(open(sys.argv[1]))["version"]
+                partition = hashlib.sha256(version.encode()).hexdigest()[:24]
+                directory = os.path.join(sys.argv[2], "version-" + partition, "committed-00000000000000000001")
+                os.makedirs(directory)
+                now = datetime.datetime.now(datetime.timezone.utc)
+                state = {
+                    "schemaVersion": 2, "skillId": "archify", "installedVersion": version,
+                    "check": {
+                        "nextCheckAt": (now + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "consecutiveFailures": 0,
+                    },
+                    "preferences": [],
+                    "candidate": {
+                        "version": "9.9.9",
+                        "targetDigest": "sha256:" + "0" * 64,
+                        "severity": "normal",
+                        "releaseNotes": "https://github.com/tt-a1i/archify/releases/tag/v9.9.9",
+                        "checkedAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    },
+                }
+                json.dump(state, open(os.path.join(directory, "state.json"), "w"))
+                PY
+                if ! finalize=$(env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH="$PATH" \
+                  "$archify" finalize architecture \
+                  "$mat/skills/archify/examples/checkout-ledger.architecture.json" \
+                  "$TMPDIR/finalize/a.html" --json --browser-check 2>"$TMPDIR/finalize.err"); then
+                  cat "$TMPDIR/finalize.err" >&2
+                  printf '%s\n' "$finalize" >&2
+                  exit 1
+                fi
+                test "$(printf '%s\n' "$finalize" | wc -l)" = 1
+                printf '%s\n' "$finalize" | jq -e '
+                  .status == "pass"
+                  and .gates.validate == "pass" and .gates.deliver == "pass" and .gates.check == "pass"
+                  and .gates."browser-check" == "pass"
+                  and (has("update") | not)' >/dev/null
+                echo "finalize: $(printf '%s\n' "$finalize" | jq -c '{status, gates}')"
+
+                # A two-commit repo: preflight pins both SHAs, code analysis
+                # reads the TS files, and pr build writes an offline pack.
+                repo="$TMPDIR/repo"
+                mkdir -p "$repo/src"
+                cd "$repo"
+                git init -q -b main
+                git config user.name t
+                git config user.email t@t
+                cat > src/ledger.ts <<'TS'
+                export function append(entry: string): string { return entry.trim(); }
+                TS
+                git add . && git commit -qm base
+                git checkout -qb feat
+                cat > src/refunds.ts <<'TS'
+                import { append } from './ledger';
+                export const refund = (id: string) => append(id);
+                TS
+                git add . && git commit -qm feat
+                baseSha=$(git rev-parse main)
+                headSha=$(git rev-parse feat)
+
+                preflight=$(env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH="$PATH" \
+                  "$archifyPr" pr preflight --repo-root . --base main --json)
+                printf '%s\n' "$preflight" | jq -e '
+                  .ok == true and (.baseSha | length) == 40 and (.headSha | length) == 40' >/dev/null
+                echo "preflight: $(printf '%s\n' "$preflight" | jq -c '{ok, baseSha, headSha}')"
+
+                analysis=$(env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH="$PATH" \
+                  "$archifyPr" code-analysis prepare . --out "$TMPDIR/analysis" \
+                  --language ts --base "$baseSha" --head "$headSha")
+                printf '%s\n' "$analysis" | jq -e '
+                  .status == "ok" and .summary.coverage.files.analyzed == 2' >/dev/null
+                echo "code analysis: $(printf '%s\n' "$analysis" | jq -c '{status, analyzed: .summary.coverage.files.analyzed}')"
+                test -s "$TMPDIR/analysis/analysis/repo.analysis.html"
+
+                pack="$TMPDIR/pack"
+                mkdir -p "$pack"
+                cp "$mat/skills/archify/examples/checkout-ledger.architecture.json" "$pack/architecture.json"
+                cat > "$pack/pr-pack.json" <<'JSON'
+                {
+                  "schema_version": 1,
+                  "kind": "pr-pack",
+                  "title": "Refunds touch the ledger",
+                  "baseRef": "main",
+                  "headRef": "feat",
+                  "views": [
+                    {
+                      "id": "topology",
+                      "title": "Service topology",
+                      "type": "architecture",
+                      "input": "architecture.json"
+                    }
+                  ]
+                }
+                JSON
+                env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH="$PATH" \
+                  "$archifyPr" pr validate "$pack/pr-pack.json" --repo-root . --json \
+                  | jq -e '.ok == true' >/dev/null
+                env -i HOME="$HOME" TMPDIR="$TMPDIR" PATH="$PATH" \
+                  "$archifyPr" pr build "$pack/pr-pack.json" --out-dir "$TMPDIR/pack-out" \
+                  --repo-root . --platform gitlab --json \
+                  | jq -e '.ok == true' >/dev/null
+                ls "$TMPDIR/pack-out/views/"*.html >/dev/null
+                test -s "$TMPDIR/pack-out/views/topology.html"
+                echo "pr build views: $(cd "$TMPDIR/pack-out" && ls views/*.html | tr '\n' ' ')"
                 touch "$out"
               '';
           worktrunk-layer =

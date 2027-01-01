@@ -441,7 +441,7 @@
                   workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name
                 }" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = cinetic-demo,diagram-design-demo,marketing-skills-demo,pile-demo,ponytail-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,cinetic-demo,diagram-design-demo,marketing-skills-demo,pile-demo,ponytail-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
@@ -624,6 +624,113 @@
                   '[.[].info.mcp.servers? // empty | ."diagram-design".command] == [[$command, $arg]]' tty.json >/dev/null \
                   || { cat tty.json >&2; exit 1; }
                 jq -e 'any(.[]; .info.providers.openrouter? != null)' tty.json >/dev/null
+                touch "$out"
+              '';
+          # Archify declares its own wrapper (the CLI, PR wrapper and MCP server
+          # on nodejs_26), two skills from one pin, a Chromium-only Playwright
+          # store and four settings defaults, with no egress or writes of its
+          # own, and only its demo composes it. Then tools/list on the entry as
+          # mcp.json names it answers with no session env, and the pinned tree
+          # and browsers store ride in the demo root's closure.
+          bundled-archify-layer =
+            let
+              archify = workspace.rig.layers.archify;
+              chromiumRevision = pkgs.playwright-driver.browsersJSON.chromium.revision;
+              chromeDirectory =
+                if pkgs.stdenv.hostPlatform.isAarch64 then "chrome-linux-arm64" else "chrome-linux64";
+              composers = builtins.filter (n: builtins.elem "archify" catalog.agents.${n}.compose) (
+                builtins.attrNames catalog.agents
+              );
+              root = workspace.packages.${system}.agents-archify-demo-root;
+            in
+            pkgs.runCommand "rig-bundled-archify-layer"
+              {
+                agent = workspace.packages.${system}.agents-archify-demo;
+                closure = pkgs.closureInfo { rootPaths = [ root ]; };
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.python3
+                ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," archify.compose}" = "git,node"
+                test "${toString (builtins.length archify.packages)}" -gt 0
+                test "${toString (builtins.length archify.skills)}" = 2
+                test '${
+                  builtins.toJSON (
+                    map (s: {
+                      inherit (s)
+                        name
+                        repo
+                        skill
+                        rev
+                        hash
+                        ;
+                    }) archify.skills
+                  )
+                }' \
+                  = '[{"hash":"sha256-C0Yb7zYgXixvi1eLycMShmhcDoJ24T1AAUq9HgfBS70=","name":"archify","repo":"tt-a1i/archify","rev":"4e9bcf344738873b4ae4601aee8be5a47262ddfa","skill":"archify"},{"hash":"sha256-C0Yb7zYgXixvi1eLycMShmhcDoJ24T1AAUq9HgfBS70=","name":"archify-pr","repo":"tt-a1i/archify","rev":"4e9bcf344738873b4ae4601aee8be5a47262ddfa","skill":"archify-pr"}]'
+                test '${builtins.toJSON (builtins.attrNames archify.mcp)}' = '["archify"]'
+                test '${builtins.toJSON archify.mcp.archify.args}' = '[]'
+                test '${builtins.toJSON archify.mcp.archify.env}' = '{}'
+                case "${archify.mcp.archify.command}" in
+                  /nix/store/*/bin/archify-mcp) ;;
+                  *) echo "unexpected MCP command: ${archify.mcp.archify.command}" >&2; exit 1 ;;
+                esac
+                test '${builtins.toJSON (builtins.attrNames archify.secrets)}' \
+                  = '["ARCHIFY_BIN","ARCHIFY_CHROME","ARCHIFY_CHROME_NO_SANDBOX","ARCHIFY_UPDATE_CHECK_DISABLED"]'
+                test "${
+                  builtins.toJSON (builtins.any (s: s.required) (builtins.attrValues archify.secrets))
+                }" = false
+                test "${archify.secrets.ARCHIFY_CHROME_NO_SANDBOX.default}" = 1
+                test "${archify.secrets.ARCHIFY_UPDATE_CHECK_DISABLED.default}" = 1
+                case "${archify.secrets.ARCHIFY_BIN.default}" in
+                  */archify/bin/archify.mjs) ;;
+                  *) echo "unexpected ARCHIFY_BIN default: ${archify.secrets.ARCHIFY_BIN.default}" >&2; exit 1 ;;
+                esac
+                case "${archify.secrets.ARCHIFY_CHROME.default}" in
+                  *"/chromium-${chromiumRevision}/${chromeDirectory}/chrome") ;;
+                  *) echo "unexpected ARCHIFY_CHROME default: ${archify.secrets.ARCHIFY_CHROME.default}" >&2; exit 1 ;;
+                esac
+                test '${builtins.toJSON archify.sandbox}' \
+                  = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${builtins.concatStringsSep "," composers}" = archify-demo
+                test "${builtins.concatStringsSep "," catalog.agents.archify-demo.compose}" = "base,git,node,archify,opencode,openrouter"
+                test "${catalog.agents.archify-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+
+                # tools/list on the declared entry, offline, with an empty environment.
+                command=$(jq -r '.mcpServers.archify.command' "$agent/mcp.json")
+                mapfile -t args < <(jq -r '.mcpServers.archify.args[]' "$agent/mcp.json")
+                printf '%s\n' \
+                  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"rig","version":"0"}}}' \
+                  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+                  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+                  | timeout 30 env -i HOME="$TMPDIR" "$command" "''${args[@]}" > reply
+                jq -c 'select(.id == 2)' reply
+                if ! jq -se 'map(select(.id == 2))[0].result.tools
+                  | map(.name)
+                  | (index("archify_get_template") != null) and (index("archify_validate") != null)
+                    and (index("archify_render") != null) and (index("archify_finalize") != null)
+                    and (index("archify_export_excalidraw") != null)
+                    and (index("archify_code_analysis") != null) and (index("archify_story_pptx") != null)
+                    and (index("archify_compare") != null)' reply >/dev/null; then
+                  echo "tools/list did not name Archify's tools:" >&2
+                  cat reply >&2
+                  exit 1
+                fi
+
+                # The browsers store and the pinned tree the defaults name ride
+                # in the demo root's closure.
+                chrome_default='${archify.secrets.ARCHIFY_CHROME.default}'
+                browsers=''${chrome_default%%/chromium-*}
+                bin_default='${archify.secrets.ARCHIFY_BIN.default}'
+                tree=''${bin_default%/archify/bin/archify.mjs}
+                test "$(ls "$browsers")" = "chromium-${chromiumRevision}"
+                for path in "$browsers" "$tree"; do
+                  case "$path" in /nix/store/*) ;; *) echo "not a store path: $path" >&2; exit 1 ;; esac
+                  grep -qx "$path" "$closure/store-paths" || { echo "$path is not in the root's closure" >&2; exit 1; }
+                  echo "in root closure: $path"
+                done
                 touch "$out"
               '';
           bundled-marketing-skills-layer = pkgs.runCommand "rig-bundled-marketing-skills-layer" { } ''
