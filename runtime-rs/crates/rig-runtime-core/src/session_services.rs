@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::acp_work::{connect_acp_work, AcpWorkClient};
 use crate::bwrap::{bwrap_enter_args, format_bwrap_spawn_hint, sandbox_command, BwrapOpts};
 use crate::log::runtime_log;
-use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
+use crate::secret_guard::guarded_bwrap_opts;
 use crate::session::SessionRecord;
 use crate::session_logs::{
     session_log_store, LogAppend, LogCategory, ProcessChannel, SessionLogStore,
@@ -584,37 +584,24 @@ async fn start_each(
     for (name, service) in &bound.services {
         let env = service_env(session, &opts.env, service);
         let is_acp = matches!(service.work, Some(ServiceWork::Acp));
-        let guard = apply_secret_guard(&ApplySecretGuardOpts {
-            session_id: session.id.clone(),
-            home_dir: fs.home_dir.clone(),
-            layer_root: fs.materialize_path.clone(),
-            root_store_path: fs.root_store_path.clone(),
-            process_id: format!("service:{name}"),
-            env: env.into_iter().collect(),
-            raw: false,
-        })?;
+        let sandbox_opts = guarded_bwrap_opts(
+            session,
+            fs,
+            service.command.clone(),
+            format!("service:{name}"),
+            env.into_iter().collect(),
+        )?;
         let mcp_servers = if is_acp {
-            let harness_env = guard.env.iter().cloned().collect();
+            let harness_env = sandbox_opts.env.iter().cloned().collect();
             crate::session_mcp::acp_mcp_servers(&fs.home_dir, &harness_env)
         } else {
             Vec::new()
         };
-        let session_ns = guard.session_ns(&session.id);
-        let net_session = guard.net_session(&session.id);
-        let no_workspace_env = guard.privileged;
         let argv = bwrap_enter_args(&BwrapOpts {
-            clear_env: Some(true),
-            env: guard.env,
-            session_id: session_ns,
-            no_workspace_env,
-            net_session,
             unshare_pid: true,
-            unshare_ipc: false,
             new_session: true,
             die_with_parent: true,
-            extra_args: guard.extra_args,
-            nix_store: fs.nix_store_mount(),
-            ..BwrapOpts::for_session(fs, service.command.clone())
+            ..sandbox_opts
         })?;
         let ready_note = service
             .ready

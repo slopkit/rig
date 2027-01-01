@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::acp_work::UpdateCallback;
 use crate::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_HOME};
 use crate::log::runtime_log;
-use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
+use crate::secret_guard::guarded_bwrap_opts;
 use crate::session::SessionRecord;
 use crate::session_context::merge_session_context;
 use crate::session_logs::{
@@ -1020,28 +1020,10 @@ pub async fn run_session_harness(
         );
     }
     let process_id = harness_process_id(&HarnessJson::Run { run: run.clone() }, &command);
-    let guard = apply_secret_guard(&ApplySecretGuardOpts {
-        session_id: session.id.clone(),
-        home_dir: fs.home_dir.clone(),
-        layer_root: fs.materialize_path.clone(),
-        root_store_path: fs.root_store_path.clone(),
-        process_id,
-        env,
-        raw: false,
-    })?;
-    let session_ns = guard.session_ns(&session.id);
-    let net_session = guard.net_session(&session.id);
-    let no_workspace_env = guard.privileged;
+    let opts = guarded_bwrap_opts(session, fs, command, process_id, env)?;
     let argv = bwrap_enter_args(&BwrapOpts {
-        clear_env: Some(true),
-        env: guard.env,
-        extra_args: guard.extra_args,
-        nix_store: fs.nix_store_mount(),
-        session_id: session_ns,
-        no_workspace_env,
-        net_session,
         new_session: true,
-        ..BwrapOpts::for_session(fs, command)
+        ..opts
     })?;
     // A home mapping's path is another session's to change: the runtime
     // never resolves it, not even as a working directory.

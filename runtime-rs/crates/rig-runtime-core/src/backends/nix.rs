@@ -336,15 +336,7 @@ impl NixBackend {
             );
         }
         let mut db = open_rig_db(&self.data_dir)?;
-        record_pulled_image(
-            &mut db,
-            &PulledImage {
-                image: pulled.image.clone(),
-                card: pulled.card.clone(),
-                store_path: pulled.store_path.clone(),
-                materialize_store_path: pulled.materialize_store_path.clone(),
-            },
-        )?;
+        record_pulled_image(&mut db, &PulledImage::from(&pulled))?;
         Ok((pulled, realized))
     }
 
