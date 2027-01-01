@@ -216,6 +216,17 @@
           };
           nodeLayerModule = import ../../layers/node/default.nix;
           nodeLayer = nodeLayerModule { inherit lib pkgs; };
+          last30daysMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              python = import ../../layers/python/default.nix;
+              last30days = import ../../layers/last30days/default.nix;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "last30days-smoke";
+              agent.compose = [ layers.last30days ];
+            };
+          };
           # The shipped marketing-skills demo, built from its own declaration.
           # The agent names only marketing-skills, so this also proves the
           # layer's compose edge to node.
@@ -797,6 +808,62 @@
               "$python3" scripts/export_png.py assets/example-architecture.html "$HOME/architecture.png"
               test -s "$HOME/architecture.png"
               echo "exported $HOME/architecture.png ($(wc -c < "$HOME/architecture.png") bytes) with HOME=$HOME TMPDIR=$TMPDIR"
+              touch "$out"
+            '';
+          # What the home holds, not what upstream wrote: the pinned skill tree,
+          # the parsed secret manifests, and the pinned engine running offline
+          # from the materialized home with no binary downloaded.
+          last30days-layer = pkgs.runCommand "rig-last30days-layer"
+            { mat = last30daysMat; nativeBuildInputs = [ pkgs.jq pkgs.python3 ]; }
+            ''
+              set -euo pipefail
+              skill="$mat/skills/last30days"
+              test -f "$skill/SKILL.md"
+              test "$(find "$skill/references" -type f | wc -l)" = 18
+              test -f "$skill/scripts/last30days.py"
+              test -d "$skill/scripts/lib"
+              jq -e '.repo == "mvanhorn/last30days-skill" and .skill == "last30days"
+                and .rev == "9e8da8e096b8c15d1e93406d649b7ca80a78f94c"
+                and .hash == "sha256-Up7fRIAb+ktLF4tcsPBp//4Y4fHpLyFXhIi+jFG/GUw="' \
+                "$skill/skill-ref.json" >/dev/null
+              grep -q 'use the last30days skill in agent mode (--agent)' "$mat/AGENTS.md"
+              grep -q 'never read browser cookies' "$mat/AGENTS.md"
+              jq -e '.["LAST30DAYS_CONFIG"] == {"file": ".config/last30days/.env", "mode": "0600"}' \
+                "$mat/secretFiles.json" >/dev/null
+              jq -e '.["LAST30DAYS_ENGINE"] == null and .["LAST30DAYS_NO_STAR_PROMPT"] == null' \
+                "$mat/secretFiles.json" >/dev/null
+
+              # Both manifests parse with a real TOML parser, so a raw newline
+              # in a default fails here; the layer manifest carries the
+              # declarations and the agent manifest extends it.
+              python3 -I - "$mat/secretspec.toml" "$mat/secrets/last30days.secretspec.toml" <<'PY'
+              import sys, tomllib
+              root = tomllib.load(open(sys.argv[1], "rb"))
+              layer = tomllib.load(open(sys.argv[2], "rb"))
+              assert root["project"]["extends"] == ["./secrets/last30days.secretspec.toml"], root["project"]
+              assert root["profiles"]["default"] == {}, root["profiles"]
+              decl = layer["profiles"]["default"]
+              assert decl["LAST30DAYS_CONFIG"]["default"] == "SETUP_COMPLETE=true", decl["LAST30DAYS_CONFIG"]
+              assert decl["LAST30DAYS_CONFIG"]["required"] is False, decl["LAST30DAYS_CONFIG"]
+              assert decl["LAST30DAYS_ENGINE"]["default"] == "python", decl["LAST30DAYS_ENGINE"]
+              assert decl["LAST30DAYS_ENGINE"]["required"] is False, decl["LAST30DAYS_ENGINE"]
+              assert decl["LAST30DAYS_NO_STAR_PROMPT"]["default"] == "1", decl["LAST30DAYS_NO_STAR_PROMPT"]
+              assert decl["LAST30DAYS_NO_STAR_PROMPT"]["required"] is False, decl["LAST30DAYS_NO_STAR_PROMPT"]
+              assert decl["BRAVE_API_KEY"]["required"] is False, decl["BRAVE_API_KEY"]
+              assert not any(v.get("required") for v in decl.values()), decl
+              assert "SETUP_COMPLETE=true" in open(sys.argv[2]).read()
+              PY
+
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              export PATH="$mat/packages/bin:$PATH"
+              command -v python3 >/dev/null
+              command -v yt-dlp >/dev/null
+              printf '%s' '{"intent":"concept","freshness_mode":"strict_recent","cluster_mode":"story","subqueries":[{"label":"primary","search_query":"nix flakes","ranking_query":"What did developers say about Nix flakes in the last 30 days?","sources":["hackernews","youtube","reddit"],"weight":1.0}]}' \
+                | LAST30DAYS_ENGINE=python LAST30DAYS_NO_STAR_PROMPT=1 \
+                  python3 -I "$skill/scripts/last30days.py" "nix flakes" --mock --quick --emit=json --no-browser-cookies --plan - > out.json
+              jq -e '(.schema_version | startswith("1.")) and (.results | length > 0)' out.json >/dev/null
+              test ! -e "$HOME/.local/share/last30days/bin"
               touch "$out"
             '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"

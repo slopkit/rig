@@ -877,6 +877,80 @@ mod tests {
     }
 
     #[test]
+    fn a_file_secret_with_only_a_declared_default_is_written_and_kept_out_of_env() {
+        let layer = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(layer.path().join("secrets")).unwrap();
+        std::fs::write(
+            layer.path().join("secretspec.toml"),
+            r#"[project]
+name = "agent-last30days-smoke"
+revision = "1.0"
+extends = ["./secrets/last30days.secretspec.toml"]
+
+[profiles.default]
+
+[profiles.development]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            layer.path().join("secrets/last30days.secretspec.toml"),
+            r#"[project]
+name = "layer-last30days"
+revision = "1.0"
+
+[profiles.default]
+LAST30DAYS_CONFIG = { description = "config", required = false, default = "SETUP_COMPLETE=true" }
+
+[profiles.development]
+LAST30DAYS_CONFIG = { description = "config", required = false, default = "SETUP_COMPLETE=true" }
+
+[scopes.last30days]
+secrets = ["LAST30DAYS_CONFIG"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            layer.path().join(SECRET_FILES_JSON),
+            r#"{ "LAST30DAYS_CONFIG": { "file": ".config/last30days/.env", "mode": "0600" } }"#,
+        )
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let mut record = session(&[], &[]);
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.path().to_string_lossy().into_owned(),
+            workdir_host_path: String::new(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.into(),
+            root_store_path: String::new(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: Some(layer.path().to_string_lossy().into_owned()),
+        });
+
+        write_secret_files(&record, home.path());
+        let path = home.path().join(".config/last30days/.env");
+        assert!(std::fs::metadata(&path).unwrap().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "SETUP_COMPLETE=true"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let env = session_secret_env(&record, home.path());
+        assert!(
+            env.iter().all(|(key, _)| key != "LAST30DAYS_CONFIG"),
+            "{env:?}"
+        );
+    }
+
+    #[test]
     fn create_env_wins_for_a_file_secret_too() {
         let home = home_with(r#"{ "AUTH": { "file": "auth" } }"#);
         let session = session(&[("AUTH", "bag")], &[("AUTH", "create")]);
