@@ -1,0 +1,29 @@
+// Hunt Snapshot v1
+
+exports[`Settings refuses a wrong runtime token › screen sessions · token needed`] = `
+image sha256:6b484e3255eca8e37144b3a3c736aa02528a50398a7bc20c6188c2812007b874
+`;
+
+exports[`Settings refuses a wrong runtime token › screen settings · token invalid`] = `
+image sha256:cf1b83b4c8ebbbd75716c12929a53429aa1fee3e1854928b59c1ea012e0dd096
+`;
+
+exports[`Starting a Session of the echo agent and chatting with it › screen session · ready`] = `
+image sha256:bab7a20f83a75ba34a3870f27a32e50b2b1fe4996a89102555fb6f9a61e6649e
+`;
+
+exports[`Starting a Session of the echo agent and chatting with it › screen session · replied`] = `
+image sha256:31273f20f8dc42a1383f1c166d9834b2ce0bf9b6556da7608814c8169f5d5f7c
+`;
+
+exports[`Starting a Session of the echo agent and chatting with it › screen sessions · signed in`] = `
+image sha256:40170b135dbc2a8d69246345121ece312059ed799f10b53c2e7554cb44e151b9
+`;
+
+exports[`Starting a Session of the echo agent and chatting with it › screen sessions · token needed`] = `
+image sha256:6b484e3255eca8e37144b3a3c736aa02528a50398a7bc20c6188c2812007b874
+`;
+
+exports[`Starting a Session of the echo agent and chatting with it › screen settings`] = `
+image sha256:5fd59877c1ac6c861515097dbb201eab0746d4d4e29b1fcedb44e0b304b753ca
+`;
