@@ -128,6 +128,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed the ACP agent to advertise `promptCapabilities.image`, so an editor offers attaching an image to a prompt instead of refusing it.
 - Changed `--runtime <name>` to resolve a saved runtime for the session commands too, not only for `rig acp`.
 - Changed `rig workspace update` to report a `nix flake update` failure that prints nothing as `exit N` instead of `(no output)`, matching how `rig add` words the same failure.
+- `rig run` derives the session name the way the runtime does: an image ref the CLI used to read differently now names the same session the runtime creates for it. `host.io/tags/x` is `host.io`, `deepwriter@local` and `deepwriter!` are `deepwriter`, and a repeated trailing slash is dropped.
 - Changed deployment to key the runtime image on its bytes instead of the commit, so a docs, CLI, layer or release-only push deploys nothing and restarts no session.
 - Changed a version mismatch during `rig runtime` startup to leave a runtime alone while sessions are running instead of recycling it mid-turn, and to say to use `rig runtime restart`.
 - Changed `rig publish`'s cache sync to upload only the closure it just built instead of the whole local cache, and to PUT a `narinfo` or `nix-cache-info` only when the remote copy is missing or its size differs, so a publish no longer re-uploads thousands of narinfos that already exist.
@@ -138,7 +139,6 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed the slopkit runtime's deployment to keep deleted sessions' transcripts for 30 days, readable with the `RIG_TRANSCRIPT_TOKENS` group variable.
 - A session starts faster when another agent's image recorded the same store paths last: the pull writes who installed its paths in one transaction instead of one per path (418 paths: 9.3 s before, 0.05 s after on a developer machine's disk). A write that fails partway records none of them.
 - Changed how the runtime stores streamed text: consecutive text chunks of a turn become one transcript row of up to 200 characters instead of one row for each token, so a long turn takes a fraction of the database writes and disk space. Clients still receive each token live. A merged row carries the time its first token arrived. Text of a harness that marks each chunk with a message id (OpenCode, Claude Code, Codex) keeps one row per chunk.
-- `rig run` derives the session name the way the runtime does: an image ref the CLI used to read differently now names the same session the runtime creates for it. `host.io/tags/x` is `host.io`, `deepwriter@local` and `deepwriter!` are `deepwriter`, and a repeated trailing slash is dropped.
 
 ### Removed
 
