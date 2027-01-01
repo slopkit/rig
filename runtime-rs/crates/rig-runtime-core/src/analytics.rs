@@ -33,7 +33,6 @@ struct SessionStats {
     response_duration_ms: i64,
     last_activity_at: i64,
     idle_ms: i64,
-    completed: bool,
 }
 
 fn sessions() -> &'static Mutex<HashMap<String, SessionStats>> {
@@ -62,11 +61,11 @@ pub fn record_run_pull(image: &str, kind: ImageKind, bytes: Option<u64>, duratio
     if skip_analytics() {
         return;
     }
-    let Some((name, tag)) = ref_of(image) else {
+    let Some((name, tag)) = sanitize_agent_ref(image) else {
         return;
     };
     let built = agent_pull_completed(&AgentPullCompletedInput {
-        anonymous_id: anonymous_id(),
+        anonymous_id: load_install_id(),
         name,
         kind: match kind {
             ImageKind::Agent => AgentKind::Agent,
@@ -89,10 +88,6 @@ fn skip_analytics() -> bool {
     rig_core::core::env::var("RIG_ANALYTICS_DISABLED").as_deref() == Ok("1")
 }
 
-fn anonymous_id() -> String {
-    load_install_id()
-}
-
 fn runtime_location() -> String {
     let url = rig_core::core::env::var("RIG_RUNTIME_URL")
         .ok()
@@ -108,15 +103,11 @@ fn runtime_location() -> String {
     }
 }
 
-fn ref_of(agent: &str) -> Option<(String, String)> {
-    sanitize_agent_ref(agent)
-}
-
 pub fn begin_session(session: &SessionRecord) {
     if skip_analytics() {
         return;
     }
-    if ref_of(&session.agent).is_none() {
+    if sanitize_agent_ref(&session.agent).is_none() {
         return;
     }
     let now = now_millis();
@@ -130,7 +121,6 @@ pub fn begin_session(session: &SessionRecord) {
             response_duration_ms: 0,
             last_activity_at: now,
             idle_ms: 0,
-            completed: false,
         },
     );
 }
@@ -139,7 +129,7 @@ pub fn settle_session(session: &SessionRecord) {
     if skip_analytics() {
         return;
     }
-    let Some((agent_name, agent_tag)) = ref_of(&session.agent) else {
+    let Some((agent_name, agent_tag)) = sanitize_agent_ref(&session.agent) else {
         return;
     };
     let created_at = {
@@ -153,7 +143,7 @@ pub fn settle_session(session: &SessionRecord) {
     let failed = session.status == crate::session::SessionStatus::Failed;
     record(
         &session_created(&SessionCreatedInput {
-            anonymous_id: anonymous_id(),
+            anonymous_id: load_install_id(),
             agent_name: agent_name.clone(),
             agent_tag: agent_tag.clone(),
             backend: session.backend.clone(),
@@ -178,7 +168,7 @@ pub fn settle_session(session: &SessionRecord) {
     ) {
         record(
             &session_started(&SessionStartedInput {
-                anonymous_id: anonymous_id(),
+                anonymous_id: load_install_id(),
                 agent_name,
                 agent_tag,
                 backend: session.backend.clone(),
@@ -206,7 +196,7 @@ pub fn complete_session(session: &SessionRecord) {
     if skip_analytics() {
         return;
     }
-    let Some((agent_name, agent_tag)) = ref_of(&session.agent) else {
+    let Some((agent_name, agent_tag)) = sanitize_agent_ref(&session.agent) else {
         return;
     };
     let Some(stats) = sessions()
@@ -216,14 +206,11 @@ pub fn complete_session(session: &SessionRecord) {
     else {
         return;
     };
-    if stats.completed {
-        return;
-    }
     let now = now_millis();
     let idle_ms = stats.idle_ms + (now - stats.last_activity_at).max(0);
     record(
         &session_completed(&SessionCompletedInput {
-            anonymous_id: anonymous_id(),
+            anonymous_id: load_install_id(),
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
@@ -245,12 +232,12 @@ pub fn suspend_session(session: &SessionRecord) {
     if skip_analytics() {
         return;
     }
-    let Some((agent_name, agent_tag)) = ref_of(&session.agent) else {
+    let Some((agent_name, agent_tag)) = sanitize_agent_ref(&session.agent) else {
         return;
     };
     record(
         &session_suspended(&SessionSuspendedInput {
-            anonymous_id: anonymous_id(),
+            anonymous_id: load_install_id(),
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
@@ -264,7 +251,7 @@ pub fn resume_session(session: &SessionRecord) {
     if skip_analytics() {
         return;
     }
-    let Some((agent_name, agent_tag)) = ref_of(&session.agent) else {
+    let Some((agent_name, agent_tag)) = sanitize_agent_ref(&session.agent) else {
         return;
     };
     if let Some(stats) = sessions()
@@ -276,7 +263,7 @@ pub fn resume_session(session: &SessionRecord) {
     }
     record(
         &session_resumed(&SessionSuspendedInput {
-            anonymous_id: anonymous_id(),
+            anonymous_id: load_install_id(),
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
@@ -298,7 +285,7 @@ pub fn record_turn(session: &SessionRecord, turn: TurnStats) {
     if skip_analytics() {
         return;
     }
-    let Some((agent_name, agent_tag)) = ref_of(&session.agent) else {
+    let Some((agent_name, agent_tag)) = sanitize_agent_ref(&session.agent) else {
         return;
     };
     if let Some(stats) = sessions()
@@ -318,7 +305,7 @@ pub fn record_turn(session: &SessionRecord, turn: TurnStats) {
     }
     record(
         &session_turn_completed(&SessionTurnCompletedInput {
-            anonymous_id: anonymous_id(),
+            anonymous_id: load_install_id(),
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
@@ -343,7 +330,7 @@ pub fn record_trigger(
     }
     record(
         &trigger_handled(&TriggerHandledInput {
-            anonymous_id: anonymous_id(),
+            anonymous_id: load_install_id(),
             provider: provider.to_string(),
             kind: kind.to_string(),
             result,

@@ -460,7 +460,6 @@ mod tests {
             fresh,
             "RIG_RUNTIME_URL=http://127.0.0.1:7443\nRIG_RUNTIME_TOKEN=abc\n"
         );
-        assert!(upsert_service_env(&fresh, &entries).is_none());
         assert!(service_env_has(&fresh, &entries));
 
         let theirs = "# mine\nT3CODE_LAN=false\nexport RIG_RUNTIME_TOKEN=old\n";

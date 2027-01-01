@@ -329,10 +329,6 @@ async fn stop_session(
     }
 }
 
-fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
-    socket_info_with(session, websocket_path, note, None)
-}
-
 /// `tty`: the harness terminal's socket, when the agent declares one.
 fn socket_info_with(
     session: &SessionRecord,
@@ -383,7 +379,7 @@ async fn shell_info(State(state): State<AppState>, Path(id): Path<String>) -> Re
     match state.registry.resolve(&id) {
         Ok(Some(session)) => {
             let path = format!("/v1/sessions/{}/shell/ws", session.id);
-            socket_info(&session, path, None)
+            socket_info_with(&session, path, None, None)
         }
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
@@ -591,14 +587,11 @@ mod tests {
     use crate::router;
     use crate::test_support::{
         call, call_raw, connect_token, delete, get, get_with_cookie, is_millis_rfc3339, mem_frames,
-        post, put, seed_frames, seed_session, seed_session_as, seed_session_with_fs, test_state,
-        ws_handshake_status, MEM_AGENT, READER_TOKEN,
+        post, put, seed_frames, seed_session, seed_session_as, seed_session_with_fs, spec_named,
+        test_state, ws_handshake_status, MEM_AGENT, READER_TOKEN,
     };
-    use crate::ws;
     use axum::http::header;
-    use axum::http::StatusCode;
     use rig_runtime_core::tokens::TokenSpec;
-    use serde_json::json;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -991,20 +984,8 @@ mod tests {
         let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let mut spec = SessionSpec {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: None,
-            agent: "deepwriter".to_string(),
-            backend: "nix".to_string(),
-            work: None,
-            workdir: None,
-            guest_workdir: None,
-            env: Default::default(),
             workspace: Some("/home/dev/project".to_string()),
-            pull: Default::default(),
-            home_seed: None,
-            bag: None,
-            creator_token: None,
-            trigger_key: None,
+            ..spec_named("deepwriter")
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();

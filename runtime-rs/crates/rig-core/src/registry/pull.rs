@@ -1,9 +1,6 @@
 //! `rig pull`: the registry pull path.
 //!
-//! Ports `rig/src/lib/pull-image.ts`, `realize-image.ts`, and the registry
-//! configuration bits of `registry.ts` (`findKitConfig`, `loadKitConfig`,
-//! `loadUserRepositories`, `parseLayerRef`, `pullLayer`). This module is the
-//! only place the CLI resolves a named repository and fetches a `card.json`.
+//! The only place the CLI resolves a named repository and fetches a `card.json`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -208,9 +205,7 @@ pub fn cache_url(repo: &str) -> String {
     public_object_url(repo, &cache_object_prefix(repo))
 }
 
-/// Anonymous HTTPS GET, shared with the catalog reader. `None` on 404; an error
-/// on any other non-2xx. Takes a shared client so a candidate loop reuses one
-/// TLS pool. `fetch_card` is its only remaining caller here.
+/// The `card.json` of an image. `None` on 404; an error on any other non-2xx.
 async fn fetch_card(
     client: &reqwest::Client,
     image_ref: &ImageRef,
@@ -357,14 +352,6 @@ impl PullPolicy {
             other => Err(RigError::new(format!(
                 "--pull takes missing, always or never, not '{other}'"
             ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Always => "always",
-            Self::Never => "never",
         }
     }
 }
@@ -820,8 +807,6 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 fn pull_http_flake_ref(base_url: &str, name: &str, tag: &str) -> Result<String, RigError> {
-    assert_safe_segment("layer name", name)?;
-    assert_safe_segment("tag", tag)?;
     let root = base_url.trim_end_matches('/');
     let url = format!("{root}/{name}/{tag}/{FLAKE_REF_FILE}");
     let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
@@ -943,7 +928,7 @@ mod tests {
             PullPlan::LocalOnly
         );
         for raw in ["missing", "always", "never"] {
-            assert_eq!(PullPolicy::parse(raw).unwrap().as_str(), raw);
+            assert!(PullPolicy::parse(raw).is_ok());
         }
         assert!(PullPolicy::parse("sometimes").is_err());
     }

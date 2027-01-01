@@ -66,7 +66,6 @@ pub fn match_kinds<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::triggers::catalog::{ProviderKind, TriggerProvider};
     use serde_json::json;
 
     #[test]

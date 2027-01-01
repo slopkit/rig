@@ -152,11 +152,7 @@ fn sandbox_lists(sandbox: &Sandbox) -> CardSandboxRules {
 }
 
 /// Clone a layer reference and enrich it with the evaluated layer's detail.
-pub fn detail_from_layer(
-    _root: &Path,
-    reference: CardLayerRef,
-    layer: Option<&LayerMeta>,
-) -> CardLayerRef {
+pub fn detail_from_layer(reference: CardLayerRef, layer: Option<&LayerMeta>) -> CardLayerRef {
     let Some(layer) = layer else {
         return reference;
     };
@@ -410,7 +406,7 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
                 .layers
                 .get(&layer_ref_card.name)
                 .or_else(|| opts.catalog.layers.get(&layer_ref_card.name));
-            detail_from_layer(opts.root, layer_ref_card.clone(), layer)
+            detail_from_layer(layer_ref_card.clone(), layer)
         })
         .collect();
 
@@ -688,7 +684,6 @@ mod tests {
     use super::*;
     use crate::core::card::{CardSystemLayer, CardSystems};
     use rig_nix::eval::{FileSpec, Hook, ModelName, ModelProvider, Models, Script, Secret};
-    use rig_nix::system::NixSystem;
 
     fn layer(name: &str) -> LayerMeta {
         LayerMeta {
@@ -869,15 +864,13 @@ mod tests {
         assert!(obj.contains_key("flake"));
     }
 
-    #[test]
-    fn agent_card_omits_models_info_without_default_model() {
-        let gitlab = layer("gitlab");
-        let no_model = agent("devops", vec!["gitlab"], vec![gitlab.clone()]);
-        let card = build_agent_card(AgentCardOptions {
+    /// The card of an agent that composes the `gitlab` layer.
+    fn gitlab_card(agent: &AgentMeta, catalog: &Catalog) -> ArtifactCard {
+        build_agent_card(AgentCardOptions {
             root: Path::new("/tmp"),
             repo: "https://repo.slopkit.dev",
-            agent: &no_model,
-            catalog: &catalog(vec![gitlab.clone()]),
+            agent,
+            catalog,
             tag: "latest",
             nar_hash: None,
             store_path: "/nix/store/aaa-root",
@@ -893,7 +886,13 @@ mod tests {
                 None,
             )],
             versions: Vec::new(),
-        });
+        })
+    }
+    #[test]
+    fn agent_card_omits_models_info_without_default_model() {
+        let gitlab = layer("gitlab");
+        let no_model = agent("devops", vec!["gitlab"], vec![gitlab.clone()]);
+        let card = gitlab_card(&no_model, &catalog(vec![gitlab.clone()]));
         let value = serde_json::to_value(&card).unwrap();
         let obj = value.as_object().unwrap();
         // No default model: TS omits `modelsInfo` but keeps `"defaultModel": null`.
@@ -914,27 +913,7 @@ mod tests {
             ..Models::default()
         };
         let agent_with_model = agent("devops", vec!["gitlab"], vec![with_model.clone()]);
-        let card = build_agent_card(AgentCardOptions {
-            root: Path::new("/tmp"),
-            repo: "https://repo.slopkit.dev",
-            agent: &agent_with_model,
-            catalog: &catalog(vec![with_model]),
-            tag: "latest",
-            nar_hash: None,
-            store_path: "/nix/store/aaa-root",
-            materialize_store_path: None,
-            cache_url: "https://repo.slopkit.dev/cache",
-            size_bytes: 1,
-            home_size_bytes: None,
-            layer_refs: vec![layer_ref(
-                "https://repo.slopkit.dev",
-                "gitlab",
-                "latest",
-                "",
-                None,
-            )],
-            versions: Vec::new(),
-        });
+        let card = gitlab_card(&agent_with_model, &catalog(vec![with_model]));
         let value = serde_json::to_value(&card).unwrap();
         assert_eq!(value["defaultModel"], "deepseek/deepseek-chat");
         assert!(value.as_object().unwrap().contains_key("modelsInfo"));
@@ -1301,10 +1280,7 @@ mod tests {
             "/nix/store/ghost",
             Some(5),
         );
-        assert_eq!(
-            detail_from_layer(Path::new("/tmp"), reference.clone(), None),
-            reference
-        );
+        assert_eq!(detail_from_layer(reference.clone(), None), reference);
     }
 
     #[test]

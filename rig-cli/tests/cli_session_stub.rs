@@ -102,7 +102,9 @@ fn stub_app() -> Router {
 
 /// Start the stub on `127.0.0.1:0`, returning the base URL, the runtime that
 /// keeps it alive, and a shutdown signal.
-fn start_stub() -> (
+fn start_stub(
+    app: Router,
+) -> (
     String,
     tokio::runtime::Runtime,
     tokio::sync::oneshot::Sender<()>,
@@ -112,14 +114,14 @@ fn start_stub() -> (
         .enable_all()
         .build()
         .expect("build tokio runtime");
-    let (addr, shutdown) = runtime.block_on(async {
+    let (addr, shutdown) = runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind stub");
         let addr = listener.local_addr().expect("local addr");
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
-            axum::serve(listener, stub_app())
+            axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
                 })
@@ -133,7 +135,7 @@ fn start_stub() -> (
 
 #[test]
 fn session_commands_round_trip_against_a_stub_runtime() {
-    let (url, runtime, shutdown) = start_stub();
+    let (url, runtime, shutdown) = start_stub(stub_app());
     let dir = common::temp_dir("stub-session");
     std::thread::sleep(Duration::from_millis(50));
 
@@ -196,34 +198,13 @@ fn session_create_request_body_is_pinned_as_todays_json() {
     use std::sync::{Arc, Mutex};
 
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("build tokio runtime");
-    let seen = captured.clone();
-    let (addr, shutdown) = runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind stub");
-        let addr = listener.local_addr().expect("local addr");
-        let app = Router::new()
+    let (url, runtime, shutdown) = start_stub(
+        Router::new()
             .route("/v1/sessions", post(record_create))
             .route("/v1/login-tickets", post(create_login_ticket))
-            .with_state(seen)
-            .layer(middleware::from_fn(auth));
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await
-                .expect("serve stub");
-        });
-        (addr, tx)
-    });
-    let url = format!("http://{addr}");
+            .with_state(captured.clone())
+            .layer(middleware::from_fn(auth)),
+    );
     let dir = common::temp_dir("stub-session-body");
     std::thread::sleep(Duration::from_millis(50));
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rig_core::core::error::RigError;
 
@@ -69,9 +69,73 @@ fn end_within(holder: Holder, grace: std::time::Duration) {
     });
 }
 
-fn holders() -> &'static Mutex<HashMap<String, Holder>> {
-    static HOLDERS: OnceLock<Mutex<HashMap<String, Holder>>> = OnceLock::new();
-    HOLDERS.get_or_init(|| Mutex::new(HashMap::new()))
+/// One session's holder. A start, a stop and everything that asks for the
+/// holder take turns on it, so a session never gets two, and whoever asks
+/// during a start waits for it.
+type Slot = Arc<Mutex<Option<Holder>>>;
+
+/// Every session's slot. This lock is held to look a slot up and never while
+/// a holder starts, which takes a tenth of a second and can take ten: a slow
+/// start holds up its own session only.
+fn slots() -> &'static Mutex<HashMap<String, Slot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
+    SLOTS.get_or_init(Default::default)
+}
+
+/// `run` with the session's holder and nobody else at it, adding a slot when
+/// the session has none.
+fn with_new_slot<T>(session_id: &str, run: impl FnOnce(&mut Option<Holder>) -> T) -> T {
+    let slot = slots()
+        .lock()
+        .expect("session holders")
+        .entry(session_id.to_string())
+        .or_default()
+        .clone();
+    in_slot(session_id, slot, run)
+}
+
+/// `run` with the session's holder and nobody else at it. `None` when the
+/// session has none and none is starting.
+fn with_slot<T>(session_id: &str, run: impl FnOnce(&mut Option<Holder>) -> T) -> Option<T> {
+    let slot = slots()
+        .lock()
+        .expect("session holders")
+        .get(session_id)
+        .cloned()?;
+    Some(in_slot(session_id, slot, run))
+}
+
+fn in_slot<T>(session_id: &str, slot: Slot, run: impl FnOnce(&mut Option<Holder>) -> T) -> T {
+    let (result, empty) = {
+        let mut holder = match slot.try_lock() {
+            Ok(holder) => holder,
+            Err(_) => off_the_workers(|| slot.lock().expect("session holder")),
+        };
+        let result = run(&mut holder);
+        (result, holder.is_none())
+    };
+    if empty {
+        // Only a slot that nobody else has in hand goes: another start would
+        // put its holder where no one finds it.
+        let mut slots = slots().lock().expect("session holders");
+        if Arc::strong_count(&slot) == 2 {
+            slots.remove(session_id);
+        }
+    }
+    result
+}
+
+/// Run something that blocks. On a worker of the async runtime, the worker's
+/// other tasks move to another thread first: with few CPUs, a few sessions
+/// starting at once would stop every request otherwise.
+fn off_the_workers<T>(run: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run)
+        }
+        _ => run(),
+    }
 }
 
 fn ns_inode(pid: u32, kind: &str) -> Option<u64> {
@@ -363,52 +427,45 @@ pub fn session_namespace(
         }
         return Ok(None);
     }
-    let mut holders = holders().lock().expect("session holders");
-    if let Some(holder) = holders.get_mut(session_id) {
-        if holder.alive() && holder.identity == identity {
-            return Ok(Some(holder.ns));
+    with_new_slot(session_id, |slot| {
+        if let Some(holder) = slot {
+            if holder.alive() && holder.identity == identity {
+                return Ok(Some(holder.ns));
+            }
         }
-        if let Some(stale) = holders.remove(session_id) {
+        if let Some(stale) = slot.take() {
             end_within(stale, END_GRACE);
         }
-    }
-    match spawn_holder(session_id, &helper, bwrap, identity) {
-        Ok(holder) => {
-            let ns = holder.ns;
-            holders.insert(session_id.to_string(), holder);
-            Ok(Some(ns))
+        match off_the_workers(|| spawn_holder(session_id, &helper, bwrap, identity)) {
+            Ok(holder) => {
+                let ns = holder.ns;
+                *slot = Some(holder);
+                Ok(Some(ns))
+            }
+            Err(err) if required => Err(err),
+            Err(err) => {
+                runtime_log(format!("session {session_id}: {}", err.message));
+                Ok(None)
+            }
         }
-        Err(err) if required => Err(err),
-        Err(err) => {
-            runtime_log(format!("session {session_id}: {}", err.message));
-            Ok(None)
-        }
-    }
+    })
 }
 
 /// The network namespace of `session_id`'s live holder, if it has one of its
 /// own. The runtime connects into it ([`crate::session_net::connect`]).
 pub fn session_net(session_id: &str) -> Option<NetRef> {
-    holders()
-        .lock()
-        .expect("session holders")
-        .get_mut(session_id)
-        .and_then(|holder| holder.alive().then(|| holder.ns.net_only()).flatten())
+    session_net_owner(session_id).map(|(net, _)| net)
 }
 
 /// [`session_net`], with the user the session's holder runs as: the owner of
 /// its network, as whom `pasta` and the firewall loader run.
 pub fn session_net_owner(session_id: &str) -> Option<(NetRef, Option<Identity>)> {
-    holders()
-        .lock()
-        .expect("session holders")
-        .get_mut(session_id)
-        .and_then(|holder| {
-            holder
-                .alive()
-                .then(|| holder.ns.net_only().map(|net| (net, holder.identity)))
-                .flatten()
-        })
+    with_slot(session_id, |slot| {
+        let holder = slot.as_mut()?;
+        let net = holder.alive().then(|| holder.ns.net_only()).flatten()?;
+        Some((net, holder.identity))
+    })
+    .flatten()
 }
 
 /// End the session's namespace: every process still in it after a grace
@@ -421,22 +478,14 @@ pub fn stop_session_namespace(session_id: &str) {
 pub fn stop_session_namespace_within(session_id: &str, grace: std::time::Duration) {
     // The next start grants them again (`session_net::grant_session_rules`).
     crate::session_net::forget_session_rules(session_id);
-    let holder = holders()
-        .lock()
-        .expect("session holders")
-        .remove(session_id);
-    if let Some(holder) = holder {
+    if let Some(holder) = with_slot(session_id, Option::take).flatten() {
         end_within(holder, grace);
     }
 }
 
 /// Whether the session has a live holder (tests, diagnostics).
 pub fn has_session_namespace(session_id: &str) -> bool {
-    holders()
-        .lock()
-        .expect("session holders")
-        .get_mut(session_id)
-        .is_some_and(Holder::alive)
+    with_slot(session_id, |slot| slot.as_mut().is_some_and(Holder::alive)).unwrap_or(false)
 }
 
 /// Prefix `bwrap_argv` with the helper: drop to `identity`, join `ns`.
@@ -522,5 +571,149 @@ mod tests {
         assert!(is_dynamic(
             &std::fs::canonicalize("/proc/self/exe").unwrap()
         ));
+    }
+
+    /// A holder of a process that is no namespace: enough for whoever starts,
+    /// finds and ends one.
+    fn stand_in_holder() -> Holder {
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("sleep");
+        let pid = child.id();
+        let ino = |kind| ns_inode(pid, kind).expect("namespace");
+        Holder {
+            lifeline: child.stdin.take(),
+            ns: NsRef {
+                pid,
+                user_ino: ino("user"),
+                pid_ino: ino("pid"),
+                ipc_ino: ino("ipc"),
+                net_ino: ino("net"),
+            },
+            child,
+            identity: None,
+            link: None,
+        }
+    }
+
+    /// Start `id`'s holder on a thread of its own and keep the start going
+    /// until the returned sender says so.
+    fn start_slowly(
+        id: &'static str,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let (begun, begins) = std::sync::mpsc::channel();
+        let start = std::thread::spawn(move || {
+            with_new_slot(id, |slot| {
+                begun.send(()).unwrap();
+                // Not for ever: a test that fails must also end.
+                let _ = finished.recv_timeout(SOON);
+                *slot = Some(stand_in_holder());
+            })
+        });
+        begins.recv().unwrap();
+        (finish, start)
+    }
+
+    fn has_slot(id: &str) -> bool {
+        slots().lock().unwrap().contains_key(id)
+    }
+
+    const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+    const A_WHILE: std::time::Duration = std::time::Duration::from_millis(200);
+
+    #[test]
+    fn a_session_that_is_starting_holds_up_no_other() {
+        let (finish, start) = start_slowly("slow-start");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            with_new_slot("quick-start", |slot| *slot = Some(stand_in_holder()));
+            let found = session_net("quick-start").is_some();
+            stop_session_namespace("quick-start");
+            tx.send((found, has_session_namespace("quick-start")))
+                .unwrap();
+        });
+        let other = rx.recv_timeout(SOON / 2);
+        let _ = finish.send(());
+        start.join().unwrap();
+        stop_session_namespace("slow-start");
+        assert_eq!(other, Ok((true, false)));
+    }
+
+    #[test]
+    fn whoever_asks_during_a_start_waits_for_its_holder() {
+        let (finish, start) = start_slowly("asked-early");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(session_net("asked-early").is_some()).unwrap());
+        assert!(rx.recv_timeout(A_WHILE).is_err(), "answered too early");
+        finish.send(()).unwrap();
+        start.join().unwrap();
+        assert_eq!(rx.recv_timeout(SOON), Ok(true));
+        stop_session_namespace("asked-early");
+    }
+
+    #[test]
+    fn a_stop_during_a_start_ends_what_the_start_made() {
+        let (finish, start) = start_slowly("stopped-early");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            stop_session_namespace("stopped-early");
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(A_WHILE).is_err(), "stopped too early");
+        finish.send(()).unwrap();
+        start.join().unwrap();
+        rx.recv_timeout(SOON).unwrap();
+        assert!(!has_session_namespace("stopped-early"));
+        assert!(!has_slot("stopped-early"), "nothing is left of it");
+    }
+
+    #[test]
+    fn a_slot_somebody_waits_for_stays_when_its_holder_goes() {
+        with_new_slot("handed-over", |slot| *slot = Some(stand_in_holder()));
+        let waiting = slots().lock().unwrap()["handed-over"].clone();
+        stop_session_namespace("handed-over");
+        // The next start already has the slot in hand: what it puts there
+        // must be found.
+        in_slot("handed-over", waiting, |slot| {
+            *slot = Some(stand_in_holder())
+        });
+        assert!(has_session_namespace("handed-over"));
+        stop_session_namespace("handed-over");
+        assert!(!has_slot("handed-over"));
+    }
+
+    #[test]
+    fn asking_for_a_session_that_never_started_leaves_nothing() {
+        assert!(session_net("never-started").is_none());
+        assert!(!has_session_namespace("never-started"));
+        stop_session_namespace("never-started");
+        assert!(!has_slot("never-started"));
+        with_new_slot("failed-start", |slot| assert!(slot.is_none()));
+        assert!(!has_slot("failed-start"));
+    }
+
+    /// One worker, as on a small server: a start and everything that waits
+    /// for it must leave it to the other tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_start_leaves_the_async_workers_to_others() {
+        let (finish, start) = start_slowly("off-worker");
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let began = std::time::Instant::now();
+        let waits = tokio::spawn(async { session_net("off-worker").is_some() });
+        let starts = tokio::spawn(async move { off_the_workers(|| ended.recv_timeout(SOON)) });
+        // Both are at it by now, unless the first keeps the only worker.
+        std::thread::sleep(A_WHILE);
+        tokio::spawn(async {}).await.unwrap();
+        let other = began.elapsed();
+        let _ = finish.send(());
+        let _ = end.send(());
+        start.join().unwrap();
+        assert!(other < SOON / 2, "another task waited {other:?}");
+        assert!(waits.await.unwrap());
+        assert!(starts.await.unwrap().is_ok());
+        stop_session_namespace("off-worker");
     }
 }

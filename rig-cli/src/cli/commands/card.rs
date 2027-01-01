@@ -37,7 +37,7 @@ pub const AGENT_PREVIEW_SIZE: u64 = 12 * 1024 * 1024;
 
 /// Run `rig card serve`. Returns the process exit code.
 pub fn run(root: &Path, port: Option<u16>, out: &Output) -> i32 {
-    match serve_command(root, port, out) {
+    match serve_command(root, port) {
         Ok(()) => 0,
         Err(err) => {
             out.error(&err);
@@ -46,7 +46,7 @@ pub fn run(root: &Path, port: Option<u16>, out: &Output) -> i32 {
     }
 }
 
-fn serve_command(root: &Path, port: Option<u16>, _out: &Output) -> Result<(), RigError> {
+fn serve_command(root: &Path, port: Option<u16>) -> Result<(), RigError> {
     require_kit_root(root, "rig card serve")?;
     let out_dir = root.join(".rig").join("cards");
     generate_local_cards(root, &out_dir)?;
@@ -380,12 +380,11 @@ mod tests {
             ..LayerMeta::default()
         };
         layer.depends = vec!["base".to_string()];
-        let mut base = LayerMeta {
+        let base = LayerMeta {
             name: "base".to_string(),
             description: "Base layer".to_string(),
             ..LayerMeta::default()
         };
-        base.depends = Vec::new();
 
         let agent = AgentMeta {
             name: "bravo".to_string(),

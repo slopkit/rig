@@ -239,10 +239,6 @@ pub(crate) fn nar_dir(staging: &Path) -> PathBuf {
     staging.join("cache").join("nar")
 }
 
-fn nar_file(nar_dir: &Path, store_path: &str) -> PathBuf {
-    nar_dir.join(format!("{}.nar", store_base(store_path)))
-}
-
 fn store_base(store_path: &str) -> &str {
     store_path.rsplit('/').next().unwrap_or(store_path)
 }
@@ -254,7 +250,7 @@ pub(crate) fn unpack_layer(
     nar_dir: &Path,
 ) -> Result<(), RigError> {
     let base = store_base(&info.store_path).to_string();
-    let path = nar_file(nar_dir, &info.store_path);
+    let path = nar_dir.join(format!("{base}.nar"));
     let failed = |e: io::Error| RigError::new(format!("cannot unpack {}: {e}", info.store_path));
     let file = fs::File::create(&path).map_err(failed)?;
     let mut hashing = HashingWriter::new(io::BufWriter::new(file));

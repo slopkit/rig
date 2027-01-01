@@ -16,7 +16,6 @@
       command = "npx";
       args = [ "-y" "@modelcontextprotocol/server-github" ];
       secretsScope = "github";
-      env = { };
     };
 
     secrets = {

@@ -1523,6 +1523,17 @@ mod tests {
         None
     }
 
+    /// The directories of a session root, and the resolver placeholders a real
+    /// one has: bwrap cannot create a bind target in a read-only parent.
+    fn session_root(root: &Path) {
+        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in ["etc/resolv.conf", "etc/hosts"] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
+    }
+
     /// End to end against the real binary. The root only carries the
     /// directories a session root has, and the client path is one the root does
     /// not contain, which is the case that needs the tmpfs.
@@ -1539,14 +1550,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("root");
-        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
-            std::fs::create_dir_all(root.join(path)).unwrap();
-        }
-        // Resolver placeholders: a real session root has them, and bwrap cannot
-        // create a bind target in a read-only parent.
-        for path in ["etc/resolv.conf", "etc/hosts"] {
-            std::fs::write(root.join(path), "").unwrap();
-        }
+        session_root(&root);
         let home = dir.path().join("home");
         let work = dir.path().join("workdir");
         std::fs::create_dir_all(&home).unwrap();
@@ -1793,12 +1797,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("root");
-        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
-            std::fs::create_dir_all(root.join(path)).unwrap();
-        }
-        for path in ["etc/resolv.conf", "etc/hosts"] {
-            std::fs::write(root.join(path), "").unwrap();
-        }
+        session_root(&root);
         let (own, _, _) = mapped_layout(dir.path());
         let workdir = std::fs::canonicalize(dir.path())
             .unwrap()
@@ -1850,12 +1849,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("root");
-        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
-            std::fs::create_dir_all(root.join(path)).unwrap();
-        }
-        for path in ["etc/resolv.conf", "etc/hosts"] {
-            std::fs::write(root.join(path), "").unwrap();
-        }
+        session_root(&root);
         let (own, _, worktree) = mapped_layout(dir.path());
         std::fs::write(worktree.join("hello.txt"), "hi\n").unwrap();
         std::fs::write(own.join(".profile"), "").unwrap();

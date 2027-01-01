@@ -148,7 +148,7 @@ pub fn resolve_flag(paths: &Paths, runtime: Option<&str>) -> Result<RuntimeEndpo
 
 /// No runner by that name: say which exist and the command that adds it.
 pub fn unknown_runner(paths: &Paths, name: &str) -> RigError {
-    let mut names = saved_names(paths);
+    let mut names = crate::runtime::book::load(paths).names();
     names.sort();
     let saved = if names.is_empty() {
         "none are saved".to_string()
@@ -175,11 +175,6 @@ pub(crate) fn endpoint_for(url: &str, token: &str) -> RuntimeEndpoint {
         base_url,
         token: token.to_string(),
     }
-}
-
-/// The names a user could have meant, for an error that names them.
-pub fn saved_names(paths: &Paths) -> Vec<String> {
-    crate::runtime::book::load(paths).names()
 }
 
 /// The local background runtime, whatever the current saved runtime is: the

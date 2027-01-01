@@ -37,6 +37,15 @@
     else
       tools;
 
+  # A set value wins over an earlier one; the agent's come last.
+  collectConversation =
+    layers: compose: agentConversation:
+    lib.foldl' (acc: c: acc // lib.filterAttrs (_: v: v != null) c) {
+      autoCompact = true;
+      generateTitle = true;
+      systemPrompt = null;
+    } (map (n: layers.${n}.conversation) compose ++ [ agentConversation ]);
+
   collectDisableNativeTools =
     layers: compose: agentDisable:
     agentDisable || lib.any (n: layers.${n}.disableNativeTools) compose;

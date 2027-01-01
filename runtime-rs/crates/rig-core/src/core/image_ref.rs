@@ -396,30 +396,6 @@ pub fn image_path(image_ref: &ImageRef) -> String {
     }
 }
 
-/// What a person types for this image: `name:tag` (or `name#sha256:…`) when the
-/// repository is `default_repo`, else `host/name:tag` / the full URL.
-pub fn short_image_ref(image_ref: &ImageRef, default_repo: Option<&str>) -> String {
-    let leaf = match &image_ref.digest {
-        Some(digest) => format!("{}#{digest}", image_ref.name),
-        None => format!("{}:{}", image_ref.name, image_ref.tag),
-    };
-    let leaf = match image_ref.kind {
-        ImageKind::Agent => leaf,
-        ImageKind::Layer => format!("layers/{leaf}"),
-    };
-    let repo = strip_trailing_slash(&image_ref.repo);
-    if default_repo.map(strip_trailing_slash).as_deref() == Some(repo.as_str()) {
-        return match image_ref.kind {
-            ImageKind::Agent => leaf,
-            ImageKind::Layer => format!("layer:{}", &leaf["layers/".len()..]),
-        };
-    }
-    match repo.strip_prefix("https://") {
-        Some(host) => format!("{host}/{leaf}"),
-        None => format!("{repo}/{leaf}"),
-    }
-}
-
 /// Single path segment for registry/layer/tag names (no slashes or `..`).
 pub fn assert_safe_segment(kind: &str, value: &str) -> Result<(), RigError> {
     if value.is_empty() || value == "." || value == ".." || !re_segment_ok().is_match(value) {
@@ -634,17 +610,6 @@ mod tests {
             let r = parse_image_ref(raw, None, ImageKind::Agent).unwrap();
             assert_eq!(format_image_ref(&r), raw);
         }
-    }
-
-    #[test]
-    fn short_form() {
-        let def = Some("https://repo.slopkit.dev");
-        let r = parse_image_ref("deepwriter:v2", def, ImageKind::Agent).unwrap();
-        assert_eq!(short_image_ref(&r, def), "deepwriter:v2");
-        let r = parse_image_ref("repo.slopkit.dev/layers/base", None, ImageKind::Agent).unwrap();
-        assert_eq!(short_image_ref(&r, def), "layer:base:latest");
-        let r = parse_image_ref("ghcr.io/acme/x:1", None, ImageKind::Agent).unwrap();
-        assert_eq!(short_image_ref(&r, def), "ghcr.io/acme/x:1");
     }
 
     #[test]

@@ -360,7 +360,6 @@ pub(super) async fn watch_session_fs(
 mod tests {
     use super::*;
     use crate::acp_transport::test_support::{bound_record, session_record, unbound_record};
-    use serde_json::json;
 
     fn catalog(values: &[&str]) -> Vec<CatalogAgent> {
         values

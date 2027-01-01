@@ -25,7 +25,6 @@ use rig_nix::eval::{eval_agent, AgentMeta};
 #[derive(Debug, Clone, Default)]
 pub struct AgentSecrets {
     pub values: BTreeMap<String, String>,
-    pub missing: Vec<String>,
     pub missing_required: Vec<String>,
     pub hints: BTreeMap<String, String>,
 }
@@ -323,7 +322,6 @@ pub fn load_secrets_from_manifest(manifest: &Path, root: &Path) -> Result<AgentS
             }
         }
     }
-    secrets.missing = secrets.missing_required.clone();
     Ok(secrets)
 }
 

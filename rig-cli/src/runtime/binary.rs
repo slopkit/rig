@@ -127,30 +127,28 @@ async fn verify_sidecar(
     binary: &[u8],
 ) -> Result<(), RigError> {
     let sidecar_url = format!("{url}.sha256");
-    let response = match client.get(&sidecar_url).send().await {
-        Ok(response) if response.status().is_success() => response,
-        other => {
-            if let Ok(response) = other {
-                if response.status() != reqwest::StatusCode::NOT_FOUND {
-                    eprintln!(
-                        "rig: warning: sha256 sidecar {sidecar_url} returned HTTP {}; skipping verification",
-                        response.status()
-                    );
-                    return Ok(());
-                }
-            }
-            eprintln!("rig: warning: no sha256 sidecar at {sidecar_url}; skipping verification");
-            return Ok(());
-        }
+    // What cannot be checked is not started.
+    let refuse = |why: String| {
+        RigError::with_hint(
+            format!("refusing {url}: its checksum {sidecar_url} {why}"),
+            "try again later, set RIG_RUNTIME_BIN to a runtime you trust, or RIG_RUNTIME_DOWNLOAD_URL to a place that has the `.sha256` file too",
+        )
     };
+    let response = client
+        .get(&sidecar_url)
+        .send()
+        .await
+        .map_err(|e| refuse(format!("cannot be fetched: {e}")))?;
+    if !response.status().is_success() {
+        return Err(refuse(format!("returned HTTP {}", response.status())));
+    }
     let body = response
         .text()
         .await
-        .map_err(|e| RigError::new(format!("cannot read {sidecar_url}: {e}")))?;
+        .map_err(|e| refuse(format!("cannot be read: {e}")))?;
     let expected = body.split_whitespace().next().unwrap_or("");
     if expected.is_empty() {
-        eprintln!("rig: warning: empty sha256 sidecar at {sidecar_url}; skipping verification");
-        return Ok(());
+        return Err(refuse("is empty".into()));
     }
     verify_sha256(url, binary, expected)
 }
@@ -278,8 +276,12 @@ mod tests {
         );
     }
 
-    /// Serve one runtime artifact and its sidecar, and download it.
-    fn download_with_sidecar(dest: &Path, sidecar: String) -> Result<(), RigError> {
+    /// Serve one runtime artifact and an answer for its sidecar, and download it.
+    fn download_with_sidecar(
+        dest: &Path,
+        status: axum::http::StatusCode,
+        sidecar: String,
+    ) -> Result<(), RigError> {
         use std::io::Write;
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(b"hello").unwrap();
@@ -294,7 +296,7 @@ mod tests {
                 )
                 .route(
                     "/runtime.gz.sha256",
-                    axum::routing::get(move || async move { sidecar }),
+                    axum::routing::get(move || async move { (status, sidecar) }),
                 );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let result = download(&url, dest).await;
@@ -307,13 +309,35 @@ mod tests {
     fn a_download_that_fails_its_checksum_leaves_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("1.0.0").join(artifact_name());
-        let err = download_with_sidecar(&dest, "deadbeef  runtime".into()).unwrap_err();
+        let ok = axum::http::StatusCode::OK;
+        let err = download_with_sidecar(&dest, ok, "deadbeef  runtime".into()).unwrap_err();
         assert!(err.message.contains("checksum mismatch"), "{}", err.message);
         assert!(!dest.exists());
 
         let good = rig_core::core::digest::sha256_hex(b"hello");
-        download_with_sidecar(&dest, format!("{good}  runtime")).unwrap();
+        download_with_sidecar(&dest, ok, format!("{good}  runtime")).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_download_without_a_checksum_is_refused() {
+        use axum::http::StatusCode;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("1.0.0").join(artifact_name());
+        for (status, says) in [
+            (StatusCode::NOT_FOUND, "404"),
+            (StatusCode::BAD_GATEWAY, "502"),
+            (StatusCode::OK, "empty"),
+        ] {
+            let err = download_with_sidecar(&dest, status, String::new()).unwrap_err();
+            assert!(
+                err.message.contains(says) && err.message.contains("runtime.gz.sha256"),
+                "{}",
+                err.message
+            );
+            assert!(err.hint.unwrap().contains("RIG_RUNTIME_BIN"));
+            assert!(!dest.exists());
+        }
     }
 
     #[test]

@@ -7,7 +7,12 @@ use axum::{
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
+    serve::{ListenerExt, TapIo},
     Json, Router,
+};
+use axum_server::{
+    accept::NoDelayAcceptor,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
 use rig_core::core::error::RigError;
 use rig_core::registry::pull::load_user_repositories;
@@ -79,20 +84,22 @@ pub(crate) struct AppState {
     pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
     /// The listener speaks plain HTTP (behind a proxy, or a test).
     pub(crate) plain: bool,
+    /// What the session list says each session uses, shared by its visitors.
+    pub(crate) session_uses: Arc<web::session_use::UseMeter>,
     /// `/v1/acp` over HTTP for non-administrative tokens: one router each.
     pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
 
 /// Tests run in the test harness, which is not the helper: point the sandbox
-/// at the `rig-runtime` binary cargo built beside it. Returns whether it
+/// at the `rig-runtime` binary cargo built in a directory above it: the profile's
+/// (`target/debug`), however deep cargo puts test binaries. Returns whether it
 /// exists (cargo builds it for `cargo test -p rig-runtime`).
 #[cfg(test)]
 pub(crate) fn use_built_sandbox_helper() -> bool {
-    let Some(bin) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("rig-runtime")))
-        .filter(|bin| bin.is_file())
-    else {
+    let Some(bin) = std::env::current_exe().ok().and_then(|exe| {
+        let mut above = exe.ancestors().skip(1).map(|dir| dir.join("rig-runtime"));
+        above.find(|bin| bin.is_file())
+    }) else {
         return false;
     };
     rig_runtime_core::session_ns::enable_helper_at(bin.to_string_lossy().into_owned());
@@ -246,6 +253,7 @@ async fn serve(config: RuntimeConfig) {
         gc_permits: gc_permits.clone(),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: config.plain,
+        session_uses: Default::default(),
         acp_http: Default::default(),
     };
     homes::set_runtime_url(config.plain, config.port);
@@ -337,7 +345,7 @@ async fn serve(config: RuntimeConfig) {
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
                 let state = shutdown_state.clone();
-                axum::serve(listener, app)
+                axum::serve(no_delay(listener), app)
                     .with_graceful_shutdown(async move {
                         wait_for_signal().await;
                         tracing::info!("shutdown signal received; draining sessions");
@@ -411,6 +419,23 @@ async fn wait_for_signal() {
     }
 }
 
+/// `listener` with `TCP_NODELAY` on every connection it accepts. Without it a
+/// small frame sent right after another waits until the client acknowledged the
+/// first: a network round trip, plus up to 40 ms when the client puts that off.
+pub(crate) fn no_delay(
+    listener: tokio::net::TcpListener,
+) -> TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
+    listener.tap_io(|stream| {
+        // It fails only on a connection the client already reset.
+        let _ = stream.set_nodelay(true);
+    })
+}
+
+/// TLS on connections with `TCP_NODELAY`, for the same reason as [`no_delay`].
+fn tls_acceptor(tls: RustlsConfig) -> RustlsAcceptor<NoDelayAcceptor> {
+    RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new())
+}
+
 async fn serve_tls(
     addr: SocketAddr,
     cert: Option<&std::path::Path>,
@@ -423,7 +448,7 @@ async fn serve_tls(
         (Some(cert), Some(key)) => (cert, key),
         _ => return Err("TLS requires RIG_TLS_CERT and RIG_TLS_KEY".to_string()),
     };
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+    let tls = RustlsConfig::from_pem_file(cert, key)
         .await
         .map_err(|e| format!("cannot load TLS cert/key: {e}"))?;
     let handle = axum_server::Handle::new();
@@ -434,7 +459,8 @@ async fn serve_tls(
         state.registry.shutdown(budget).await;
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
     });
-    axum_server::bind_rustls(addr, tls)
+    axum_server::bind(addr)
+        .acceptor(tls_acceptor(tls))
         .handle(handle)
         .serve(app.into_make_service())
         .await
@@ -568,6 +594,42 @@ fn router(state: AppState) -> Router {
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": SERVICE, "version": runtime_version() }))
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use axum::serve::Listener;
+    use axum_server::accept::Accept;
+
+    #[tokio::test]
+    async fn an_accepted_connection_does_not_hold_back_small_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = Listener::accept(&mut no_delay(listener)).await;
+        assert!(accepted.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_tls_connection_does_not_hold_back_small_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // A second descriptor of the accepted socket: the acceptor keeps the first.
+        let accepted = listener.accept().await.unwrap().0.into_std().unwrap();
+        let socket = accepted.try_clone().unwrap();
+        // The option is set before the handshake, so no certificate is needed.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        let acceptor = tls_acceptor(RustlsConfig::from_config(Arc::new(tls)));
+        let _handshake = acceptor.accept(tokio::net::TcpStream::from_std(accepted).unwrap(), ());
+        assert!(socket.nodelay().unwrap());
+    }
 }
 
 #[cfg(test)]

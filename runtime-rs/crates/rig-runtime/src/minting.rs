@@ -204,16 +204,10 @@ async fn mint_session_token(
         .clamp(1_000, TokenStore::MAX_SESSION_TTL_MS);
     let minted = state.tokens.mint(TokenSpec::session(
         &session.id,
-        &scope_refs(&scopes),
+        &scopes.iter().map(String::as_str).collect::<Vec<_>>(),
         ttl_ms,
     ));
     (StatusCode::CREATED, Json(minted_token_body(&minted))).into_response()
-}
-
-/// Borrow a `Vec<String>` of scopes as `&[&str]` for [`TokenSpec`]. Minting from
-/// names is the common case; the endpoint takes them from a request body.
-fn scope_refs(scopes: &[String]) -> Vec<&str> {
-    scopes.iter().map(String::as_str).collect()
 }
 
 /// `POST /v1/login-tickets` — bearer-authenticated mint of a strictly one-time

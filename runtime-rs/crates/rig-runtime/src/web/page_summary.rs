@@ -120,9 +120,7 @@ pub(super) fn render_summary_page(
         token_state,
         scripts: page_scripts(&format!(
             "{}{}{}",
-            start_agent_script(),
-            SUMMARY_FILTER_SCRIPT,
-            SUMMARY_REFRESH_SCRIPT
+            START_AGENT_SCRIPT, SUMMARY_FILTER_SCRIPT, SUMMARY_REFRESH_SCRIPT
         )),
     })
 }
@@ -377,18 +375,4 @@ fn agent_hint(agent: &StartAgentOption) -> String {
     } else {
         format!("@{} · pulls on first start", agent.tag)
     }
-}
-
-/// The picker script. The "will pull on first start" marker reaches the user on
-/// two surfaces, both inside this form rather than inside the combobox's shadow
-/// root: the option `hint` the combobox renders as list text, and the face note
-/// the `paintAgent` path fills for the selected row.
-///
-/// The combobox renders its option rows behind a shadow root — the
-/// `vk-combobox::part(wrapper)` rule below and the `shadowRoot.querySelector`
-/// call in this script both depend on that — so a light-DOM query for the rows
-/// finds none. Marking them from here is not possible; the marker has to ride on
-/// data the combobox is handed.
-fn start_agent_script() -> String {
-    START_AGENT_SCRIPT.to_string()
 }

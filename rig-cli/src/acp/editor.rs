@@ -61,12 +61,6 @@ pub fn acp_args(agent: Option<&str>, runtime: &str) -> Vec<String> {
     args
 }
 
-/// The command line T3 Code runs: one provider for the whole runner, whose
-/// model picker lists the runner's agents, so no `--agent`.
-pub fn t3_args(runtime: &str) -> Vec<String> {
-    acp_args(None, runtime)
-}
-
 /// A human command line, quoted for a shell.
 pub fn acp_command(agent: Option<&str>, runtime: &str) -> String {
     let mut parts = vec!["rig".to_string()];
@@ -222,7 +216,7 @@ mod tests {
 
     #[test]
     fn t3_rows_leave_the_agent_to_the_model_picker() {
-        let fields = t3_fields("rig", &t3_args("https://r.example"));
+        let fields = t3_fields("rig", &acp_args(None, "https://r.example"));
         assert_eq!(
             fields,
             vec![

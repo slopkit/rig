@@ -783,7 +783,6 @@ fn tree_bytes(dir: &Path, cap: u64) -> u64 {
     total
 }
 
-/// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
 /// Create session `session_id`'s nix overlay (`sessions/<id>/nix/{upper,work,state}`)
 /// before the session exists, its database seeded from the shared store's, so
 /// a fork can install its store paths there rather than into the shared
@@ -812,6 +811,7 @@ pub fn seed_session_store(
     Ok((shared.join("nix/store"), upper, state))
 }
 
+/// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
 fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
@@ -929,6 +929,19 @@ pub fn store_copy_argv(nix: &Path, package: &str, dest_root: &Path) -> Vec<Strin
     argv
 }
 
+/// The runtime's `nix` binary and the basename of its store path. `None` when
+/// it is not in a store (nix-portable).
+pub(crate) fn runtime_nix() -> Option<(PathBuf, String)> {
+    let nix = std::fs::canonicalize(rig_nix::bin::resolve_nix().ok()?).ok()?;
+    let name = nix
+        .to_string_lossy()
+        .strip_prefix("/nix/store/")?
+        .split('/')
+        .next()?
+        .to_string();
+    Some((nix, name))
+}
+
 /// Realize the runtime's `nix` into the shared store and return its
 /// `/nix/store/…/bin` dir. `None` on nix-portable or when the copy fails.
 ///
@@ -936,13 +949,7 @@ pub fn store_copy_argv(nix: &Path, package: &str, dest_root: &Path) -> Vec<Strin
 /// nix. The reason still reaches the runtime log, which is the diagnostic the
 /// inherited stderr used to carry.
 fn ensure_store_nix(root_store_path: &str) -> Option<String> {
-    let nix = std::fs::canonicalize(rig_nix::bin::resolve_nix().ok()?).ok()?;
-    let s = nix.to_string_lossy();
-    let name = s
-        .strip_prefix("/nix/store/")?
-        .split('/')
-        .next()?
-        .to_string();
+    let (nix, name) = runtime_nix()?;
     let store_dir = nix_store_source(root_store_path);
     let root = Path::new(&store_dir).parent()?.parent()?;
     let pkg = format!("/nix/store/{name}");

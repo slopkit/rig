@@ -5,6 +5,9 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Duration;
 
 use crate::bin::resolve_nix;
 use crate::command;
@@ -95,6 +98,92 @@ pub fn copy_from_cache_to(
     run_nix(&argv, "nix copy")
 }
 
+/// How long nix may walk a closure alone. One whose narinfos nix has cached
+/// takes less, so a pull of a present image starts no second process.
+const WARM_AFTER: Duration = Duration::from_millis(100);
+
+/// The exact `nix build --dry-run` argv that makes nix ask `substituter` for
+/// the whole closure of `store_paths`. The dummy store holds nothing, so no
+/// path is skipped and nothing is written but nix's narinfo cache. It asks for
+/// eight at a time (over HTTP/2 the number of connections would not limit
+/// that) and ends at the first answer it cannot use: it never asks again.
+fn warm_narinfos_argv(nix: &Path, substituter: &str, store_paths: &[String]) -> Vec<String> {
+    let mut argv = command::prefix(nix);
+    argv.extend(
+        [
+            "build",
+            "--dry-run",
+            "--no-link",
+            "--store",
+            "dummy://",
+            "--option",
+            "substituters",
+            substituter,
+            "--option",
+            "require-sigs",
+            "false",
+            "--option",
+            "http2",
+            "false",
+            "--option",
+            "http-connections",
+            "8",
+            "--option",
+            "download-attempts",
+            "1",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    argv.extend(store_paths.iter().cloned());
+    argv
+}
+
+/// Run `walk`, a nix command that reads the closure of `store_paths` from
+/// `substituter`. Most nix versions read it one narinfo after the other, a
+/// round trip each, but a dry-run build asks for them in parallel. So one runs
+/// beside a walk that takes longer than `warm_after` and fills the narinfo
+/// cache the walk reads. It decides nothing: the walk checks and reports what
+/// it always did, and asks for whatever the other one did not get. A walk that
+/// fails beside it runs again alone, so an error is always that of a lone walk.
+fn with_warm_narinfos<T>(
+    nix: &Path,
+    substituter: &str,
+    store_paths: &[String],
+    warm_after: Duration,
+    walk: impl Fn() -> Result<T, Error>,
+) -> Result<T, Error> {
+    let argv = warm_narinfos_argv(nix, substituter, store_paths);
+    let (walking, walked) = channel::<()>();
+    let (result, alone) = std::thread::scope(|scope| {
+        let alone = scope.spawn(move || {
+            if walked.recv_timeout(warm_after) != Err(RecvTimeoutError::Timeout) {
+                return true;
+            }
+            let Ok(mut warm) = command::configure(&argv, &command::cache_dir())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return true;
+            };
+            // Returns when the walk is over.
+            let _ = walked.recv();
+            let _ = warm.kill();
+            let _ = warm.wait();
+            false
+        });
+        let result = walk();
+        drop(walking);
+        (result, alone.join().unwrap_or(true))
+    });
+    if result.is_err() && !alone {
+        return walk();
+    }
+    result
+}
+
 /// `nix path-info --json --recursive --store <substituter>`: every path in the
 /// closure of `store_paths` with the NAR hash the cache records for it.
 pub fn closure_nar_hashes(
@@ -105,8 +194,16 @@ pub fn closure_nar_hashes(
         return Ok(Vec::new());
     }
     store_path::check_all(store_paths)?;
-    let nix = resolve_nix()?;
-    let mut argv = command::prefix(&nix);
+    closure_nar_hashes_with(&resolve_nix()?, substituter, store_paths, WARM_AFTER)
+}
+
+fn closure_nar_hashes_with(
+    nix: &Path,
+    substituter: &str,
+    store_paths: &[String],
+    warm_after: Duration,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut argv = command::prefix(nix);
     argv.extend(
         [
             "path-info",
@@ -122,14 +219,35 @@ pub fn closure_nar_hashes(
         .map(String::from),
     );
     argv.extend(store_paths.iter().cloned());
-    let output = command::run(&argv, &command::cache_dir(), None)?;
-    if !output.status.success() {
-        return Err(Error::new(format!(
-            "nix path-info on {substituter} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+    with_warm_narinfos(nix, substituter, store_paths, warm_after, || {
+        let output = command::run(&argv, &command::cache_dir(), None)?;
+        if !output.status.success() {
+            return Err(Error::new(format!(
+                "nix path-info on {substituter} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let hashes = parse_path_info_hashes(&String::from_utf8_lossy(&output.stdout))?;
+        found_all(store_paths, "nix path-info", |path| {
+            hashes.iter().any(|(found, _)| found == path)
+        })?;
+        Ok(hashes)
+    })
+}
+
+/// A narinfo may name another path than the one nix asked for. Nix refuses it
+/// when it comes from the network, but nix 2.28 takes it from its narinfo cache.
+fn found_all(
+    store_paths: &[String],
+    label: &str,
+    found: impl Fn(&str) -> bool,
+) -> Result<(), Error> {
+    match store_paths.iter().find(|path| !found(path)) {
+        Some(path) => Err(Error::new(format!(
+            "{label} failed: path '{path}' is not valid"
+        ))),
+        None => Ok(()),
     }
-    parse_path_info_hashes(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// `nix path-info --json` prints an array of `{path, narHash}` (nix < 2.19)
@@ -163,21 +281,6 @@ pub fn parse_path_info_hashes(json: &str) -> Result<Vec<(String, String)>, Error
         }
     }
     Ok(out)
-}
-
-/// Content type for a file in the binary cache.
-pub fn content_type_for_cache_file(path: &Path) -> &'static str {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    if name.ends_with(".narinfo") || name == "nix-cache-info" {
-        "text/plain"
-    } else if name.ends_with(".nar.xz") || name.ends_with(".nar") {
-        "application/x-nix-nar"
-    } else {
-        "application/octet-stream"
-    }
 }
 
 /// True when `storePath` (and its referenced closure) is present in the file cache.
@@ -334,10 +437,32 @@ pub fn copy_from_cache(
     if missing.is_empty() {
         return Ok(first);
     }
-    let nix = resolve_nix()?;
-    let argv = copy_from_cache_argv(&nix, substituter, dest_store_root, &missing);
-    run_nix(&argv, "nix copy")?;
+    copy_from_cache_with(
+        &resolve_nix()?,
+        substituter,
+        dest_store_root,
+        &missing,
+        WARM_AFTER,
+    )?;
     Ok(first)
+}
+
+fn copy_from_cache_with(
+    nix: &Path,
+    substituter: &str,
+    dest_store_root: &Path,
+    missing: &[String],
+    warm_after: Duration,
+) -> Result<(), Error> {
+    let argv = copy_from_cache_argv(nix, substituter, dest_store_root, missing);
+    with_warm_narinfos(nix, substituter, missing, warm_after, || {
+        run_nix(&argv, "nix copy")?;
+        // A path may be a link that leads nowhere from here.
+        found_all(missing, "nix copy", |path| {
+            let copied = dest_store_root.join("nix/store").join(store_basename(path));
+            copied.symlink_metadata().is_ok()
+        })
+    })
 }
 
 fn store_basename(store_path: &str) -> String {
@@ -360,6 +485,9 @@ fn run_nix(argv: &[String], label: &str) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+mod same_walk_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -368,17 +496,17 @@ mod tests {
         items.iter().map(|s| s.to_string()).collect()
     }
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             let dir =
                 std::env::temp_dir().join(format!("rig-nix-cache-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -387,6 +515,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A `nix` in `dir` that is a shell script. Another process writes it: a
+    /// file this one has open for writing cannot run while a parallel test
+    /// starts a child.
+    pub(super) fn script(dir: &Path, body: &str) -> PathBuf {
+        let nix = dir.join("nix");
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s' "$1" > "$0" && chmod +x "$0""#,
+            ])
+            .args([nix.as_os_str(), std::ffi::OsStr::new(body)])
+            .status();
+        assert!(written.unwrap().success());
+        nix
     }
 
     #[test]
@@ -457,27 +601,166 @@ mod tests {
     }
 
     #[test]
-    fn content_types_match_ts() {
+    fn a_closure_is_warmed_from_its_own_cache_only() {
         assert_eq!(
-            content_type_for_cache_file(Path::new("abc.narinfo")),
-            "text/plain"
+            warm_narinfos_argv(
+                Path::new("/nix/bin/nix"),
+                "https://repo.slopkit.dev/cache",
+                &s(&["/nix/store/a", "/nix/store/b"])
+            ),
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(s(&[
+                    "build",
+                    "--dry-run",
+                    "--no-link",
+                    "--store",
+                    "dummy://",
+                    "--option",
+                    "substituters",
+                    "https://repo.slopkit.dev/cache",
+                    "--option",
+                    "require-sigs",
+                    "false",
+                    "--option",
+                    "http2",
+                    "false",
+                    "--option",
+                    "http-connections",
+                    "8",
+                    "--option",
+                    "download-attempts",
+                    "1",
+                    "/nix/store/a",
+                    "/nix/store/b",
+                ]));
+                expected
+            }
         );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("nix-cache-info")),
-            "text/plain"
+    }
+
+    /// A `nix` that leaves a file when it starts and does not end by itself.
+    fn endless_nix(dir: &Path) -> PathBuf {
+        let started = dir.join("started").display().to_string();
+        script(dir, &format!(": > {started}\nexec sleep 600\n"))
+    }
+
+    /// Wait until [`endless_nix`] runs beside the walk.
+    fn wait_for_second(started: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !started.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no second nix was started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    const NO_CACHE: &str = "http://127.0.0.1:1";
+
+    #[test]
+    fn a_long_walk_gets_a_second_nix_that_ends_with_it() {
+        let tmp = TempDir::new("warm-long");
+        let nix = endless_nix(tmp.path());
+        // Returning at all means the second one did not outlive the walk.
+        let walked = with_warm_narinfos(
+            &nix,
+            NO_CACHE,
+            &s(&["/nix/store/a"]),
+            Duration::ZERO,
+            || {
+                wait_for_second(&tmp.path().join("started"));
+                Ok(7)
+            },
         );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.nar.xz")),
-            "application/x-nix-nar"
+        assert_eq!(walked.unwrap(), 7);
+    }
+
+    #[test]
+    fn a_short_walk_stays_alone_and_its_error_stands() {
+        let tmp = TempDir::new("warm-short");
+        let nix = endless_nix(tmp.path());
+        let walks = std::cell::Cell::new(0);
+        let walked: Result<(), _> = with_warm_narinfos(
+            &nix,
+            NO_CACHE,
+            &s(&["/nix/store/a"]),
+            Duration::from_secs(3600),
+            || {
+                walks.set(walks.get() + 1);
+                std::thread::sleep(Duration::from_millis(50));
+                Err(Error::new("not in the cache"))
+            },
         );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.nar")),
-            "application/x-nix-nar"
+        assert_eq!(walked.unwrap_err().message, "not in the cache");
+        assert_eq!(walks.get(), 1);
+        assert!(!tmp.path().join("started").exists());
+    }
+
+    #[test]
+    fn a_walk_that_fails_beside_a_second_nix_runs_again_alone() {
+        let tmp = TempDir::new("warm-refused");
+        let nix = endless_nix(tmp.path());
+        let walks = std::cell::Cell::new(0);
+        let walked = with_warm_narinfos(
+            &nix,
+            NO_CACHE,
+            &s(&["/nix/store/a"]),
+            Duration::ZERO,
+            || {
+                walks.set(walks.get() + 1);
+                if walks.get() == 1 {
+                    wait_for_second(&tmp.path().join("started"));
+                    return Err(Error::new("HTTP error 503"));
+                }
+                Ok(7)
+            },
         );
-        assert_eq!(
-            content_type_for_cache_file(Path::new("abc.log")),
-            "application/octet-stream"
+        assert_eq!(walked.unwrap(), 7);
+        assert_eq!(walks.get(), 2);
+    }
+
+    /// nix 2.28 calls it a success when its narinfo cache names another path.
+    #[test]
+    fn a_walk_that_leaves_out_a_requested_path_fails() {
+        let tmp = TempDir::new("left-out");
+        let paths = s(&["/nix/store/a"]);
+        let hashes = |found: &str| {
+            let printed = format!(r#"echo '{{"/nix/store/{found}":{{"narHash":"sha256-x"}}}}'"#);
+            let nix = script(tmp.path(), &printed);
+            closure_nar_hashes_with(&nix, NO_CACHE, &paths, WARM_AFTER)
+        };
+        assert_eq!(hashes("a").unwrap().len(), 1);
+        assert!(hashes("ax").is_err());
+
+        let copy = |name: &str| {
+            // A path that is a link leads nowhere outside its own store.
+            let store = tmp.path().join(name).join("nix/store");
+            let make = format!(
+                "mkdir -p '{0}' && ln -s /gone '{0}/{name}'",
+                store.display()
+            );
+            let nix = script(tmp.path(), &make);
+            copy_from_cache_with(&nix, NO_CACHE, &tmp.path().join(name), &paths, WARM_AFTER)
+        };
+        copy("a").unwrap();
+        assert!(copy("ax").is_err());
+    }
+
+    #[test]
+    fn a_walk_is_not_affected_by_a_second_nix_that_cannot_start() {
+        let walked = with_warm_narinfos(
+            Path::new("/nonexistent/nix"),
+            NO_CACHE,
+            &[],
+            Duration::ZERO,
+            || {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(7)
+            },
         );
+        assert_eq!(walked.unwrap(), 7);
     }
 
     #[test]

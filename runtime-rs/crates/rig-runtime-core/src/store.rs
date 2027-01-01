@@ -4,7 +4,7 @@
 //! data dir keeps working. A single connection behind a `Mutex` is enough for
 //! the current write volume; the server serializes access through it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -164,6 +164,8 @@ impl Breaks {
     /// is not fair: taken again at once, it starves them. The disk writes of
     /// the checkpoints belong here too, where nobody waits for them.
     fn take(&mut self, store: &SessionStore) {
+        #[cfg(test)]
+        tests::at_a_break(store);
         std::thread::sleep(std::time::Duration::from_micros(500));
         self.parts += 1;
         if !self.parts.is_multiple_of(PARTS_PER_CHECKPOINT) {
@@ -469,6 +471,23 @@ impl SessionStore {
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<SessionRecord>, RigError> {
         self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1 AND deleted_at IS NULL", params![name])
+    }
+
+    /// The names that are taken. A tombstone gave its name up
+    /// ([`Self::tombstone`]), so the index on `name` alone answers this and no
+    /// record is read.
+    pub fn names(&self) -> Result<HashSet<String>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read the session names: {e}"));
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT name FROM sessions WHERE name IS NOT NULL")
+            .map_err(err)?;
+        let names = stmt
+            .query_map([], |row| row.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        Ok(names)
     }
 
     /// Every session with its secrets. Opening them takes about 0.2 ms per
@@ -1143,6 +1162,9 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
 
     fn store() -> (tempfile::TempDir, SessionStore) {
@@ -1751,6 +1773,32 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_taken_whatever_its_session_does_until_it_is_deleted() {
+        let (_dir, store) = store();
+        for (id, status) in [
+            ("running", SessionStatus::Running),
+            ("failed", SessionStatus::Failed),
+            ("recycled", SessionStatus::Recycled),
+            ("deleted", SessionStatus::Idle),
+        ] {
+            let mut record = named(id, id);
+            record.status = status;
+            store.upsert(&record).unwrap();
+        }
+        store
+            .upsert(&SessionRecord {
+                id: "unnamed".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .tombstone("deleted", "2026-12-10T09:00:00.000Z")
+            .unwrap();
+        let taken = ["running", "failed", "recycled"].map(str::to_string);
+        assert_eq!(store.names().unwrap(), taken.into());
+    }
+
+    #[test]
     fn a_name_taken_between_check_and_write_already_exists() {
         // Clients that agree on a name look for "already exists" to find out
         // that another one was first.
@@ -1782,6 +1830,21 @@ mod tests {
         store.upsert(&named("id-2", "review-mr-42")).unwrap();
     }
 
+    type AtABreak = Box<dyn Fn(&SessionStore)>;
+
+    thread_local! {
+        /// What a test does at each break of a long write on its own thread.
+        static AT_A_BREAK: RefCell<Option<AtABreak>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn at_a_break(store: &SessionStore) {
+        AT_A_BREAK.with_borrow(|run| {
+            if let Some(run) = run {
+                run(store);
+            }
+        });
+    }
+
     #[test]
     fn a_long_session_goes_in_parts_and_no_reader_finds_half_of_it() {
         let (_dir, store) = store();
@@ -1797,7 +1860,7 @@ mod tests {
             .unwrap();
         for id in ["deleted", "purged"] {
             // Without the session's own row nothing would find the rest again.
-            let left = || -> usize {
+            let left = move |store: &SessionStore| -> usize {
                 let sql = "SELECT COUNT(*), EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
                            FROM session_updates WHERE session_id = ?1";
                 let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
@@ -1808,20 +1871,23 @@ mod tests {
                 );
                 left
             };
-            let mut between = 0;
-            std::thread::scope(|scope| {
-                let gone = scope.spawn(|| match id {
-                    "deleted" => assert!(store.delete(id).unwrap()),
-                    _ => assert_eq!(store.purge_tombstones("2027").unwrap(), 1),
-                });
-                while !gone.is_finished() {
-                    let transcript = store.transcript(id).unwrap();
-                    assert!(transcript.is_none_or(|t| t.updates.len() == rows));
-                    between += usize::from((1..rows).contains(&left()));
-                }
-            });
-            assert!(between > 0, "{id}: the connection was never free");
-            assert_eq!(left(), 0);
+            let reads = Rc::new(RefCell::new(Vec::new()));
+            let seen = reads.clone();
+            let read = move |store: &SessionStore| {
+                // Whoever waits for the connection gets it here.
+                assert!(store.conn.try_lock().is_ok(), "{id}: not free");
+                assert!(store.transcript(id).unwrap().is_none());
+                seen.borrow_mut().push(left(store));
+            };
+            AT_A_BREAK.set(Some(Box::new(read)));
+            match id {
+                "deleted" => assert!(store.delete(id).unwrap()),
+                _ => assert_eq!(store.purge_tombstones("2027").unwrap(), 1),
+            }
+            AT_A_BREAK.set(None);
+            let after_each: Vec<_> = (0..40).rev().map(|n| n * ROWS_AT_A_TIME).collect();
+            assert_eq!(*reads.borrow(), after_each, "{id}");
+            assert_eq!(left(&store), 0);
         }
         assert_eq!(store.session_updates("stays").unwrap().len(), rows);
     }

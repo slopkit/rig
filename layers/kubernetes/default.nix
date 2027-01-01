@@ -12,17 +12,14 @@
     secrets = {
       KUBECONFIG_CONTENT = {
         description = "Kubeconfig YAML written to $HOME/.kube/config by bin/kit-kubeconfig-setup";
-        required = false;
       };
       KUBE_NAMESPACE = {
         description = "Default namespace for kubectl";
-        required = false;
       };
     };
 
     files."bin/kit-kubeconfig-setup" = {
       source = ./kit-kubeconfig-setup.sh;
-      mergeable = false;
     };
     files."AGENTS.md" = {
       source = ./AGENTS.md;
