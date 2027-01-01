@@ -345,7 +345,7 @@ impl RunSync {
     /// remote runner). Syncs once before returning. `None` when the session
     /// keeps its files elsewhere, or Autobahn cannot run: the session works
     /// either way, and one line says why.
-    pub fn begin(session: &crate::runtime::session::RuntimeSession, runtime: &str) -> Option<Self> {
+    pub fn begin(session: &rig_core::session_wire::SessionView, runtime: &str) -> Option<Self> {
         use rig_core::session_wire::WorkdirSpec;
         let local = std::env::current_dir().ok()?.to_string_lossy().into_owned();
         let ours = crate::acp::relay::project_workdir_name(&local);

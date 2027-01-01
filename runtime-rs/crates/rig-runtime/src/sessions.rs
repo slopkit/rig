@@ -15,7 +15,9 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
-use rig_core::session_wire::{AttachInfo, CreateSessionRequest, SessionWork, WorkdirSpec};
+use rig_core::session_wire::{
+    AttachInfo, CreateSessionRequest, SessionView, SessionWork, WorkdirSpec,
+};
 use rig_runtime_core::session::{
     ListedSession, SessionBag, SessionRecord, SessionSpec, SessionStatus,
 };
@@ -171,7 +173,8 @@ async fn create_session(
     let registry = state.registry.clone();
     let create_spec = spec.clone();
     tokio::spawn(async move { registry.run_create(create_spec).await });
-    (StatusCode::CREATED, Json(record)).into_response()
+    // Create answers the record directly, with no manager redaction.
+    (StatusCode::CREATED, Json(SessionView::from(record))).into_response()
 }
 
 async fn list_sessions(
@@ -203,6 +206,7 @@ async fn list_sessions(
                 .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);
+            let sessions: Vec<SessionView> = sessions.into_iter().map(SessionView::from).collect();
             Json(json!({ "sessions": sessions })).into_response()
         }
         Err(err) => internal(err),
@@ -211,14 +215,16 @@ async fn list_sessions(
 
 /// A session as `caller` reads it: whole for the administrative token and a
 /// token that may enter it, without the conversation for one that only
-/// manages it ([`SessionRecord::redacted_for_manager`]).
-fn view_for(caller: Option<&Token>, session: SessionRecord) -> SessionRecord {
-    match caller {
+/// manages it ([`SessionRecord::redacted_for_manager`]). Redaction shapes the
+/// record first, then the shared view is cut from it.
+fn view_for(caller: Option<&Token>, session: SessionRecord) -> SessionView {
+    let session = match caller {
         Some(token) if !token.is_administrative() && !ws::may_enter(token, &session) => {
             session.redacted_for_manager()
         }
         _ => session,
-    }
+    };
+    SessionView::from(session)
 }
 
 async fn get_session(
@@ -1955,6 +1961,85 @@ mod wire_pins {
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "{route}: {body:?}");
             assert_eq!(body, format!("session {id} is stopped"), "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_token_with_work_gets_its_work_back() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let token = crate::test_support::connect_token(&state).await;
+        let (status, created) = call(
+            state,
+            post(
+                "/v1/sessions",
+                Some(&token),
+                &json!({
+                    "agent": "echo",
+                    "work": { "prompt": "write a test" },
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["work"]["prompt"], json!("write a test"));
+        assert_eq!(created["agent"], json!("echo"));
+        for key in [
+            "env",
+            "envSealed",
+            "bag",
+            "bagSealed",
+            "homeToken",
+            "homeTokenSealed",
+        ] {
+            assert!(created.get(key).is_none(), "{key} leaked: {created}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_routes_answer_the_shared_view() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut record = parse_record(
+            &json!({
+                "id": "s-life",
+                "name": "life",
+                "agent": "echo",
+                "backend": "test",
+                "status": "idle",
+                "createdAt": "2026-12-01T00:00:00.000Z"
+            }),
+            &[],
+        );
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-life-secret".into());
+        upsert_record(dir.path(), &record);
+        for route in ["suspend", "resume", "stop"] {
+            let (status, body) = call(
+                state.clone(),
+                post(
+                    &format!("/v1/sessions/s-life/{route}"),
+                    Some("global-token"),
+                    "",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert_eq!(body["id"], json!("s-life"), "{route}");
+            assert_eq!(body["agent"], json!("echo"), "{route}");
+            assert!(!body.to_string().contains("glpat-life-secret"), "{route}");
+            for key in [
+                "env",
+                "envSealed",
+                "bag",
+                "bagSealed",
+                "homeToken",
+                "homeTokenSealed",
+            ] {
+                assert!(body.get(key).is_none(), "{route} carries {key}: {body}");
+            }
         }
     }
 }

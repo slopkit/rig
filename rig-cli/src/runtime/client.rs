@@ -5,8 +5,7 @@ use serde::Deserialize;
 use crate::core::error::RigError;
 use crate::core::url::encode_path_segment as encode;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::RuntimeSession;
-use rig_core::session_wire::{AttachInfo, CreateSessionRequest};
+use rig_core::session_wire::{AttachInfo, CreateSessionRequest, SessionView};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Health {
@@ -139,14 +138,11 @@ impl RuntimeClient {
             .map_err(|e| RigError::new(format!("{invalid}: {e}")))
     }
 
-    pub async fn list(&self) -> Result<Vec<RuntimeSession>, RigError> {
+    pub async fn list(&self) -> Result<Vec<SessionView>, RigError> {
         self.list_include(None).await
     }
 
-    pub async fn list_include(
-        &self,
-        include: Option<&str>,
-    ) -> Result<Vec<RuntimeSession>, RigError> {
+    pub async fn list_include(&self, include: Option<&str>) -> Result<Vec<SessionView>, RigError> {
         let path = format!("/v1/sessions{}", include_query(include));
         let response = self
             .authed(reqwest::Method::GET, &path)
@@ -156,7 +152,7 @@ impl RuntimeClient {
         #[derive(Deserialize)]
         struct Body {
             #[serde(default)]
-            sessions: Vec<RuntimeSession>,
+            sessions: Vec<SessionView>,
         }
         let body = Self::decoded::<Body>(
             response,
@@ -176,7 +172,7 @@ impl RuntimeClient {
         Self::decoded::<serde_json::Value>(response, "gc failed", "invalid gc response").await
     }
 
-    pub async fn get_by_name(&self, name: &str) -> Result<RuntimeSession, RigError> {
+    pub async fn get_by_name(&self, name: &str) -> Result<SessionView, RigError> {
         let response = self
             .authed(
                 reqwest::Method::GET,
@@ -188,12 +184,12 @@ impl RuntimeClient {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(RigError::new(format!("session not found: {name}")));
         }
-        Self::decoded::<RuntimeSession>(response, "get session failed", "invalid session response")
+        Self::decoded::<SessionView>(response, "get session failed", "invalid session response")
             .await
     }
 
     /// `GET /v1/sessions/:id`, falling back to `by-name`.
-    pub async fn get(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
+    pub async fn get(&self, id_or_name: &str) -> Result<SessionView, RigError> {
         let response = self
             .authed(
                 reqwest::Method::GET,
@@ -204,7 +200,7 @@ impl RuntimeClient {
             .map_err(connect_error)?;
         if response.status().is_success() {
             return response
-                .json::<RuntimeSession>()
+                .json::<SessionView>()
                 .await
                 .map_err(|e| RigError::new(format!("invalid session response: {e}")));
         }
@@ -217,7 +213,7 @@ impl RuntimeClient {
     /// A token scoped to one session cannot read sessions at all, so it gets an
     /// error here; callers that only need the name the runtime will resolve
     /// themselves treat that as "not my business".
-    pub async fn find(&self, id_or_name: &str) -> Result<Option<RuntimeSession>, RigError> {
+    pub async fn find(&self, id_or_name: &str) -> Result<Option<SessionView>, RigError> {
         for path in [
             format!("/v1/sessions/{}", encode(id_or_name)),
             format!("/v1/sessions/by-name/{}", encode(id_or_name)),
@@ -230,7 +226,7 @@ impl RuntimeClient {
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 continue;
             }
-            return Self::decoded::<RuntimeSession>(
+            return Self::decoded::<SessionView>(
                 response,
                 "get session failed",
                 "invalid session response",
@@ -244,14 +240,14 @@ impl RuntimeClient {
     pub async fn create_session(
         &self,
         body: &CreateSessionRequest,
-    ) -> Result<RuntimeSession, RigError> {
+    ) -> Result<SessionView, RigError> {
         let response = self
             .authed(reqwest::Method::POST, "/v1/sessions")
             .json(body)
             .send()
             .await
             .map_err(connect_error)?;
-        Self::decoded::<RuntimeSession>(
+        Self::decoded::<SessionView>(
             response,
             "create session failed",
             "invalid session response",
@@ -357,7 +353,7 @@ impl RuntimeClient {
         &self,
         name: Option<&str>,
         body: reqwest::Body,
-    ) -> Result<RuntimeSession, RigError> {
+    ) -> Result<SessionView, RigError> {
         let query = name
             .map(|name| format!("?name={}", encode(name)))
             .unwrap_or_default();
@@ -383,7 +379,7 @@ impl RuntimeClient {
             );
         }
         response
-            .json::<RuntimeSession>()
+            .json::<SessionView>()
             .await
             .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
@@ -451,7 +447,7 @@ impl RuntimeClient {
         &self,
         name: Option<&str>,
         file: &std::path::Path,
-    ) -> Result<RuntimeSession, RigError> {
+    ) -> Result<SessionView, RigError> {
         let query = name
             .map(|name| format!("?name={}", encode(name)))
             .unwrap_or_default();
@@ -486,7 +482,7 @@ impl RuntimeClient {
             return Err(text_failure(response, "import failed", None).await);
         }
         response
-            .json::<RuntimeSession>()
+            .json::<SessionView>()
             .await
             .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
@@ -666,15 +662,15 @@ impl RuntimeClient {
         Ok(response.status().is_success())
     }
 
-    pub async fn stop(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
+    pub async fn stop(&self, id_or_name: &str) -> Result<SessionView, RigError> {
         self.post_session_action(id_or_name, "stop").await
     }
 
-    pub async fn suspend(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
+    pub async fn suspend(&self, id_or_name: &str) -> Result<SessionView, RigError> {
         self.post_session_action(id_or_name, "suspend").await
     }
 
-    pub async fn resume(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
+    pub async fn resume(&self, id_or_name: &str) -> Result<SessionView, RigError> {
         self.post_session_action(id_or_name, "resume").await
     }
 
@@ -682,7 +678,7 @@ impl RuntimeClient {
         &self,
         id_or_name: &str,
         action: &str,
-    ) -> Result<RuntimeSession, RigError> {
+    ) -> Result<SessionView, RigError> {
         let session = self.get(id_or_name).await?;
         let response = self
             .authed(
@@ -692,7 +688,7 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        Self::decoded::<RuntimeSession>(
+        Self::decoded::<SessionView>(
             response,
             &format!("{action} failed"),
             "invalid session response",
@@ -704,8 +700,8 @@ impl RuntimeClient {
     pub async fn wait_for_session(
         &self,
         id_or_name: &str,
-        mut on_progress: impl FnMut(&RuntimeSession),
-    ) -> Result<RuntimeSession, RigError> {
+        mut on_progress: impl FnMut(&SessionView),
+    ) -> Result<SessionView, RigError> {
         let timeout = Duration::from_secs(15 * 60);
         let start = std::time::Instant::now();
         let mut last = String::new();
@@ -916,5 +912,46 @@ mod tests {
     fn include_query_params() {
         assert_eq!(include_query(None), "");
         assert_eq!(include_query(Some("all")), "?include=all");
+    }
+
+    #[test]
+    fn session_view_parses_todays_response_and_tolerates_an_unknown_work_key() {
+        let session: SessionView = serde_json::from_value(serde_json::json!({
+            "id": "s1",
+            "name": "one",
+            "agent": "echo",
+            "backend": "nix",
+            "status": "idle",
+            "createdAt": "2026-12-01T00:00:00.000Z",
+            "work": {"prompt": "hi", "context": {"mr": 7}, "futureField": true},
+            "workdir": {"kind": "clone", "url": "https://gitlab.com/a/b.git", "ref": "main"},
+            "fs": {
+                "homeDir": "/data/sessions/s1/home",
+                "workdirHostPath": "/data/sessions/s1/workdir",
+                "guestWorkdir": "/home/dev/project",
+                "rootStorePath": "/nix/store/x",
+                "nixUpper": "/ignored/nix-upper"
+            }
+        }))
+        .unwrap();
+        assert_eq!(session.id, "s1");
+        assert_eq!(session.name.as_deref(), Some("one"));
+        assert_eq!(session.agent, "echo");
+        assert_eq!(session.backend, "nix");
+        assert_eq!(session.status, "idle");
+        assert_eq!(session.created_at, "2026-12-01T00:00:00.000Z");
+        let work = serde_json::to_value(session.work.as_ref().expect("work")).unwrap();
+        assert_eq!(work["prompt"], serde_json::json!("hi"));
+        assert_eq!(work["context"], serde_json::json!({"mr": 7}));
+        let workdir = serde_json::to_value(session.workdir.as_ref().expect("workdir")).unwrap();
+        assert_eq!(
+            workdir,
+            serde_json::json!({"kind": "clone", "url": "https://gitlab.com/a/b.git", "ref": "main"})
+        );
+        let fs = session.fs.as_ref().expect("fs");
+        assert_eq!(fs.home_dir, "/data/sessions/s1/home");
+        assert_eq!(fs.workdir_host_path, "/data/sessions/s1/workdir");
+        assert_eq!(fs.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert_eq!(fs.nix_upper.as_deref(), Some("/ignored/nix-upper"));
     }
 }

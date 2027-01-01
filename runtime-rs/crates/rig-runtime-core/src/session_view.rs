@@ -11,7 +11,7 @@
 
 use rig_core::session_wire::{SessionFsView, SessionView};
 
-use crate::session::SessionRecord;
+use crate::session::{ListedSession, SessionRecord};
 use crate::session_fs::SessionFs;
 
 impl From<SessionFs> for SessionFsView {
@@ -40,6 +40,12 @@ impl From<SessionFs> for SessionFsView {
             nix_bin,
             materialize_path,
         }
+    }
+}
+
+impl From<ListedSession> for SessionView {
+    fn from(session: ListedSession) -> Self {
+        SessionView::from(session.0)
     }
 }
 
