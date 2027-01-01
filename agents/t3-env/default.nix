@@ -9,9 +9,9 @@
   agent = {
     name = "t3-env";
     description = "Home session for T3 Code over SSH: T3's server with rig as its Rig provider.";
+    # Not layers.git: t3-env brings a `git` of its own.
     compose = [
       layers.shell
-      layers.git
       layers."unix-tools"
       layers."fhs-loader"
       layers."t3-env"

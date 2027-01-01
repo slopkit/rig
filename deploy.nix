@@ -30,6 +30,9 @@ in
         # Reported by `/healthz` instead of a version baked into the binary, so a
         # release bump alone does not change the image (see `scripts/deploy-gate.sh`).
         RIG_RELEASE_VERSION = variables.RIG_RELEASE_VERSION or "dev";
+        # `ssh t3@…` opens the caller's T3 home, a session of the t3-env agent.
+        # Only the agents named here get what their layers declare in `home`.
+        RIG_HOME_LOGINS = "t3=t3-env";
         # Drain budget, smaller than the pod's terminationGracePeriodSeconds:
         # turns already running may finish for this long, then session processes
         # get the service window to exit before SIGKILL.
@@ -58,9 +61,10 @@ in
         # under Agency's root token (`scripts/rig-child-tokens.ts` in agency
         # mints it as `agency`, its per-role children below it). Any other
         # token that may run these public images gets none of them. A name
-        # reaches a session only when its layers declare it. Agency roles
-        # compose `layers.agency` (+ openrouter for developer and tester, hunt
-        # for tester); slack-agent, gawk, memory-ask and deepwriter are rig's
+        # reaches a session only when its layers declare it, so the agency-*
+        # lines hold what any role may get and name no role: which role gets
+        # what is decided by its layers, in agency.
+        # slack-agent, gawk, memory-ask, deepwriter and airgap-opencode are rig's
         # own and run as the operator (memory-ask sessions on MEM_ASK_TOKEN
         # carry their model key in that token's bag). A role's per-role PAT,
         # in its token's bag or the session env, still wins over GITLAB_TOKEN.
@@ -79,12 +83,8 @@ in
         # never the GitLab, Slack or database credentials above. The id
         # changes when that home is deleted and made again.
         RIG_AGENT_RUNTIME_SECRETS = builtins.concatStringsSep ";" [
-          "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
-          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
-          "operator|repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY"
-          "label:agency|repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY"
-          "operator|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
-          "label:agency|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
+          "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL,OPENROUTER_API_KEY,HUNT_TOKEN"
+          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL,OPENROUTER_API_KEY,HUNT_TOKEN"
           "operator|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN"
           "trigger:slack-agent:slack:webhooks/slack|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_BOT_TOKEN"
           "operator|repo.slopkit.dev/heckle-moderator=DEEPSEEK_API_KEY,HECKLE_WEBHOOK_SECRET,HECKLE_CALLBACK_SECRET"
@@ -92,15 +92,24 @@ in
           "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"
+          "operator|repo.slopkit.dev/airgap-opencode=DEEPSEEK_API_KEY"
           "jwt:db1440a0557a4e61a01ad92c0bf85591|repo.slopkit.dev/*=DEEPSEEK_API_KEY"
+        ];
+        # What the administrator's personal homes reach: the operator's own
+        # agents, never a hosted tenant's sessions (root labels `hosted/…`).
+        RIG_ADMIN_HOME_TENANTS = builtins.concatStringsSep ";" [
+          "operator"
+          "label:agency"
+          "trigger:slack-agent:slack:webhooks/slack"
+          "trigger:heckle-moderator:heckle:webhooks/heckle"
         ];
         # Each session has its own firewalled network (the runtime runs as
         # root): private, cluster and node addresses are blocked unless a rule
         # below opens them. Push cannot pass the downward API's status.hostIP,
         # so the node's addresses are listed. GitLab and the registry resolve
         # to omega's ingress (192.168.8.100) inside the pod, which serves every
-        # LAN-only host too, so it stays blocked: sessions get their public
-        # (Cloudflare) addresses instead. Cloudflare caps a request body at
+        # LAN-only host too, so it stays blocked (but for Pile's tester, below):
+        # sessions get their public (Cloudflare) addresses instead. Cloudflare caps a request body at
         # 100 MB, so a session cannot push a larger registry layer.
         RIG_SESSION_NET_DENY = "51.255.95.233/32;[2001:41d0:1004:25e9::/64]";
         RIG_SESSION_PUBLIC_DNS = "gitlab.techtailors.net,registry.techtailors.net";
@@ -109,38 +118,38 @@ in
         # cache.slopkit.dev (their nix.conf and the devenv layer), which with
         # s3.slopkit.dev resolves to the node: its ingress (80/443) and nothing
         # else on it (kubelet 10250, the API server, NodePorts). Flue's state
-        # (FLUE_DATABASE_URL, production only) is Postgres, for the roles that
-        # compose `layers.agency`: all but the operator.
+        # (FLUE_DATABASE_URL, production only) is Postgres. Every agency-*
+        # image may open the port; the password reaches only a role whose
+        # layers declare FLUE_DATABASE_URL.
         RIG_SESSION_NET_ALLOW =
           let
             tenants = [
               "operator"
               "label:agency"
             ];
-            flueRoles = [
-              "developer"
-              "documenter"
-              "guardian"
-              "indexer"
-              "janitor"
-              "planner"
-              "reviewer"
-              "scaffolder"
-              "steward"
-              "tester"
-            ];
+            # Pile's token (code.slopkit.dev). Its Agency roles substitute
+            # from the same cache.
+            pile = "jwt:4a9a7a4c0850438e9b15cafa6f3db52d";
             scoped = repo: rule: map (tenant: "${tenant}|${repo}=${rule}") tenants;
           in
           builtins.concatStringsSep ";" (
             scoped "repo.slopkit.dev/agency-*" "51.255.95.233/32:tcp:80,443"
             ++ scoped "repo.slopkit.dev/agency-*" "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
+            ++ map (rule: "${pile}|repo.slopkit.dev/agency-*=${rule}") [
+              "51.255.95.233/32:tcp:80,443"
+              "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
+            ]
+            # Pile's tester compiles what it tries, and the Rust cache
+            # (mbx-cache.techtailors.net) is behind omega's ingress. This opens
+            # every other LAN-only host there to that one role too: the user's
+            # choice of 2026-12-31. Do not widen it to another role without asking.
+            # The /32 also lets the session look up names that point there.
+            ++ [ "${pile}|repo.slopkit.dev/agency-pile-tester=192.168.8.100/32:tcp:443" ]
             ++ (
               if preview then
                 [ ]
               else
-                builtins.concatMap (
-                  role: scoped "repo.slopkit.dev/agency-${role}" "postgresql.postgresql.svc.cluster.local.:tcp:5432"
-                ) flueRoles
+                scoped "repo.slopkit.dev/agency-*" "postgresql.postgresql.svc.cluster.local.:tcp:5432"
             )
           );
         # Sessions resolve this from the layer-declared SecretSpec scope (the
@@ -156,10 +165,11 @@ in
             # Per-role PATs are NOT set here. The kit-relay passes each role's
             # `KIT_TOKEN_<ROLE>` in the trigger request's session env so the agent
             # session, not the shared runtime, holds the credential.
-            # Deleted sessions keep their transcript for 30 days so `mem evaluate`
-            # can grade agency sessions after their MR merges or closes
-            # (GET /v1/transcripts/{id}). Review apps keep none.
-            RIG_TRANSCRIPT_RETENTION_MS = "2592000000";
+            # Deleted sessions keep their transcript for 190 days (GET
+            # /v1/transcripts/{id}): `mem evaluate` grades agency sessions after
+            # their MR merges or closes, and audits of agent work read six
+            # months back. Review apps keep none.
+            RIG_TRANSCRIPT_RETENTION_MS = "16416000000";
             # Readers of that route and of nothing else: the group CI variable
             # (masked, protected), comma-separated. Empty: the runtime token only.
             RIG_TRANSCRIPT_TOKENS = variables.RIG_TRANSCRIPT_TOKENS or "";

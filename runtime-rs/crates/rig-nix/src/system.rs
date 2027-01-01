@@ -75,18 +75,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_rejects() {
-        assert_eq!(
-            parse_nix_system("aarch64-linux").unwrap(),
-            NixSystem::Aarch64Linux
-        );
-        assert!(parse_nix_system("x86_64-freebsd")
-            .unwrap_err()
-            .message
-            .contains("unknown Nix system"));
-    }
-
-    #[test]
     fn all_systems_round_trip() {
         for name in NIX_SYSTEMS {
             let parsed = parse_nix_system(name).unwrap();

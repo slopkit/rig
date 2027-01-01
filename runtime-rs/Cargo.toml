@@ -1,8 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/rig-client",
   "crates/rig-core",
   "crates/rig-nix",
   "crates/rig-runtime-core",
   "crates/rig-runtime",
 ]
+
+# Full debug info is most of target/. Panics keep file and line for our own code.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

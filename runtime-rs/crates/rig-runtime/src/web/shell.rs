@@ -18,6 +18,7 @@ pub(super) fn document_head(title: &str, extra_css: &str) -> String {
 pub(super) fn document_head_from(base: &str, title: &str, extra_css: &str) -> String {
     let chat = format!("{base}chat/elements.js");
     let transport = format!("{base}chat/transport.js");
+    let cards = format!("{base}chat/cards.js");
     // Tokens and reset arrive from the shared module; this family's rules follow
     // them, and a detail page's extra CSS follows those.
     let page_css = format!(
@@ -33,6 +34,7 @@ pub(super) fn document_head_from(base: &str, title: &str, extra_css: &str) -> St
             ("@slopkit/", base),
             ("@slopkit/chat", &chat),
             ("@slopkit/chat/transport", &transport),
+            ("@slopkit/chat/cards", &cards),
         ],
     })
 }

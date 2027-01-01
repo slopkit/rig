@@ -128,7 +128,7 @@ impl Root {
 
     /// The directory `rel` beneath the root as an `O_PATH` descriptor, with
     /// no symlink followed anywhere on the way: what a bind by descriptor
-    /// mounts (a T3 home mapping).
+    /// mounts (a home mapping).
     pub fn open_dir(&self, rel: &Path) -> io::Result<OwnedFd> {
         self.open_at(rel, libc::O_PATH | libc::O_DIRECTORY, false)
     }
@@ -699,6 +699,13 @@ pub fn read_home_file(home: &Path, rel: &Path, limit: u64) -> io::Result<Vec<u8>
 pub fn read_home_text(home: &Path, rel: &str) -> io::Result<String> {
     let bytes = read_home_file(home, Path::new(rel), 16 << 20)?;
     String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+/// [`read_home_text`] parsed as JSON; `None` when the file is missing,
+/// unreadable or not valid JSON.
+pub(crate) fn read_home_json<T: serde::de::DeserializeOwned>(home: &Path, rel: &str) -> Option<T> {
+    let text = read_home_text(home, rel).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// `name` as an `OsString`, for callers that list.

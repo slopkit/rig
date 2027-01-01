@@ -10,7 +10,7 @@ use crate::runtime::attach::{self, AttachOptions, Surface};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve_flag};
 use crate::runtime::supervisor;
-use rig_core::session_wire::AttachInfo;
+use rig_core::session_wire::{AttachInfo, SessionView, WorkdirSpec};
 
 /// Resolve `--runtime` (a URL or a saved name, like every other command) and
 /// auto-start the local runtime when no runtime was named.
@@ -198,7 +198,7 @@ async fn session_for_path(client: &RuntimeClient, target: &str) -> Result<String
                     session.label(),
                     session.status,
                     session.agent,
-                    session.created_at.as_deref().unwrap_or("")
+                    session.created_at.as_str()
                 );
             }
             return Err(2);
@@ -229,9 +229,9 @@ fn absolute_path(target: &str) -> std::path::PathBuf {
 #[derive(Debug)]
 enum WorkdirPick<'a> {
     None,
-    One(&'a crate::runtime::session::RuntimeSession),
+    One(&'a SessionView),
     /// Newest first.
-    Several(Vec<&'a crate::runtime::session::RuntimeSession>),
+    Several(Vec<&'a SessionView>),
 }
 
 /// Pick the session working in `path`: its guest workdir, or the host path a
@@ -239,12 +239,8 @@ enum WorkdirPick<'a> {
 /// an unbound one (no agent picked yet) has no files or processes to enter. A
 /// live session wins over a stopped or archived one; within the winning group
 /// exactly one match is taken, several are listed newest first.
-fn pick_by_workdir<'a>(
-    sessions: &'a [crate::runtime::session::RuntimeSession],
-    path: &std::path::Path,
-) -> WorkdirPick<'a> {
-    use rig_core::session_wire::WorkdirSpec;
-    let works_in = |session: &crate::runtime::session::RuntimeSession| {
+fn pick_by_workdir<'a>(sessions: &'a [SessionView], path: &std::path::Path) -> WorkdirPick<'a> {
+    let works_in = |session: &SessionView| {
         let guest = session
             .fs
             .as_ref()
@@ -310,6 +306,7 @@ fn report(out: &Output, result: Result<(), RigError>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rig_core::session_wire::SessionFsView;
 
     fn info(tty: Option<&str>, note: Option<&str>) -> AttachInfo {
         AttachInfo {
@@ -322,32 +319,27 @@ mod tests {
         }
     }
 
-    fn session(
-        id: &str,
-        status: &str,
-        guest: &str,
-        created_at: &str,
-    ) -> crate::runtime::session::RuntimeSession {
-        crate::runtime::session::RuntimeSession {
+    fn session(id: &str, status: &str, guest: &str, created_at: &str) -> SessionView {
+        SessionView {
             id: id.into(),
             status: status.into(),
-            fs: Some(crate::runtime::session::SessionFs {
+            fs: Some(SessionFsView {
                 guest_workdir: Some(guest.into()),
                 ..Default::default()
             }),
-            created_at: Some(created_at.into()),
+            created_at: created_at.into(),
             ..Default::default()
         }
     }
 
     /// An ACP session nobody picked an agent for: no files, but its `host`
     /// workdir already names the editor's directory.
-    fn unbound(id: &str, path: &str, created_at: &str) -> crate::runtime::session::RuntimeSession {
-        crate::runtime::session::RuntimeSession {
+    fn unbound(id: &str, path: &str, created_at: &str) -> SessionView {
+        SessionView {
             id: id.into(),
             status: "unbound".into(),
-            workdir: Some(rig_core::session_wire::WorkdirSpec::Host { path: path.into() }),
-            created_at: Some(created_at.into()),
+            workdir: Some(WorkdirSpec::Host { path: path.into() }),
+            created_at: created_at.into(),
             ..Default::default()
         }
     }
@@ -445,7 +437,7 @@ mod tests {
     #[test]
     fn shell_by_path_matches_a_host_bind() {
         let mut host = session("host", "idle", "/home/agent/workdir", "t");
-        host.workdir = Some(rig_core::session_wire::WorkdirSpec::Host {
+        host.workdir = Some(WorkdirSpec::Host {
             path: "/home/dev/repo".into(),
         });
         let sessions = vec![host];

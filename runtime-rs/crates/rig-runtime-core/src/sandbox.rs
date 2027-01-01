@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::session::AppliedSandbox;
+use rig_core::session_wire::AppliedSandbox;
 
 /// Load `.agent/sandbox.enforce.json` (or `.agent/sandbox.json`) from the
 /// session root and attach it to the session record.

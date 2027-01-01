@@ -22,7 +22,6 @@ const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
 
 #[derive(Debug, Clone)]
 pub struct SecretGuardConfig {
-    pub enabled: bool,
     pub protect: Vec<String>,
     pub privileged: Vec<String>,
 }
@@ -85,7 +84,6 @@ pub fn read_secret_guard_config(home_dir: &Path) -> Result<Option<SecretGuardCon
         Some(_) => string_array(&parsed, "privileged")?,
     };
     Ok(Some(SecretGuardConfig {
-        enabled: true,
         protect,
         privileged,
     }))
@@ -354,8 +352,8 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         Some((_, existing)) => format!("/lib/libsecretGuard.so:{existing}"),
         None => "/lib/libsecretGuard.so".to_string(),
     };
-    set_env(&mut env, "LD_PRELOAD", &preload);
-    set_env(&mut env, "RIG_SECRET_GUARD_SOCK", "/run/secretGuard.sock");
+    crate::session_secrets::set_env(&mut env, "LD_PRELOAD", &preload);
+    crate::session_secrets::set_env(&mut env, "RIG_SECRET_GUARD_SOCK", "/run/secretGuard.sock");
     Ok(SecretGuardBwrap {
         env,
         privileged,
@@ -367,13 +365,6 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
             "/run/secretGuard.sock".into(),
         ],
     })
-}
-
-fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
-    match env.iter_mut().find(|(k, _)| k == key) {
-        Some(entry) => entry.1 = value.to_string(),
-        None => env.push((key.to_string(), value.to_string())),
-    }
 }
 
 #[cfg(test)]

@@ -318,9 +318,6 @@ pub async fn run_matching_handlers(args: RunHandlersArgs) -> Result<(), RigError
     let mut tasks = Vec::new();
     for t in targets {
         let argv = handler_argv(t.handler.as_ref());
-        if argv.is_empty() {
-            continue;
-        }
         let opts = HandlerSpawnOptions {
             home: args.home.clone(),
             fs: args.fs.clone(),

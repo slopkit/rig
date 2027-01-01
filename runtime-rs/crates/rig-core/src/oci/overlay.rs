@@ -244,7 +244,6 @@ pub fn read_parts<R: Read>(
 #[derive(Debug, Clone)]
 pub struct Sealed {
     pub record: OverlayRecord,
-    pub manifest_digest: String,
     pub parts: usize,
     pub bytes: u64,
 }
@@ -409,7 +408,6 @@ fn seal_into<R: Read>(
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", out.display())))?;
     Ok(Sealed {
         record,
-        manifest_digest: manifest_descriptor.digest,
         parts: layers.len(),
         bytes,
     })

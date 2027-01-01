@@ -65,7 +65,6 @@ fn render_block(template: &str, contexts: &[Value], out: &mut String) {
 /// Split a section body from its closing `{{/name}}`, honoring nesting.
 fn split_section<'a>(input: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
     let mut depth = 1usize;
-    let mut rest = input;
     let mut cursor = 0usize;
     while let Some(start) = input[cursor..].find("{{") {
         let at = cursor + start;
@@ -86,7 +85,6 @@ fn split_section<'a>(input: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
         }
         cursor = end + 2;
     }
-    let _ = &mut rest;
     None
 }
 
@@ -163,8 +161,6 @@ fn write_value(value: Option<&Value>, out: &mut String) {
     match value {
         None | Some(Value::Null) => {}
         Some(Value::String(text)) => out.push_str(text),
-        Some(Value::Bool(value)) => out.push_str(if *value { "true" } else { "false" }),
-        Some(Value::Number(number)) => out.push_str(&number.to_string()),
         Some(other) => out.push_str(&other.to_string()),
     }
 }

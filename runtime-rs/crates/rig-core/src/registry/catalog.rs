@@ -3,22 +3,31 @@
 //! The runtime lists what a repository publishes without holding any S3
 //! credentials, so this path is anonymous HTTPS only: an `s3://` repo with no
 //! public URL degrades to an empty catalog like any unreachable repo, and the
-//! caller falls back to its local list. `rig-cli` keeps its authenticated
-//! loader; both share [`parse_catalog`] and [`fetch_public_text`] so they agree
-//! on parse rules and error text.
+//! caller falls back to its local list.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::core::card::{RepoCatalog, RepoCatalogEntry};
 use crate::core::error::RigError;
 use crate::core::image_ref::ImageKind;
 use crate::registry::s3::public_object_url;
 
-/// Default staleness window for [`CatalogCache`]: a repository homepage fetch
-/// is one request per repo per window, not one per page load.
-pub const DEFAULT_TTL: Duration = Duration::from_secs(300);
+/// How long [`CatalogCache`] leaves a repository alone after a fetch, also one
+/// that failed.
+const TTL: Duration = Duration::from_secs(300);
+
+/// The whole-request deadline of a catalog read. Shorter than [`TTL`], so a
+/// repository has one fetch at a time.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long after the start of a fetch a page still waits for a repository
+/// that has sent no list yet.
+const FIRST_LIST_WAIT: Duration = Duration::from_secs(2);
 
 /// Object key of a repository catalog inside its bucket/prefix.
 pub fn catalog_key(repo: &str) -> String {
@@ -62,7 +71,7 @@ pub async fn fetch_public_text(
     Ok(Some(text))
 }
 
-/// Parse catalog bytes. Shared with `rig publish`'s authenticated loader.
+/// Parse catalog bytes.
 pub fn parse_catalog(repo: &str, raw: &str) -> Result<RepoCatalog, RigError> {
     serde_json::from_str(raw)
         .map_err(|e| RigError::new(format!("invalid catalog.json for {repo}: {e}")))
@@ -78,55 +87,14 @@ pub fn empty_catalog(repo: &str) -> RepoCatalog {
 
 /// Fetch `<repo>/catalog.json` anonymously. A 404 or an empty body is an empty
 /// catalog, not an error: the caller's local list then stands alone.
-///
-/// Sync entry point for callers that own a thread. An async caller must use
-/// [`load_catalog_async`] instead: this one drives the shared runtime with
-/// `block_on`, which panics inside a tokio runtime.
-pub fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
-    let client = catalog_client()?;
-    let url = catalog_url(repo);
-    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(&client, &url))?;
+pub async fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
+    // A bounded redirect chain, the same policy the card fetcher uses.
+    let client = crate::core::http::redirecting_client(FETCH_TIMEOUT)?;
+    let body = fetch_public_text(&client, &catalog_url(repo)).await?;
     match body.filter(|raw| !raw.is_empty()) {
         Some(raw) => parse_catalog(repo, &raw),
         None => Ok(empty_catalog(repo)),
     }
-}
-
-/// The anonymous-HTTPS leg of a catalog read: the raw `catalog.json` body, or
-/// `None` on a 404 or an empty body. `rig publish` calls this and falls back to
-/// authenticated S3, so both loaders fetch and parse through one path.
-pub fn load_public_catalog_text(repo: &str) -> Result<Option<String>, RigError> {
-    let url = catalog_url(repo);
-    let client = catalog_client()?;
-    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(&client, &url))?;
-    Ok(body.filter(|raw| !raw.is_empty()))
-}
-
-/// Async [`load_catalog`] for callers already on a tokio worker (the runtime's
-/// HTTP handlers). Awaits the request instead of driving a second runtime.
-pub async fn load_catalog_async(repo: &str) -> Result<RepoCatalog, RigError> {
-    let client = catalog_client()?;
-    load_catalog_async_with(repo, &client).await
-}
-
-/// [`load_catalog_async`] on a caller-supplied client, so a refresh over several
-/// repositories reuses one TLS pool instead of building a client per repo.
-pub async fn load_catalog_async_with(
-    repo: &str,
-    client: &reqwest::Client,
-) -> Result<RepoCatalog, RigError> {
-    let url = catalog_url(repo);
-    let body: Option<String> = fetch_public_text(client, &url).await?;
-    match body.filter(|raw| !raw.is_empty()) {
-        Some(raw) => parse_catalog(repo, &raw),
-        None => Ok(empty_catalog(repo)),
-    }
-}
-
-/// One HTTPS client for a catalog read: a bounded redirect chain and a whole
-/// request deadline, the same policy the card fetcher uses.
-pub fn catalog_client() -> Result<reqwest::Client, RigError> {
-    crate::core::http::redirecting_client(Duration::from_secs(30))
 }
 
 /// Agent entries of a catalog, in catalog order. Layers are never listed: the
@@ -140,141 +108,82 @@ pub fn agent_entries(catalog: &RepoCatalog) -> Vec<RepoCatalogEntry> {
         .collect()
 }
 
-struct CacheEntry {
-    fetched_at: Instant,
-    agents: Vec<RepoCatalogEntry>,
+/// What is known of one repository.
+#[derive(Default)]
+struct Known {
+    /// The last list it sent. A failed fetch keeps it.
+    agents: Option<Vec<RepoCatalogEntry>>,
+    /// The start of the last fetch, successful or not.
+    asked: Option<Instant>,
+    fetching: bool,
 }
 
-/// Short-TTL in-memory cache over [`load_catalog`], keyed by repository URL.
-/// A failed fetch caches an empty agent list with its timestamp, so a dead
-/// repository costs one attempt per window instead of one per request.
+/// The agents each repository publishes, by repository URL. A page shows the
+/// last list a repository sent, and one fetch per [`TTL`], shared by all pages,
+/// refreshes it behind them.
+#[derive(Default)]
 pub struct CatalogCache {
-    entries: Mutex<HashMap<String, CacheEntry>>,
-    ttl: Duration,
-}
-
-impl Default for CatalogCache {
-    fn default() -> Self {
-        Self::new(DEFAULT_TTL)
-    }
+    repos: Mutex<HashMap<String, watch::Sender<Known>>>,
 }
 
 impl CatalogCache {
-    pub fn new(ttl: Duration) -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-            ttl,
-        }
-    }
-
-    pub fn ttl(&self) -> Duration {
-        self.ttl
-    }
-
-    /// The cached agent list for `repo` when the entry is still inside the TTL.
-    /// Never holds the lock past this call.
-    fn fresh_agents(&self, repo: &str, now: Instant) -> Option<Vec<RepoCatalogEntry>> {
-        let entries = self.entries.lock().expect("catalog cache");
-        entries.get(repo).and_then(|entry| {
-            (now.saturating_duration_since(entry.fetched_at) < self.ttl)
-                .then(|| entry.agents.clone())
-        })
-    }
-
-    /// Record a repo's agents (an empty list for a failure) at `now`.
-    fn store_agents(&self, repo: &str, now: Instant, agents: &[RepoCatalogEntry]) {
-        self.entries.lock().expect("catalog cache").insert(
-            repo.to_string(),
-            CacheEntry {
-                fetched_at: now,
-                agents: agents.to_vec(),
-            },
-        );
-    }
-
-    /// Agents from every repository, reusing entries younger than the TTL.
-    /// `now` is the caller's clock, so a test advances the window without
-    /// sleeping. A repo that fails to fetch contributes an empty list (and one
-    /// `on_error` line per window); the returned list is never partial-failing.
-    ///
-    /// Sync entry point: it drives the fetch with `block_on`, so an async caller
-    /// (the runtime's HTTP handlers) must use [`Self::refresh_at_async`], which
-    /// would otherwise panic with "Cannot start a runtime from within a runtime".
-    pub fn refresh_at(
-        &self,
-        repos: &[String],
-        now: Instant,
-        on_error: impl FnMut(&str, &RigError),
-    ) -> Vec<RepoCatalogEntry> {
-        crate::core::async_rt::block_on(self.refresh_at_async(repos, now, on_error))
-    }
-
-    /// Async [`Self::refresh_at`]: awaits each fetch instead of driving a second
-    /// runtime. Used by axum handlers, which already run on a tokio worker.
-    ///
-    /// One implementation for both entry points: the sync one blocks on this.
-    /// The two used to carry a copy each, so the TTL window, the shared client,
-    /// and the failure fan-out could drift apart while both test suites passed.
-    pub async fn refresh_at_async(
-        &self,
-        repos: &[String],
-        now: Instant,
-        mut on_error: impl FnMut(&str, &RigError),
-    ) -> Vec<RepoCatalogEntry> {
-        // Resolve the fresh entries first, then build one client only if some
-        // repo actually needs a fetch. A warm page costs no client at all.
-        let mut out = Vec::new();
-        let mut stale: Vec<&String> = Vec::new();
-        for repo in repos {
-            match self.fresh_agents(repo, now) {
-                Some(agents) => out.extend(agents),
-                None => stale.push(repo),
-            }
-        }
-        if stale.is_empty() {
-            return out;
-        }
-        // One client for every repo that needs a fetch.
-        let client = match catalog_client() {
-            Ok(client) => client,
-            Err(err) => {
-                for repo in stale {
-                    on_error(repo, &err);
-                    self.store_agents(repo, now, &[]);
-                }
-                return out;
-            }
-        };
-        for repo in stale {
-            let agents = match load_catalog_async_with(repo, &client).await {
-                Ok(catalog) => agent_entries(&catalog),
-                Err(err) => {
-                    on_error(repo, &err);
-                    Vec::new()
-                }
-            };
-            self.store_agents(repo, now, &agents);
-            out.extend(agents);
-        }
-        out
-    }
-
-    /// [`Self::refresh_at`] on the wall clock.
-    pub fn refresh(
-        &self,
-        repos: &[String],
-        on_error: impl FnMut(&str, &RigError),
-    ) -> Vec<RepoCatalogEntry> {
-        self.refresh_at(repos, Instant::now(), on_error)
-    }
-
-    /// [`Self::refresh_at_async`] on the wall clock.
+    /// Agents from every repository, in the order of `repos`. Waits only for a
+    /// repository that has sent no list yet, and only until
+    /// [`FIRST_LIST_WAIT`] after its fetch started; without a list by then it
+    /// adds no agents. `on_error` hears of each failed fetch.
     pub async fn refresh_async(
         &self,
         repos: &[String],
-        on_error: impl FnMut(&str, &RigError),
+        on_error: impl Fn(&str, &RigError) + Clone + Send + 'static,
     ) -> Vec<RepoCatalogEntry> {
-        self.refresh_at_async(repos, Instant::now(), on_error).await
+        // All fetches start before the first wait.
+        let known: Vec<_> = repos
+            .iter()
+            .map(|repo| self.fetch_when_due(repo, on_error.clone()))
+            .collect();
+        let mut agents = Vec::new();
+        for (mut known, asked) in known {
+            let settled = known.wait_for(|known| known.agents.is_some() || !known.fetching);
+            let _ = tokio::time::timeout_at(asked + FIRST_LIST_WAIT, settled).await;
+            agents.extend(known.borrow().agents.iter().flatten().cloned());
+        }
+        agents
+    }
+
+    /// What is known of `repo`, and when it was last asked: now, when that was
+    /// [`TTL`] ago. The fetch is a task of its own, so a visitor that leaves
+    /// does not stop it.
+    fn fetch_when_due(
+        &self,
+        repo: &str,
+        on_error: impl Fn(&str, &RigError) + Send + 'static,
+    ) -> (watch::Receiver<Known>, Instant) {
+        let mut repos = self.repos.lock().expect("catalog cache");
+        let known = repos.entry(repo.to_string()).or_default();
+        let last = known.borrow().asked;
+        if let Some(asked) = last.filter(|asked| asked.elapsed() < TTL) {
+            return (known.subscribe(), asked);
+        }
+        let now = Instant::now();
+        known.send_modify(|known| {
+            known.asked = Some(now);
+            known.fetching = true;
+        });
+        let (known, repo) = (known.clone(), repo.to_string());
+        let receiver = known.subscribe();
+        tokio::spawn(async move {
+            let fetched = load_catalog(&repo).await;
+            if let Err(err) = &fetched {
+                on_error(&repo, err);
+            }
+            known.send_modify(|known| {
+                known.fetching = false;
+                if let Ok(catalog) = fetched {
+                    known.agents = Some(agent_entries(&catalog));
+                }
+            });
+        });
+        (receiver, now)
     }
 }
 
@@ -284,7 +193,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
 
     fn catalog_json(agents: &[(&str, &str)]) -> String {
         let entries: Vec<String> = agents
@@ -301,19 +210,27 @@ mod tests {
         )
     }
 
-    /// One HTTP server on a std thread answering every request with `body` and
-    /// `status`, counting what it served. Returns its base URL and the counter.
-    fn stub_server(status: &'static str, body: String) -> (String, Arc<AtomicUsize>) {
+    /// A repository that counts its requests and answers each with the next
+    /// `(status, body)` it is sent, however long that takes.
+    fn repository() -> (
+        String,
+        Arc<AtomicUsize>,
+        mpsc::Sender<(&'static str, String)>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
         let port = listener.local_addr().expect("stub address").port();
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
+        let (answer, answers) = mpsc::channel::<(&'static str, String)>();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut socket) = stream else { return };
                 let mut request = [0u8; 4096];
                 let _ = socket.read(&mut request);
                 counter.fetch_add(1, Ordering::SeqCst);
+                let Ok((status, body)) = answers.recv() else {
+                    return;
+                };
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -322,7 +239,13 @@ mod tests {
                 let _ = socket.flush();
             }
         });
-        (format!("http://127.0.0.1:{port}"), hits)
+        (format!("http://127.0.0.1:{port}"), hits, answer)
+    }
+
+    fn answering(status: &'static str, body: String) -> String {
+        let (url, _hits, answer) = repository();
+        answer.send((status, body)).unwrap();
+        url
     }
 
     #[test]
@@ -347,18 +270,18 @@ mod tests {
         assert!(empty.agents.is_empty());
     }
 
-    #[test]
-    fn a_404_is_an_empty_catalog_not_an_error() {
-        let (url, _hits) = stub_server("404 Not Found", "nope".to_string());
-        let catalog = load_catalog(&url).unwrap();
+    #[tokio::test]
+    async fn a_404_is_an_empty_catalog_not_an_error() {
+        let url = answering("404 Not Found", "nope".to_string());
+        let catalog = load_catalog(&url).await.unwrap();
         assert!(catalog.agents.is_empty());
         assert!(agent_entries(&catalog).is_empty());
     }
 
-    #[test]
-    fn entries_are_parsed_from_a_repository() {
-        let (url, _hits) = stub_server("200 OK", catalog_json(&[("deepwriter", "latest")]));
-        let catalog = load_catalog(&url).unwrap();
+    #[tokio::test]
+    async fn entries_are_parsed_from_a_repository() {
+        let url = answering("200 OK", catalog_json(&[("deepwriter", "latest")]));
+        let catalog = load_catalog(&url).await.unwrap();
         let agents = agent_entries(&catalog);
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "deepwriter");
@@ -368,226 +291,137 @@ mod tests {
         );
     }
 
-    #[test]
-    fn layer_entries_never_become_agent_rows() {
+    #[tokio::test]
+    async fn layer_entries_never_become_agent_rows() {
         let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"a","latest":"latest","image":"i"}],"layers":[{"kind":"layer","name":"base","latest":"latest","image":"l"}]}"#;
-        let (url, _hits) = stub_server("200 OK", body.to_string());
-        let catalog = load_catalog(&url).unwrap();
+        let url = answering("200 OK", body.to_string());
+        let catalog = load_catalog(&url).await.unwrap();
         let agents = agent_entries(&catalog);
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "a");
     }
 
-    #[test]
-    fn one_fetch_per_ttl_window_and_a_refetch_after_it() {
-        let (url, hits) = stub_server("200 OK", catalog_json(&[("a", "latest")]));
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let start = Instant::now();
-        for offset in [0u64, 10, 120] {
-            let agents = cache.refresh_at(
-                &repos,
-                start + Duration::from_secs(offset),
-                |_: &str, _: &RigError| {},
-            );
-            assert_eq!(agents.len(), 1);
-        }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "one fetch inside the window"
-        );
-        let agents = cache.refresh_at(
-            &repos,
-            start + Duration::from_secs(301),
-            |_: &str, _: &RigError| {},
-        );
-        assert_eq!(agents.len(), 1);
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "refetch past the TTL");
+    /// The names a page would list.
+    async fn names(cache: &CatalogCache, repos: &[String]) -> Vec<String> {
+        let agents = cache.refresh_async(repos, |_, _| {}).await;
+        agents.into_iter().map(|agent| agent.name).collect()
     }
 
-    #[test]
-    fn a_failing_repo_logs_once_per_window_and_yields_no_rows() {
-        let (url, hits) = stub_server("500 Internal Server Error", "boom".to_string());
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let start = Instant::now();
-        let mut lines: Vec<String> = Vec::new();
-        for offset in [0u64, 30, 90] {
-            let agents =
-                cache.refresh_at(&repos, start + Duration::from_secs(offset), |repo, err| {
-                    lines.push(format!("{repo}: {}", err.message));
-                });
-            assert!(agents.is_empty(), "a dead repo contributes no rows");
-        }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "one attempt inside the window"
-        );
-        assert_eq!(lines.len(), 1, "one log line inside the window");
-        assert!(lines[0].contains("500"));
-        let _ = cache.refresh_at(
-            &repos,
-            start + Duration::from_secs(301),
-            |_: &str, _: &RigError| {},
-        );
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    /// The window ends. The clock runs on afterwards: a paused one would jump
+    /// over the waits for a real socket.
+    async fn next_window() {
+        tokio::time::pause();
+        tokio::time::advance(TTL).await;
+        tokio::time::resume();
     }
 
-    // --- the async path the runtime handlers use ---
-    //
-    // `#[tokio::test]` runs these on a tokio worker, which is the whole point:
-    // if the async refresh ever reached for `block_on`, tokio would panic with
-    // "Cannot start a runtime from within a runtime" and these fail rather than
-    // the production homepage.
+    async fn until(what: impl Fn() -> bool) {
+        let done = async {
+            while !what() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let done = tokio::time::timeout(Duration::from_secs(20), done).await;
+        done.expect("it happens");
+    }
 
-    #[tokio::test]
-    async fn the_async_load_parses_a_repository() {
-        let (url, _hits) = stub_server("200 OK", catalog_json(&[("operator", "latest")]));
-        let catalog = load_catalog_async(&url).await.unwrap();
-        let agents = agent_entries(&catalog);
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].name, "operator");
+    fn fetching(cache: &CatalogCache, repo: &str) -> bool {
+        cache.repos.lock().unwrap()[repo].borrow().fetching
     }
 
     #[tokio::test]
-    async fn the_async_load_treats_a_404_as_empty() {
-        let (url, _hits) = stub_server("404 Not Found", "nope".to_string());
-        let catalog = load_catalog_async(&url).await.unwrap();
-        assert!(catalog.agents.is_empty());
+    async fn pages_share_one_fetch_that_outlives_a_visitor() {
+        let (url, hits, answer) = repository();
+        let cache = CatalogCache::default();
+        let repos = [url];
+        let left = tokio::time::timeout(Duration::ZERO, names(&cache, &repos)).await;
+        assert!(left.is_err(), "it waits for the first list");
+        let (first, second, ()) =
+            tokio::join!(names(&cache, &repos), names(&cache, &repos), async {
+                until(|| hits.load(Ordering::SeqCst) == 1).await;
+                answer
+                    .send(("200 OK", catalog_json(&[("a", "1")])))
+                    .unwrap();
+            });
+        assert_eq!([first, second], [["a"], ["a"]]);
+        assert_eq!(names(&cache, &repos).await, ["a"]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn the_async_refresh_honours_the_ttl_like_the_sync_one() {
-        let (url, hits) = stub_server("200 OK", catalog_json(&[("a", "latest")]));
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let start = Instant::now();
-        for offset in [0u64, 10, 120] {
-            let agents = cache
-                .refresh_at_async(
-                    &repos,
-                    start + Duration::from_secs(offset),
-                    |_: &str, _: &RigError| {},
-                )
-                .await;
-            assert_eq!(agents.len(), 1);
-        }
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "one request inside the window"
-        );
-        let agents = cache
-            .refresh_at_async(
-                &repos,
-                start + Duration::from_secs(301),
-                |_: &str, _: &RigError| {},
-            )
-            .await;
-        assert_eq!(agents.len(), 1);
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "refetch past the TTL");
-    }
-
-    #[tokio::test]
-    async fn the_async_refresh_reports_a_failure_without_failing_the_page() {
-        let (url, hits) = stub_server("500 Internal Server Error", "boom".to_string());
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let mut lines: Vec<String> = Vec::new();
-        let agents = cache
-            .refresh_at_async(&repos, Instant::now(), |repo, err| {
-                lines.push(format!("{repo}: {}", err.message));
+    async fn the_known_list_is_shown_while_and_after_a_fetch_fails() {
+        let (url, hits, answer) = repository();
+        let cache = CatalogCache::default();
+        let repos = [url];
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let page = || {
+            let errors = errors.clone();
+            cache.refresh_async(&repos, move |repo, err| {
+                let line = format!("{repo}: {}", err.message);
+                errors.lock().unwrap().push(line);
             })
-            .await;
-        assert!(agents.is_empty(), "a dead repo contributes no rows");
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("500"));
-        // The failure is cached, so a second load inside the window does not retry.
-        let _ = cache
-            .refresh_at_async(&repos, Instant::now(), |_: &str, _: &RigError| {})
-            .await;
+        };
+        answer
+            .send(("200 OK", catalog_json(&[("a", "1")])))
+            .unwrap();
+        assert_eq!(page().await[0].name, "a");
+
+        next_window().await;
+        let unanswered = tokio::time::timeout(FIRST_LIST_WAIT / 2, page()).await;
+        assert_eq!(unanswered.expect("no wait")[0].name, "a");
+        answer.send(("500 Oh no", "boom".to_string())).unwrap();
+        until(|| !fetching(&cache, &repos[0])).await;
+        for _ in 0..2 {
+            assert_eq!(page().await[0].name, "a");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "one try in this window");
+        let lines = errors.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with(&repos[0]) && lines[0].contains("500"));
+
+        next_window().await;
+        answer
+            .send(("200 OK", catalog_json(&[("b", "1")])))
+            .unwrap();
+        page().await;
+        until(|| !fetching(&cache, &repos[0])).await;
+        assert_eq!(page().await[0].name, "b");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_first_fetch_that_fails_holds_nobody_up() {
+        let (url, hits, answer) = repository();
+        let cache = CatalogCache::default();
+        let repos = [url];
+        answer.send(("500 Oh no", "boom".to_string())).unwrap();
+        let started = Instant::now();
+        for _ in 0..2 {
+            assert!(names(&cache, &repos).await.is_empty());
+        }
+        assert!(started.elapsed() < FIRST_LIST_WAIT);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn the_async_refresh_fetches_every_repo_exactly_once_per_window() {
-        let (first, first_hits) = stub_server("200 OK", catalog_json(&[("alpha", "latest")]));
-        let (second, second_hits) = stub_server("200 OK", catalog_json(&[("beta", "latest")]));
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![first, second];
-        let start = Instant::now();
+    async fn repositories_that_never_answer_hold_a_page_up_once_for_two_seconds() {
+        let healthy = answering("200 OK", catalog_json(&[("a", "1")]));
+        let (hanging, _, _open) = repository();
+        let (another, _, _open) = repository();
+        let cache = CatalogCache::default();
+        let repos = [hanging, another, healthy];
+        assert_eq!(names(&cache, &repos[2..]).await, ["a"]);
 
-        let agents = cache
-            .refresh_at_async(&repos, start, |_: &str, _: &RigError| {})
-            .await;
-        let mut names: Vec<&str> = agents.iter().map(|entry| entry.name.as_str()).collect();
-        names.sort();
-        assert_eq!(names, vec!["alpha", "beta"]);
-
-        // A second load inside the window is served entirely from the cache.
-        let warm = cache
-            .refresh_at_async(
-                &repos,
-                start + Duration::from_secs(60),
-                |_: &str, _: &RigError| {},
-            )
-            .await;
-        assert_eq!(warm.len(), 2);
-        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
-
-        // Past the TTL both are refetched.
-        let _ = cache
-            .refresh_at_async(
-                &repos,
-                start + Duration::from_secs(301),
-                |_: &str, _: &RigError| {},
-            )
-            .await;
-        assert_eq!(first_hits.load(Ordering::SeqCst), 2);
-        assert_eq!(second_hits.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn a_warm_async_refresh_returns_rows_without_touching_the_network() {
-        let (url, hits) = stub_server("200 OK", catalog_json(&[("alpha", "latest")]));
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![url];
-        let start = Instant::now();
-        let _ = cache
-            .refresh_at_async(&repos, start, |_: &str, _: &RigError| {})
-            .await;
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        // No client is built for a fully warm cache, so nothing can be requested.
-        let warm = cache
-            .refresh_at_async(
-                &repos,
-                start + Duration::from_secs(10),
-                |_: &str, _: &RigError| {},
-            )
-            .await;
-        assert_eq!(warm.len(), 1);
-        assert_eq!(warm[0].name, "alpha");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn the_sync_refresh_fetches_every_repo_exactly_once_per_window() {
-        let (first, first_hits) = stub_server("200 OK", catalog_json(&[("alpha", "latest")]));
-        let (second, second_hits) = stub_server("200 OK", catalog_json(&[("beta", "latest")]));
-        let cache = CatalogCache::new(Duration::from_secs(300));
-        let repos = vec![first, second];
-        let start = Instant::now();
-        let agents = cache.refresh_at(&repos, start, |_: &str, _: &RigError| {});
-        assert_eq!(agents.len(), 2);
-        let _ = cache.refresh_at(
-            &repos,
-            start + Duration::from_secs(60),
-            |_: &str, _: &RigError| {},
-        );
-        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+        // Paused, the clock jumps to the end of the wait.
+        tokio::time::pause();
+        let started = Instant::now();
+        assert_eq!(names(&cache, &repos).await, ["a"]);
+        let waited = started.elapsed();
+        assert!(waited >= FIRST_LIST_WAIT, "{waited:?}");
+        assert!(waited < FIRST_LIST_WAIT * 11 / 10, "{waited:?}");
+        assert!(fetching(&cache, &repos[0]), "the fetch goes on");
+        let started = Instant::now();
+        assert_eq!(names(&cache, &repos).await, ["a"]);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 }

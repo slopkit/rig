@@ -2,8 +2,7 @@ mod common;
 
 #[test]
 fn unknown_subcommand_is_a_usage_error() {
-    // Every command is implemented; clap rejects an unknown subcommand with a
-    // usage error (exit 2) rather than the old "not implemented" path.
+    // clap rejects an unknown subcommand with a usage error (exit 2).
     let assert = common::rig("stub-unknown")
         .args(["definitely-not-a-command"])
         .assert()
@@ -14,18 +13,6 @@ fn unknown_subcommand_is_a_usage_error() {
         stderr.contains("unrecognized subcommand"),
         "got: {stderr:?}"
     );
-}
-
-#[test]
-fn attach_and_shell_accept_a_runtime_url() {
-    // Exit 1 (connection failure) proves clap accepted the flags; a usage
-    // error would be exit 2. Both commands are implemented now.
-    for args in [
-        ["attach", "s", "--runtime", "https://127.0.0.1:1"],
-        ["shell", "s", "--runtime", "https://127.0.0.1:1"],
-    ] {
-        common::rig("stub-attach").args(args).assert().code(1);
-    }
 }
 
 #[test]

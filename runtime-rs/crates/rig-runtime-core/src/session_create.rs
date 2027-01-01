@@ -11,7 +11,7 @@ use rig_core::core::time::now_rfc3339_millis;
 use crate::log::runtime_log;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
 use crate::session_lifecycle::read_lifecycle;
-use crate::session_names::allocate_session_name;
+use crate::session_names::{allocate_from_base, image_name_base};
 use crate::sessions::SessionRegistry;
 
 /// How long the runtime waits for a harness to switch its model.
@@ -20,7 +20,42 @@ const HARNESS_MODEL_TIMEOUT_MS: u64 = 30_000;
 impl SessionRegistry {
     /// Begin a create: assign id/name, persist a `creating` record, and return
     /// it. The caller runs [`Self::run_create`] in the background.
+    ///
+    /// Refuses a name that only a home login gives ([`Self::begin_home`]).
     pub fn begin_create(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
+        if let Some(name) = spec
+            .name
+            .as_ref()
+            .filter(|name| self.homes().reserves(name))
+        {
+            return Err(RigError::new(format!(
+                "session name '{name}' is reserved for a personal home"
+            )));
+        }
+        self.begin(spec)
+    }
+
+    /// [`Self::begin_create`] for the personal home of the token that logged in
+    /// with a home login. The caller has computed its name from that token.
+    pub fn begin_home(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
+        self.begin(spec)
+    }
+
+    /// `base` or the first free name after it. Not the name of a home: `base`
+    /// comes from an agent's name, which anyone chooses.
+    pub(crate) fn free_name(
+        &self,
+        base: &str,
+        mut taken: std::collections::HashSet<String>,
+    ) -> Result<String, RigError> {
+        if self.homes().reserves(base) {
+            taken.insert(base.to_string());
+        }
+        allocate_from_base(base, &taken)
+            .ok_or_else(|| RigError::new(format!("could not allocate a session name for '{base}'")))
+    }
+
+    fn begin(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
         if !self.backends.contains_key(spec.backend.as_str()) {
             return Err(RigError::new(format!("unknown backend '{}'", spec.backend)));
         }
@@ -34,7 +69,7 @@ impl SessionRegistry {
                 }
                 name
             }
-            None => allocate_session_name(&spec.agent, &taken).map_err(RigError::new)?,
+            None => self.free_name(&image_name_base(&spec.agent).map_err(RigError::new)?, taken)?,
         };
         spec.name = Some(name.clone());
         let mut record = SessionRecord::new(
@@ -78,10 +113,11 @@ impl SessionRegistry {
         );
         record.status = SessionStatus::Unbound;
         record.workdir = workdir;
-        record.acp = Some(crate::session::AcpBinding {
+        record.acp = Some(rig_core::session_wire::AcpBinding {
             selectable: true,
             inner_model: None,
             guest_workdir,
+            created_by: None,
         });
         self.db.upsert(&record)?;
         Ok(record)
@@ -93,6 +129,7 @@ impl SessionRegistry {
     /// The first update of a turn is the user's prompt, written to the
     /// transcript as the turn starts, so a stored update is the mark.
     pub fn has_run_a_turn(&self, id: &str) -> bool {
+        self.bridge.flush(id);
         self.bridge.active_turn(id).is_some() || self.db.has_session_updates(id).unwrap_or(true)
     }
 
@@ -149,7 +186,7 @@ impl SessionRegistry {
         if let Some(own) = &record.name {
             taken.remove(own);
         }
-        let name = allocate_session_name(agent, &taken).map_err(RigError::new)?;
+        let name = self.free_name(&image_name_base(agent).map_err(RigError::new)?, taken)?;
         acp.inner_model = inner_model;
         acp.guest_workdir = guest_workdir.clone();
         record.agent = agent.to_string();
@@ -279,6 +316,13 @@ impl SessionRegistry {
 
     /// [`Self::run_create`] for a caller that holds the session's create lock.
     async fn run_create_locked(&self, spec: SessionSpec) -> SessionRecord {
+        // Its token may have been revoked before the create got the lock: a
+        // session that was retired stays so.
+        if let Ok(Some(stored)) = self.db.get(&spec.id) {
+            if stored.status != SessionStatus::Creating {
+                return stored;
+            }
+        }
         // The roots the backend holds while it creates (`gc::hold_roots`) are
         // released once the record that names them is written, or the create
         // failed: on every return below.
@@ -295,9 +339,6 @@ impl SessionRegistry {
                     record.lifecycle = Some(lc);
                 }
                 record.last_active_at = Some(now_rfc3339_millis());
-                // The backend builds the record from the spec; the ACP model
-                // selection lives only on the stored row, and may have changed
-                // while the create ran.
                 // Who created the session is the spec's, whatever the
                 // backend copied.
                 record.creator_token = spec.creator_token.clone();
@@ -305,22 +346,16 @@ impl SessionRegistry {
                 if record.token_jti.is_none() {
                     record.set_bag(spec.bag.as_ref());
                 }
-                if let Ok(Some(stored)) = self.db.get(&record.id) {
-                    record.acp = stored.acp;
-                    record.handed_to = stored.handed_to;
-                    // A request carrying the token may have resealed the bag
-                    // while the create ran.
-                    if stored.token_jti.is_some() && stored.token_jti == record.token_jti {
-                        record.bag = stored.bag;
-                    }
-                }
                 // Write under the runtime lock, which a tombstoning DELETE
-                // holds from its stop to its tombstone: the write lands either
-                // before (and that stop sees what the create started) or
+                // holds from its stop to its tombstone, and a token that takes
+                // the session over: the write lands either before (and that stop sees what the create started) or
                 // after (and is refused).
                 let written = {
                     let runtime = self.runtime_lock(&record.id);
                     let _runtime = runtime.lock().await;
+                    if let Ok(Some(stored)) = self.db.get(&record.id) {
+                        record.keep_from(stored);
+                    }
                     let written = self.db.upsert(&record);
                     if matches!(written, Ok(false)) {
                         // Deleted while it was being created: stop what the
@@ -404,6 +439,7 @@ impl SessionRegistry {
 }
 
 pub(crate) fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
+    record.log_missing_secrets();
     Some(SessionSpec {
         id: record.id.clone(),
         name: record.name.clone(),
@@ -644,7 +680,7 @@ mod tests {
         let settled = registry.when_settled(&record.id, 5_000).await;
         assert_eq!(settled.agent, "deepwriter");
         assert_eq!(
-            tenants(&settled),
+            crate::session_secrets::tenants_of_session(&settled),
             ["trigger:slack-agent:slack:webhooks/slack"]
         );
     }

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::session_fs::SessionFs;
-use rig_core::session_wire::{SessionWork, WorkdirSpec};
+use rig_core::session_wire::{
+    AcpBinding, AppliedSandbox, PendingTurn, SessionLifecycle, SessionWork, WorkdirSpec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -73,87 +75,6 @@ impl SessionStatus {
     }
 }
 
-/// An in-flight work service turn the runtime replays idempotently after a
-/// restart. The idempotency key makes a re-delivery an exact replay, and the
-/// service derives the same submission id from it, so `read()` re-attaches to
-/// the original submission instead of dispatching a duplicate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingTurn {
-    /// Stable idempotency key for this turn; replayed verbatim on resume.
-    pub key: String,
-    /// The exact work replayed on resume (same prompt + context).
-    pub work: SessionWork,
-    /// Opaque receipt the work service streamed early, when seen.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<Value>,
-    /// The turn ran and its prompt is in the transcript, so a re-delivery
-    /// does not record it again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub started: bool,
-    /// The work service's `cursor` of the last update the transcript holds; a
-    /// re-delivery sends it as `after`. It is saved at most once a second
-    /// while the turn streams, and exactly when the turn breaks off, so after
-    /// a crash the transcript can repeat at most that last second.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<Value>,
-}
-
-/// Applied sandbox policy summary attached to a session.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppliedSandbox {
-    pub mode: String,
-    pub backend: String,
-    pub policy_path: Option<String>,
-    pub policy: Value,
-    pub gaps: Vec<String>,
-}
-
-/// Resolved lifecycle policy for one session, read from the agent
-/// `runtime.json` at create and frozen onto the record.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionLifecycle {
-    pub idle_timeout_ms: u64,
-    pub recycle_after_ms: u64,
-    /// Delete the session, with no tombstone, this long after its last turn
-    /// (`lifecycle.retentionMs`, [`crate::lifecycle::expires_at`]). `0`, and a
-    /// record written before the field, leave it to the runtime's settings.
-    #[serde(default, skip_serializing_if = "no_retention")]
-    pub retention_ms: u64,
-    #[serde(default)]
-    pub keep_paths: Vec<String>,
-    /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
-    /// home is the user's workspace, such as `t3-env`'s.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub persistent_home: bool,
-}
-
-fn no_retention(ms: &u64) -> bool {
-    *ms == 0
-}
-
-/// How an ACP client picks a session's agent: the `model` config option.
-///
-/// A session created over ACP without an agent offers the runner's agents as
-/// models, and each harness model as `<agent> · <model>`. The bound agent is
-/// [`SessionRecord::agent`]; this keeps what ACP needs besides it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AcpBinding {
-    /// Created without an agent, so the `model` option offers the whole
-    /// catalog. A session created with an agent offers only that agent.
-    pub selectable: bool,
-    /// The harness model picked with `<agent> · <model>`, forwarded to the
-    /// harness whenever its ACP service (re)starts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inner_model: Option<String>,
-    /// The client's `cwd`. An unbound session has no filesystem to keep it in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guest_workdir: Option<String>,
-}
-
 /// A session as returned by the API and persisted. Unknown fields round-trip
 /// through `extra`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -210,7 +131,7 @@ pub struct SessionRecord {
     /// ([`crate::session_origin::session_tenants`]). Not a secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_key: Option<String>,
-    /// A `t3-env` home session's home token: the JWT its exec and shell
+    /// A personal home's home token: the JWT its exec and shell
     /// entries get as `RIG_RUNTIME_TOKEN`. Like `env`, never serialized; the
     /// store keeps it sealed to the runner key (`homeTokenSealed`).
     #[serde(skip_serializing)]
@@ -221,6 +142,11 @@ pub struct SessionRecord {
     /// session itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_token_jti: Option<String>,
+    /// When a client was last connected to this personal home. Its declared
+    /// service runs for a while after that
+    /// ([`crate::homes::HomeService::stop_unused_after_ms`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_used_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -265,6 +191,47 @@ pub struct SessionRecord {
     pub acp: Option<AcpBinding>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+    /// What the store could not open of this session's env and token bag, one
+    /// text each. A start says so ([`Self::log_missing_secrets`]).
+    #[serde(skip)]
+    pub unopened: Vec<String>,
+}
+
+/// A session as [`crate::store::SessionStore::list_without_secrets`] reads it:
+/// its env, token bag and home token are still sealed. Not a [`SessionRecord`],
+/// so it cannot be written back, which would erase them:
+///
+/// ```compile_fail,E0308
+/// # use rig_runtime_core::store::SessionStore;
+/// fn write_back(store: &SessionStore) {
+///     let listed = store.list_without_secrets().unwrap();
+///     store.upsert(&listed[0]).unwrap();
+/// }
+/// ```
+///
+/// Read its other fields through `as_ref()`. To start, change or write the
+/// session, read it whole by its id first.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct ListedSession(pub(crate) SessionRecord);
+
+impl ListedSession {
+    /// [`SessionRecord::redacted_for_manager`].
+    pub fn redacted_for_manager(self) -> Self {
+        Self(self.0.redacted_for_manager())
+    }
+}
+
+impl AsRef<SessionRecord> for ListedSession {
+    fn as_ref(&self) -> &SessionRecord {
+        &self.0
+    }
+}
+
+impl AsRef<SessionRecord> for SessionRecord {
+    fn as_ref(&self) -> &SessionRecord {
+        self
+    }
 }
 
 impl SessionRecord {
@@ -295,6 +262,14 @@ impl SessionRecord {
         env
     }
 
+    /// Log what this session starts without. Whoever starts it calls this: the
+    /// store logs a value it cannot open only when it first meets it.
+    pub fn log_missing_secrets(&self) {
+        for what in &self.unopened {
+            crate::log::runtime_log(format!("session {} starts without {what}", self.id));
+        }
+    }
+
     pub fn set_bag(&mut self, bag: Option<&SessionBag>) {
         self.token_jti = bag.map(|bag| bag.jti.clone());
         self.bag = bag.map(|bag| bag.values.clone()).unwrap_or_default();
@@ -306,6 +281,25 @@ impl SessionRecord {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
         self.trigger_key = spec.trigger_key.clone();
+    }
+
+    /// Take from `stored`, the row a create replaces, what no backend knows and
+    /// what may have changed while the create ran: the ACP model selection, who
+    /// holds the turn, the tokens of a personal home that starts over, and the
+    /// token that owns the session with its bag: one that replaced it takes the
+    /// session over, a home under another name, and a request may have resealed
+    /// the bag.
+    pub fn keep_from(&mut self, stored: SessionRecord) {
+        self.acp = stored.acp;
+        self.handed_to = stored.handed_to;
+        self.home_token = stored.home_token;
+        self.home_token_jti = stored.home_token_jti;
+        self.home_used_at = stored.home_used_at;
+        if stored.token_jti.is_some() {
+            self.name = stored.name;
+            self.token_jti = stored.token_jti;
+            self.bag = stored.bag;
+        }
     }
 
     /// The record as a caller that only manages the session sees it
@@ -352,18 +346,18 @@ impl SessionRecord {
 /// `unbound`, an ACP session nobody picked an agent for) are hidden by default; `all` returns everything; `archived` returns everything
 /// but recycled; `recycled` returns only recycled. Unknown values behave like
 /// the default.
-pub fn filter_sessions_for_include(
-    sessions: Vec<SessionRecord>,
+pub fn filter_sessions_for_include<S: AsRef<SessionRecord>>(
+    sessions: Vec<S>,
     include: &str,
-) -> Vec<SessionRecord> {
+) -> Vec<S> {
     sessions
         .into_iter()
         .filter(|s| match include {
             "all" => true,
-            "archived" => s.status != SessionStatus::Recycled,
-            "recycled" => s.status == SessionStatus::Recycled,
+            "archived" => s.as_ref().status != SessionStatus::Recycled,
+            "recycled" => s.as_ref().status == SessionStatus::Recycled,
             _ => !matches!(
-                s.status,
+                s.as_ref().status,
                 SessionStatus::Archived | SessionStatus::Recycled | SessionStatus::Unbound
             ),
         })
@@ -371,7 +365,7 @@ pub fn filter_sessions_for_include(
 }
 
 /// Spec passed to a backend to create a session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionSpec {
     pub id: String,
     pub name: Option<String>,
@@ -432,6 +426,40 @@ pub struct HomeSeed {
 mod tests {
     use super::*;
 
+    /// The administrator's grants name a home by its token's id, so a home that
+    /// starts over on a new image must come back with the same token.
+    #[test]
+    fn a_create_keeps_the_tokens_of_the_home_it_replaces() {
+        let stored = SessionRecord {
+            name: Some("desk-new".into()),
+            token_jti: Some("j-owner".into()),
+            bag: BTreeMap::from([("KEY".to_string(), "resealed".to_string())]),
+            home_token: Some("secret".into()),
+            home_token_jti: Some("j-home".into()),
+            home_used_at: Some("2026-12-27T00:00:00.000Z".into()),
+            ..Default::default()
+        };
+        let mut created = SessionRecord {
+            token_jti: Some("j-owner".into()),
+            ..Default::default()
+        };
+        created.keep_from(stored.clone());
+        assert_eq!(created.home_token, stored.home_token);
+        assert_eq!(created.home_token_jti, stored.home_token_jti);
+        assert_eq!(created.home_used_at, stored.home_used_at);
+        assert_eq!(created.bag, stored.bag);
+        // Another token took the home over while it started.
+        let mut old = SessionRecord {
+            name: Some("desk-old".into()),
+            token_jti: Some("j-replaced".into()),
+            ..Default::default()
+        };
+        old.keep_from(stored.clone());
+        assert_eq!(old.name, stored.name);
+        assert_eq!(old.token_jti, stored.token_jti);
+        assert_eq!(old.bag, stored.bag);
+    }
+
     /// What a backend's create does before the session's first start, whose
     /// layer secrets resolve for the record's tenants.
     #[test]
@@ -480,10 +508,12 @@ mod tests {
                 work: SessionWork {
                     prompt: Some("hello".into()),
                     context: Some(serde_json::json!({"conversationId": "c1"})),
+                    author: None,
                 },
                 receipt: Some(serde_json::json!({"submissionId": "sub_ik_1"})),
                 started: true,
                 cursor: Some(serde_json::json!({"batch": 7, "index": 2})),
+                spent_usd: None,
             }),
             ..Default::default()
         };
@@ -575,6 +605,7 @@ mod tests {
                 selectable: true,
                 inner_model: Some("deepseek-v4".into()),
                 guest_workdir: Some("/home/dev/project".into()),
+                created_by: Some("admin".into()),
             }),
             ..Default::default()
         };

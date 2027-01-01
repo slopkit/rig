@@ -306,14 +306,8 @@ mod tests {
         fs::write(root.join("share").join(&long).join("f"), b"deep").unwrap();
 
         let mut want = Vec::new();
-        {
-            let mut s = |b: &[u8]| {
-                want.extend((b.len() as u64).to_le_bytes());
-                want.extend(b);
-                want.extend(std::iter::repeat_n(0u8, (8 - b.len() % 8) % 8));
-            };
-            s(b"nix-archive-1");
-        }
+        want.extend(13u64.to_le_bytes());
+        want.extend(b"nix-archive-1\0\0\0");
         dump(&root, &mut want);
         assert_eq!(nar_via_tar(&root), want);
     }

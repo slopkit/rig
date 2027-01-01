@@ -89,7 +89,6 @@ pub async fn webhook(
     let Some((provider, params)) = match_route(&route, &providers.providers) else {
         return (StatusCode::NOT_FOUND, "no route\n").into_response();
     };
-    let triggers = read_triggers(&home).map(|t| t.triggers).unwrap_or_default();
 
     // Who this request acts for: the caller's token, else the trigger itself
     // (`trigger:<agent>:<provider>:<route>`), never the operator, since the
@@ -127,14 +126,27 @@ pub async fn webhook(
     };
 
     let query = parse_query(raw_query.as_deref());
+    let lowered = lower_headers(&headers);
     let auth_ctx = AuthContext {
-        headers: lower_headers(&headers),
+        headers: lowered.clone(),
         query: query.clone(),
         body: body.clone(),
     };
     if !verify_provider_auth(provider, &secret, &auth_ctx) {
         return crate::reject::unauthorized();
     }
+    // Before the dedup record, so a retry is not taken for a duplicate.
+    let triggers = match read_triggers(&home) {
+        Ok(file) => file.map(|f| f.triggers).unwrap_or_default(),
+        Err(err) => {
+            tracing::warn!("webhook agent {agent}: cannot read its triggers.json: {err}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the agent's triggers cannot be read\n",
+            )
+                .into_response();
+        }
+    };
     // A host workdir from the query is the operator's to hand over.
     if query.iter().any(|(key, _)| key == "workdirHost") {
         let administrative = caller
@@ -156,7 +168,7 @@ pub async fn webhook(
     };
 
     let match_ctx = MatchContext {
-        headers: lower_headers(&headers),
+        headers: lowered.clone(),
         payload: payload.clone(),
     };
     let matched = match_kinds(provider, &match_ctx);
@@ -168,7 +180,7 @@ pub async fn webhook(
     // Dedup on the first matching kind.
     if let Some((_, kind)) = matched.first() {
         let dedup_ctx = DedupContext {
-            headers: lower_headers(&headers),
+            headers: lowered.clone(),
             payload: payload.clone(),
         };
         if let Some(key) = dedup_key(kind, &dedup_ctx) {
@@ -187,7 +199,7 @@ pub async fn webhook(
 
     let render_ctx = RenderContext {
         payload: payload.clone(),
-        headers: lower_headers(&headers),
+        headers: lowered.clone(),
         query: query.clone(),
         body: body.clone(),
     };
@@ -333,7 +345,7 @@ pub async fn webhook(
     };
 
     let stdin = json!({
-        "headers": lower_headers(&headers),
+        "headers": lowered,
         "query": query_object(&query),
         "payload": payload,
         "body": body,
@@ -388,6 +400,19 @@ pub async fn webhook(
             rig_core::analytics::event::AnalyticsErrorCategory::Internal,
         );
         return (StatusCode::CONFLICT, "session is not running\n").into_response();
+    }
+    if delivery.status == 500 {
+        rig_runtime_core::analytics::record_trigger(
+            &provider.id,
+            &trigger_kind,
+            rig_core::analytics::event::AnalyticsResult::Failure,
+            rig_core::analytics::event::AnalyticsErrorCategory::Internal,
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "a trigger's prompt cannot be read\n",
+        )
+            .into_response();
     }
     if delivery.status == 503 {
         // The runtime is draining for a restart. Answer retryably so the
@@ -656,6 +681,33 @@ mod tests {
             .header("X-Sig", format!("sha256={signature}"))
             .body(axum::body::Body::from(body.to_string()))
             .expect("request")
+    }
+
+    #[tokio::test]
+    async fn damaged_triggers_fail_the_request_and_a_retry_still_counts() {
+        use crate::test_support::{call_raw, tempdir, test_state};
+
+        let dir = tempdir().expect("temp dir");
+        let state = test_state(dir.path());
+        seed_signed_agent(dir.path());
+        let file = dir
+            .path()
+            .join("store/nix/store/signed-materialize/triggers.json");
+        let triggers = std::fs::read(&file).expect("triggers");
+        std::fs::write(&file, &triggers[1..]).expect("damage");
+        let now = chrono::Utc::now().timestamp();
+        let request = |secret| signed_request(secret, now, r#"{"id":"c1"}"#);
+
+        let (status, _) = call_raw(state.clone(), request("wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, text) = call_raw(state.clone(), request("s3cret")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{text}");
+
+        // The refused request was not recorded as seen.
+        std::fs::write(&file, &triggers).expect("repair");
+        let (status, text) = call_raw(state.clone(), request("s3cret")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        assert_eq!(state.registry.list().expect("list").len(), 1);
     }
 
     #[tokio::test]

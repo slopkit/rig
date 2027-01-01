@@ -30,10 +30,17 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 agent-client-protocol = "2"
 agent-client-protocol-http = { version = "2", features = ["server"] }
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "std"] }
 url = "2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
+rig-client = { path = "../rig-client", features = ["acp"] }
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

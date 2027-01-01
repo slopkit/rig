@@ -11,7 +11,7 @@ use crate::core::async_rt::block_on;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::BUILD_INFO;
-use crate::runtime::endpoint::{self, RuntimeEndpoint};
+use crate::runtime::endpoint;
 use crate::runtime::supervisor;
 use rig_core::session_wire::WorkdirSpec;
 
@@ -23,7 +23,7 @@ pub fn run(
     workdir: Option<WorkdirSpec>,
 ) -> i32 {
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -70,14 +70,6 @@ pub fn run(
     }
 }
 
-/// `--runtime` is a URL or a saved name, resolved like every other command's.
-fn resolve_endpoint(
-    paths: &Paths,
-    runtime: Option<&str>,
-) -> Result<RuntimeEndpoint, crate::core::error::RigError> {
-    endpoint::resolve_flag(paths, runtime)
-}
-
 /// `rig acp --ticket`: the step a `rig://acp?…` link performs. Redeem the ticket,
 /// save the runtime so later commands find it, and leave the editor configured.
 pub fn connect(
@@ -88,7 +80,7 @@ pub fn connect(
     editor: Option<&str>,
 ) -> i32 {
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -186,7 +178,7 @@ fn configure_editor(
             let home = std::env::var("HOME")
                 .map_err(|_| crate::core::error::RigError::new("HOME is not set"))?;
             let path = std::path::Path::new(&home).join(".config/zed/settings.json");
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let existing = crate::core::fs::read_text_or_empty(&path)?;
             let label = match agent {
                 Some(agent) => format!("rig {agent}"),
                 None => "rig".to_string(),
@@ -210,7 +202,9 @@ fn configure_editor(
             out.human(
                 "T3 Code: Settings → Providers → Add provider → Show more → Local ACP command",
             );
-            let args = crate::acp::editor::t3_args(runtime);
+            // One provider for the whole runner, whose model picker lists the
+            // runner's agents, so no `--agent`.
+            let args = crate::acp::editor::acp_args(None, runtime);
             for (label, value) in crate::acp::editor::t3_fields("rig", &args) {
                 out.human(&format!("  {label}: {value}"));
             }
@@ -227,17 +221,25 @@ fn configure_editor(
 ///
 /// Autobahn runs `ssh -T -o … -- <host> <command>` and speaks its own protocol
 /// over stdio. Everything before `--` is an option this transport does not need,
-/// the host is a label, and the command runs inside the session root over the
-/// runtime's exec channel. No SSH server exists on either side.
+/// the host is the label rig made up for the session (any other is refused), and
+/// the command runs inside the session root over the runtime's exec channel. No
+/// SSH server exists on either side.
 pub fn rsh(out: &Output, session: &str, runtime: Option<&str>, argv: &[String]) -> i32 {
-    let Some(command) = parse_ssh_argv(argv) else {
+    let Some((host, command)) = parse_ssh_argv(argv) else {
         out.error(&crate::core::error::RigError::new(
             "acp-rsh expects `<options> -- <host> <command>`",
         ));
         return 1;
     };
+    let expected = crate::sync::session_host(session);
+    if host != expected {
+        out.error(&crate::core::error::RigError::new(format!(
+            "acp-rsh serves only {expected}, not {host}"
+        )));
+        return 1;
+    }
     let paths = Paths::from_env();
-    let endpoint = match resolve_endpoint(&paths, runtime) {
+    let endpoint = match endpoint::resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
         Err(err) => {
             out.error(&err);
@@ -259,19 +261,20 @@ pub fn remote_argv(command: &str) -> Vec<String> {
     vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
 }
 
-/// The command Autobahn wants run: everything after the host, joined.
+/// The host and the command Autobahn wants run there: everything after the host,
+/// joined.
 ///
 /// The option prefix ends at `--`, which Autobahn always sends (it is what stops
 /// a hostile host from being read as `ProxyCommand`). Without it there is nothing
 /// to transport.
-pub fn parse_ssh_argv(argv: &[String]) -> Option<String> {
+pub fn parse_ssh_argv(argv: &[String]) -> Option<(&str, String)> {
     let separator = argv.iter().position(|arg| arg == "--")?;
     let rest = &argv[separator + 1..];
-    let (_host, command) = rest.split_first()?;
+    let (host, command) = rest.split_first()?;
     if command.is_empty() {
         return None;
     }
-    Some(command.join(" "))
+    Some((host, command.join(" ")))
 }
 
 /// `rig acp --workdir`: the editor's own path is already the host bind, so
@@ -337,14 +340,20 @@ mod tests {
         .iter()
         .map(|value| value.to_string())
         .collect();
-        assert_eq!(parse_ssh_argv(&argv).as_deref(), Some("sh -c 'uname -m'"));
+        assert_eq!(
+            parse_ssh_argv(&argv),
+            Some(("rig-session", "sh -c 'uname -m'".to_string()))
+        );
 
         // A command with no argument still runs.
         let argv: Vec<String> = ["--", "host", "/usr/bin/true"]
             .iter()
             .map(|value| value.to_string())
             .collect();
-        assert_eq!(parse_ssh_argv(&argv).as_deref(), Some("/usr/bin/true"));
+        assert_eq!(
+            parse_ssh_argv(&argv),
+            Some(("host", "/usr/bin/true".to_string()))
+        );
 
         // No separator, or no command: nothing to transport.
         let argv: Vec<String> = ["-T", "host", "cmd"]
@@ -365,11 +374,5 @@ mod tests {
             remote_argv("sh -c 'uname -m'"),
             vec!["/bin/sh", "-c", "sh -c 'uname -m'"]
         );
-    }
-
-    #[test]
-    fn a_url_runtime_wins_over_saved_names() {
-        let value = "https://rig-runtime.example";
-        assert!(value.contains("://"));
     }
 }

@@ -7,7 +7,12 @@ use axum::{
     middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
+    serve::{ListenerExt, TapIo},
     Json, Router,
+};
+use axum_server::{
+    accept::NoDelayAcceptor,
+    tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
 use rig_core::core::error::RigError;
 use rig_core::registry::pull::load_user_repositories;
@@ -22,7 +27,14 @@ use rig_runtime_core::{
 use serde_json::json;
 
 mod acp_transport;
+#[cfg(target_os = "linux")]
+mod allocator;
 mod auth;
+#[cfg(test)]
+mod client_tests;
+mod cut_stream;
+mod home_service;
+mod homes;
 mod minting;
 mod overlay;
 mod prompt_stream;
@@ -30,11 +42,11 @@ mod reject;
 mod runner;
 mod session_data;
 mod session_listeners;
+mod session_view;
 mod sessions;
 mod spool;
 mod ssh_server;
 mod store_push;
-mod t3_home;
 #[cfg(test)]
 mod test_support;
 mod token_routes;
@@ -72,20 +84,22 @@ pub(crate) struct AppState {
     pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
     /// The listener speaks plain HTTP (behind a proxy, or a test).
     pub(crate) plain: bool,
+    /// What the session list says each session uses, shared by its visitors.
+    pub(crate) session_uses: Arc<web::session_use::UseMeter>,
     /// `/v1/acp` over HTTP for non-administrative tokens: one router each.
     pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
 
 /// Tests run in the test harness, which is not the helper: point the sandbox
-/// at the `rig-runtime` binary cargo built beside it. Returns whether it
+/// at the `rig-runtime` binary cargo built in a directory above it: the profile's
+/// (`target/debug`), however deep cargo puts test binaries. Returns whether it
 /// exists (cargo builds it for `cargo test -p rig-runtime`).
 #[cfg(test)]
 pub(crate) fn use_built_sandbox_helper() -> bool {
-    let Some(bin) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.parent()?.join("rig-runtime")))
-        .filter(|bin| bin.is_file())
-    else {
+    let Some(bin) = std::env::current_exe().ok().and_then(|exe| {
+        let mut above = exe.ancestors().skip(1).map(|dir| dir.join("rig-runtime"));
+        above.find(|bin| bin.is_file())
+    }) else {
         return false;
     };
     rig_runtime_core::session_ns::enable_helper_at(bin.to_string_lossy().into_owned());
@@ -103,15 +117,15 @@ struct TokenUpkeepSets {
 /// The upkeep sets from the session list, or its error: a failed list must
 /// never read as "no sessions".
 fn token_upkeep_sets(
-    sessions: Result<Vec<rig_runtime_core::session::SessionRecord>, RigError>,
+    sessions: Result<Vec<impl AsRef<rig_runtime_core::session::SessionRecord>>, RigError>,
 ) -> Result<TokenUpkeepSets, RigError> {
     let mut sets = TokenUpkeepSets::default();
-    for session in sessions? {
+    for session in sessions?.iter().map(AsRef::as_ref) {
         if session.status.is_live() || matches!(session.status, SessionStatus::Archived) {
             sets.live.insert(session.id.clone());
         }
-        if let Some(jti) = session.token_jti {
-            sets.held.insert(jti);
+        if let Some(jti) = &session.token_jti {
+            sets.held.insert(jti.clone());
         }
     }
     Ok(sets)
@@ -121,6 +135,8 @@ fn main() {
     // `__rig-sandbox …`: this binary as the session sandbox helper. It must run
     // before any thread exists, so before the tokio runtime.
     rig_runtime_core::session_ns::helper_main();
+    #[cfg(target_os = "linux")]
+    allocator::return_freed_memory();
     rig_runtime_core::session_ns::enable_helper();
     let config = match RuntimeConfig::from_env() {
         Ok(config) => config,
@@ -176,6 +192,9 @@ async fn serve(config: RuntimeConfig) {
         Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
+    if let Err(err) = rig_runtime_core::store::SessionStore::checkpoint_beside(&config.data_dir) {
+        rig_runtime_core::log::runtime_log(err.message);
+    }
     registry.set_transcript_retention(std::time::Duration::from_millis(
         config.transcript_retention_ms,
     ));
@@ -185,6 +204,10 @@ async fn serve(config: RuntimeConfig) {
     registry.set_stopped_archive_after(std::time::Duration::from_millis(
         config.session_stopped_archive_after_ms,
     ));
+    match rig_runtime_core::homes::HomeLogins::from_env() {
+        Ok(homes) => registry.set_homes(homes),
+        Err(err) => exit_with(format!("{SERVICE}: {}", err.message)),
+    }
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -200,7 +223,7 @@ async fn serve(config: RuntimeConfig) {
 
     // Resume persisted sessions in the background, before serving.
     let recover = registry.clone();
-    tokio::spawn(async move { recover.recover().await });
+    let recovered = tokio::spawn(async move { recover.recover().await });
 
     let transcript_dist = rig_core::core::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
@@ -230,9 +253,12 @@ async fn serve(config: RuntimeConfig) {
         gc_permits: gc_permits.clone(),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: config.plain,
+        session_uses: Default::default(),
         acp_http: Default::default(),
     };
-    t3_home::set_runtime_url(config.plain, config.port);
+    homes::set_runtime_url(config.plain, config.port);
+    session_view::start(&state);
+    home_service::start(&state, recovered);
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;
@@ -260,7 +286,7 @@ async fn serve(config: RuntimeConfig) {
             // their chain (the first tick runs at start). Both need the
             // session list: when it cannot be read, an empty one would drop
             // every live session's tokens and chains, so skip this tick.
-            match token_upkeep_sets(reaper.list()) {
+            match token_upkeep_sets(reaper.list_without_secrets()) {
                 Ok(sets) => {
                     reaper_tokens.retain_sessions(|id| sets.live.contains(id));
                     if let Err(err) = reaper_tokens.prune_expired(&sets.held) {
@@ -279,7 +305,7 @@ async fn serve(config: RuntimeConfig) {
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ =
-                    tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await;
+                    tokio::task::spawn_blocking(move || registry.gc_tick(grace, retention)).await;
             });
         }
     });
@@ -319,7 +345,7 @@ async fn serve(config: RuntimeConfig) {
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
                 let state = shutdown_state.clone();
-                axum::serve(listener, app)
+                axum::serve(no_delay(listener), app)
                     .with_graceful_shutdown(async move {
                         wait_for_signal().await;
                         tracing::info!("shutdown signal received; draining sessions");
@@ -393,6 +419,23 @@ async fn wait_for_signal() {
     }
 }
 
+/// `listener` with `TCP_NODELAY` on every connection it accepts. Without it a
+/// small frame sent right after another waits until the client acknowledged the
+/// first: a network round trip, plus up to 40 ms when the client puts that off.
+pub(crate) fn no_delay(
+    listener: tokio::net::TcpListener,
+) -> TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
+    listener.tap_io(|stream| {
+        // It fails only on a connection the client already reset.
+        let _ = stream.set_nodelay(true);
+    })
+}
+
+/// TLS on connections with `TCP_NODELAY`, for the same reason as [`no_delay`].
+fn tls_acceptor(tls: RustlsConfig) -> RustlsAcceptor<NoDelayAcceptor> {
+    RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new())
+}
+
 async fn serve_tls(
     addr: SocketAddr,
     cert: Option<&std::path::Path>,
@@ -405,7 +448,7 @@ async fn serve_tls(
         (Some(cert), Some(key)) => (cert, key),
         _ => return Err("TLS requires RIG_TLS_CERT and RIG_TLS_KEY".to_string()),
     };
-    let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+    let tls = RustlsConfig::from_pem_file(cert, key)
         .await
         .map_err(|e| format!("cannot load TLS cert/key: {e}"))?;
     let handle = axum_server::Handle::new();
@@ -416,7 +459,8 @@ async fn serve_tls(
         state.registry.shutdown(budget).await;
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
     });
-    axum_server::bind_rustls(addr, tls)
+    axum_server::bind(addr)
+        .acceptor(tls_acceptor(tls))
         .handle(handle)
         .serve(app.into_make_service())
         .await
@@ -478,7 +522,8 @@ fn open_tokens(
         TokenStore::DEFAULT_SESSION_TTL_MS,
         &runner_dir.join("tokens.json"),
     )?
-    .with_jwt(bags))
+    .with_jwt(bags)
+    .with_admin_home_tenants(rig_runtime_core::tokens::admin_home_tenants()?))
 }
 
 fn exit_with(message: String) -> ! {
@@ -496,6 +541,8 @@ fn router(state: AppState) -> Router {
         // `/v1/tokens`: administrative, or a JWT acting on itself and its
         // descendants; checked in the handlers.
         .merge(token_routes::routes())
+        // A home's own token; checked in the handler.
+        .merge(homes::routes())
         .merge(
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
@@ -550,6 +597,42 @@ async fn healthz() -> impl IntoResponse {
 }
 
 #[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use axum::serve::Listener;
+    use axum_server::accept::Accept;
+
+    #[tokio::test]
+    async fn an_accepted_connection_does_not_hold_back_small_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = Listener::accept(&mut no_delay(listener)).await;
+        assert!(accepted.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_tls_connection_does_not_hold_back_small_frames() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // A second descriptor of the accepted socket: the acceptor keeps the first.
+        let accepted = listener.accept().await.unwrap().0.into_std().unwrap();
+        let socket = accepted.try_clone().unwrap();
+        // The option is set before the handshake, so no certificate is needed.
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        let acceptor = tls_acceptor(RustlsConfig::from_config(Arc::new(tls)));
+        let _handshake = acceptor.accept(tokio::net::TcpStream::from_std(accepted).unwrap(), ());
+        assert!(socket.nodelay().unwrap());
+    }
+}
+
+#[cfg(test)]
 mod token_upkeep_tests {
     use super::*;
     use rig_runtime_core::session::SessionRecord;
@@ -567,7 +650,8 @@ mod token_upkeep_tests {
     fn a_failed_session_list_skips_the_token_upkeep() {
         // An empty set here would revoke every session's tokens and prune
         // the chains they need.
-        assert!(token_upkeep_sets(Err(RigError::new("disk gone"))).is_err());
+        let failed: Result<Vec<SessionRecord>, _> = Err(RigError::new("disk gone"));
+        assert!(token_upkeep_sets(failed).is_err());
     }
 
     #[test]

@@ -24,9 +24,8 @@ use crate::render::Renderer;
 use crate::runtime::client::{RuntimeClient, TurnEnd};
 use crate::runtime::endpoint::{self, is_local_url, resolve_flag, RuntimeEndpoint};
 use crate::runtime::logs::{read_logs, wants_frame};
-use crate::runtime::session::{CreateSession, RuntimeSession};
 use crate::runtime::supervisor;
-use rig_core::session_wire::WorkdirSpec;
+use rig_core::session_wire::{CreateSessionRequest, SessionView, WorkdirSpec};
 
 /// Exit codes shared by `run`, `session prompt` and `logs`.
 pub const EXIT_OK: i32 = 0;
@@ -499,7 +498,7 @@ fn fork_overlay(
     address: &Address,
     args: &RunArgs,
     workdir: bool,
-) -> Result<RuntimeSession, (RigError, i32)> {
+) -> Result<SessionView, (RigError, i32)> {
     if workdir {
         out.progress("warning: --workdir is ignored; the overlay carries its own workdir");
     }
@@ -530,7 +529,7 @@ fn fork_overlay_ref(
     image: &str,
     address: &Address,
     args: &RunArgs,
-) -> Result<RuntimeSession, (RigError, i32)> {
+) -> Result<SessionView, (RigError, i32)> {
     let failed = |e: RigError| (e, EXIT_FAILED);
     let reference = rig_core::oci::distribution::OciRef::parse(image).map_err(failed)?;
     let dir = rig_core::oci::image::BlobStore::in_cache(&rig_nix::command::cache_dir())
@@ -570,7 +569,7 @@ fn ensure_session(
     args: &RunArgs,
     workdir: Option<WorkdirSpec>,
     local: bool,
-) -> Result<RuntimeSession, (RigError, i32)> {
+) -> Result<SessionView, (RigError, i32)> {
     let failed = |e: RigError| (e, EXIT_FAILED);
     let wanted = address
         .session
@@ -650,18 +649,19 @@ fn ensure_session(
         Some(workdir) => (workdir, None),
         None => default_workdir(local),
     };
-    let body = CreateSession {
+    let mut body = CreateSessionRequest {
         // `--new` lets the runtime take the next free suffix.
         name: if args.new { None } else { wanted },
-        image: Some(pushed.clone().unwrap_or_else(|| image.to_string())),
         agent: pushed.clone().unwrap_or_else(|| resolved.agent.clone()),
         backend: Some(args.backend.unwrap_or("nix").to_string()),
         work: None,
-        workdir: Some(workdir),
+        workdir: None,
         guest_workdir,
+        env: None,
         workspace,
         pull: args.pull,
     };
+    body.set_workdir(Some(workdir));
     out.progress(&format!("starting {image}"));
     let created = block_on(client.create_session(&body)).map_err(failed)?;
     let id = created.id.clone();
@@ -684,8 +684,8 @@ fn ensure_session(
 pub(crate) fn settle(
     out: &Output,
     client: &RuntimeClient,
-    session: RuntimeSession,
-) -> Result<RuntimeSession, (RigError, i32)> {
+    session: SessionView,
+) -> Result<SessionView, (RigError, i32)> {
     let session = if session.status == "creating" {
         block_on(client.wait_for_session(&session.id, |current| {
             if let Some(detail) = current.progress.as_deref() {
@@ -710,12 +710,7 @@ pub(crate) fn settle(
 }
 
 /// Deliver one turn and stream it; the exit code follows the turn.
-pub fn deliver(
-    out: &Output,
-    client: &RuntimeClient,
-    session: &RuntimeSession,
-    prompt: &str,
-) -> i32 {
+pub fn deliver(out: &Output, client: &RuntimeClient, session: &SessionView, prompt: &str) -> i32 {
     let color = out.color && std::io::stderr().is_terminal();
     let mut renderer = Renderer::new(std::io::stdout(), std::io::stderr(), color);
     let json = out.json;
@@ -790,7 +785,7 @@ fn print_line(value: &Value) {
 /// The harness's own terminal, when the agent declares a `tty`: `rig run` in a
 /// terminal with no prompt attaches to it. `None` means no terminal, so the
 /// caller opens the line chat.
-fn terminal(client: &RuntimeClient, session: &RuntimeSession) -> Option<i32> {
+fn terminal(client: &RuntimeClient, session: &SessionView) -> Option<i32> {
     use crate::runtime::attach::{self, AttachOptions, Surface};
     let mut info = block_on(client.attach_info(&session.id)).ok()?;
     info.websocket_path = info.tty.clone()?;
@@ -817,7 +812,7 @@ fn terminal(client: &RuntimeClient, session: &RuntimeSession) -> Option<i32> {
 fn chat(
     out: &Output,
     client: &RuntimeClient,
-    session: &RuntimeSession,
+    session: &SessionView,
     sync: Option<&crate::sync::RunSync>,
 ) -> i32 {
     let color = out.color && std::io::stderr().is_terminal();
@@ -890,7 +885,7 @@ fn existing_session(
     out: &Output,
     target: &str,
     runtime: Option<&str>,
-) -> Result<(RuntimeEndpoint, RuntimeClient, RuntimeSession), i32> {
+) -> Result<(RuntimeEndpoint, RuntimeClient, SessionView), i32> {
     let address = parse_address(target).map_err(|err| fail(out, (err, EXIT_USAGE)))?;
     let Some(name) = address.session_name().map(str::to_string) else {
         return Err(fail(

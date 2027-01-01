@@ -22,9 +22,14 @@ pub struct LifecycleReport {
 ///
 /// An editor probe (T3 Code opens a session to read its model list) leaves one
 /// behind every time, and it owns nothing but its row, so it simply goes.
-pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -> Vec<String> {
+pub fn due_unbound(
+    records: &[impl AsRef<SessionRecord>],
+    now: DateTime<Utc>,
+    ttl_ms: u64,
+) -> Vec<String> {
     records
         .iter()
+        .map(AsRef::as_ref)
         .filter(|record| record.status == SessionStatus::Unbound)
         .filter(|record| {
             let created = parse_time(&record.created_at).unwrap_or(now);
@@ -37,21 +42,21 @@ pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -
 /// Pure selection of sessions due for a lifecycle transition at `now`.
 ///
 /// `stopped_archive_after_ms` is runtime-wide (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`):
-/// an editor's `session/close` stops a session, and nothing else would ever
+/// an editor's `session/close` stops the session it created, and nothing else would ever
 /// move it on. Once archived it takes the session's own recycle timer.
 ///
-/// A timer of `0` never fires: `t3-env` declares `idleTimeoutMs = 0` and
-/// `recycleAfterMs = 0` so the T3 server it runs between logins is never
+/// A timer of `0` never fires: a personal home declares `idleTimeoutMs = 0` and
+/// `recycleAfterMs = 0` so a server it runs between logins is never
 /// parked under it.
 pub fn due_actions(
-    records: &[SessionRecord],
+    records: &[impl AsRef<SessionRecord>],
     now: DateTime<Utc>,
     idle_default_ms: u64,
     recycle_default_ms: u64,
     stopped_archive_after_ms: u64,
 ) -> Vec<LifecycleAction> {
     let mut actions = Vec::new();
-    for record in records {
+    for record in records.iter().map(AsRef::as_ref) {
         match record.status {
             SessionStatus::Idle => {
                 let anchor = anchor_at(record.last_active_at.as_deref(), record, now);
@@ -150,7 +155,7 @@ pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionLifecycle;
+    use rig_core::session_wire::SessionLifecycle;
 
     const HOUR: u64 = 3_600_000;
 
@@ -337,7 +342,7 @@ mod tests {
         );
     }
 
-    /// `0` is "never" for both timers: a `t3-env` home keeps its T3 server.
+    /// `0` is "never" for both timers: a personal home keeps its servers.
     #[test]
     fn a_zero_timer_never_fires() {
         let mut idle = record(SessionStatus::Idle, Some("2026-01-01T00:00:00.000Z"), None);

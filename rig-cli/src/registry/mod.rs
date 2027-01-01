@@ -5,6 +5,7 @@ pub mod cache_sync;
 pub mod card_build;
 pub mod card_html;
 pub mod catalog;
+pub mod catalog_store;
 pub mod layer_source;
 pub mod prune;
 pub mod publish;

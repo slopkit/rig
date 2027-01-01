@@ -17,13 +17,16 @@ Read it before changing publish, pull or OCI code.
   an older layout. Changing the bytes of an image layer means bumping `LAYER_ENCODING`
   (`rig_core::oci`), the per-path cache key.
 - Keep publish incremental: it copies and uploads only the closure of what it built, and skips
-  a tag whose remote `card.json` already carries the same `storePath`. A change that walks the
-  whole local `nix-cache` or re-PUTs unchanged narinfos turns every publish into thousands of
-  requests.
+  a tag whose remote `card.json` already describes the same image. For a layer that means the
+  same `storePath` and the same source hash (`flake.narHash`): a changed skill, model or egress
+  rule can leave the store path as it was. A change that walks the whole local `nix-cache` or
+  re-PUTs unchanged narinfos turns every publish into thousands of requests.
 - An OCI push never adds a round trip: a declined cross-repository mount is the ordinary upload
   session.
-- Publish leaves other publishers' entries on the `repo.slopkit.dev` home page alone:
-  `load_catalog` reads the public `catalog.json` before S3 for that reason.
+- Never read, change and write `catalog.json`: publishers overlap, and that drops their images.
+  Write the image's own entry through `CatalogStore` and call `rebuild`.
+- Publish many images with one `rig publish` call (`REF... --tag latest --tag <sha>`). Each call
+  evaluates the workspace again.
 
 ## Opting out: `publish = false`
 

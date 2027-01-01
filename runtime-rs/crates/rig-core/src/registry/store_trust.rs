@@ -205,10 +205,12 @@ impl StoreTarget {
         let deleted =
             rig_nix::cache::delete_with_referrers(&format!("local?root={}", root.display()), paths)
                 .map_err(|e| RigError::new(e.message))?;
-        if let Some(db) = self.sources_db()? {
+        if let Some(mut db) = self.sources_db()? {
+            let tx = db.transaction()?;
             for path in &deleted {
-                db.execute("DELETE FROM path_source WHERE path = ?", [path])?;
+                tx.execute("DELETE FROM path_source WHERE path = ?", [path])?;
             }
+            tx.commit()?;
         }
         Ok(deleted)
     }
@@ -216,14 +218,15 @@ impl StoreTarget {
     /// Record who installed `paths`. Trusted marks every path trusted
     /// (upgrading an untrusted record); untrusted adds a record only where
     /// there is none, never downgrading one. A store without records (an
-    /// overlay) records nothing.
+    /// overlay) records nothing. One transaction: all of `paths` or none, and
+    /// one disk sync instead of one per path.
     pub fn record<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a str>,
         source: PathSource,
         label: &str,
     ) -> Result<(), RigError> {
-        let Some(db) = self.sources_db()? else {
+        let Some(mut db) = self.sources_db()? else {
             return Ok(());
         };
         let sql = match source {
@@ -235,10 +238,12 @@ impl StoreTarget {
                 "INSERT OR IGNORE INTO path_source (path, trusted, source) VALUES (?1, 0, ?2)"
             }
         };
+        let tx = db.transaction()?;
         for path in paths {
             let logical = format!("/nix/store/{}", basename(path));
-            db.execute(sql, [logical.as_str(), label])?;
+            tx.execute(sql, [logical.as_str(), label])?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -534,6 +539,78 @@ pub(crate) mod tests {
             .record([path], PathSource::Untrusted, "upload")
             .unwrap();
         assert_eq!(store.source(path).unwrap(), Some(PathSource::Trusted));
+    }
+
+    fn many_paths(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| format!("/nix/store/{i:032}-path"))
+            .collect()
+    }
+
+    #[test]
+    fn a_changed_label_reaches_every_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreTarget::chroot(dir.path());
+        let paths = many_paths(50);
+        for image in ["https://repo/a", "https://repo/b"] {
+            store
+                .record(paths.iter().map(String::as_str), PathSource::Trusted, image)
+                .unwrap();
+            for path in &paths {
+                assert_eq!(store.trusted_pull(path).unwrap().as_deref(), Some(image));
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_record_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreTarget::chroot(dir.path());
+        let paths = many_paths(3);
+        // The store refuses the last path only.
+        let db = store.sources_db().unwrap().unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse BEFORE INSERT ON path_source WHEN NEW.path = '{}'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            paths[2]
+        ))
+        .unwrap();
+        for source in [PathSource::Untrusted, PathSource::Trusted] {
+            let err = store
+                .record(paths.iter().map(String::as_str), source, "https://repo")
+                .unwrap_err();
+            assert!(err.message.contains("refused"), "{}", err.message);
+            for path in &paths {
+                assert_eq!(store.source(path).unwrap(), None, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_records_both_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StoreTarget::chroot(dir.path());
+        let paths = many_paths(100);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for image in ["https://repo/a", "https://repo/b"] {
+                let (store, paths, start) = (&store, &paths, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..5 {
+                        store
+                            .record(paths.iter().map(String::as_str), PathSource::Trusted, image)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        // One transaction each: the last one names every path.
+        let last = store.trusted_pull(&paths[0]).unwrap();
+        assert!(last.is_some());
+        for path in &paths {
+            assert_eq!(store.trusted_pull(path).unwrap(), last, "{path}");
+        }
     }
 
     #[test]

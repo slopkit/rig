@@ -6,14 +6,15 @@
 //!
 //! [`client::record_and_dispatch`] deliberately ignores `[analytics] enabled`.
 //! Every path here gates on [`config_enabled`] first, so `rig config analytics
-//! off` stops all sends. A missing or unreadable config counts as enabled.
+//! off` stops all sends. A missing config counts as enabled, one that cannot be
+//! read or parsed as disabled: it may be the user's opt-out.
 
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use regex::Regex;
 
-use crate::analytics::client;
+use crate::analytics::client::{self, Dispatch};
 use crate::analytics::config;
 use crate::analytics::event::{
     self, AgentBuildCompletedInput, AgentKind, AgentPublishCompletedInput, AgentPullCompletedInput,
@@ -76,7 +77,8 @@ pub fn should_skip(args: &[String]) -> bool {
         || SKIPPED_COMMANDS.contains(&first.as_str())
 }
 
-/// `[analytics] enabled`, defaulting to `true` when the config is unreadable.
+/// `[analytics] enabled`: `true` without a config, `false` when the config
+/// cannot be read or parsed.
 /// `DO_NOT_TRACK` and `SLOPKIT_ANALYTICS=off` turn it off, as they do for
 /// every SlopKit CLI.
 pub fn config_enabled() -> bool {
@@ -86,9 +88,13 @@ pub fn config_enabled() -> bool {
     ) {
         return false;
     }
-    match config::load() {
+    config_file_enabled(&config::config_path())
+}
+
+fn config_file_enabled(path: &std::path::Path) -> bool {
+    match config::load_from(path) {
         Ok(config) => config.enabled,
-        Err(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -356,11 +362,8 @@ fn emit_build(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: BuildCo
     }
 }
 
-fn emit_publish(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: PublishCompleted) {
-    if !enabled {
-        return;
-    }
-    let built = event::agent_publish_completed(&AgentPublishCompletedInput {
+fn publish_event(anonymous_id: &str, input: PublishCompleted) -> Option<AnalyticsEvent> {
+    event::agent_publish_completed(&AgentPublishCompletedInput {
         anonymous_id: anonymous_id.to_string(),
         name: input.name,
         kind: input.kind,
@@ -368,10 +371,8 @@ fn emit_publish(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: Publi
         result: input.result,
         error_category: input.error_category,
         duration_ms: input.duration_ms,
-    });
-    if let Ok(event) = built {
-        sink.record(&event);
-    }
+    })
+    .ok()
 }
 
 fn emit_runtime(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: RuntimeConnected) {
@@ -407,12 +408,19 @@ pub fn record_build(input: BuildCompleted) {
     emit_build(&HttpSink, true, &install_id::load(), input);
 }
 
-/// Record an `agent.publish.completed`; no-op when analytics is disabled.
-pub fn record_publish(input: PublishCompleted) {
-    if !config_enabled() {
-        return;
+/// Start sending an `agent.publish.completed` for each image, in the background;
+/// no-op when analytics is disabled.
+pub fn start_publishes(inputs: Vec<PublishCompleted>) -> Dispatch {
+    if inputs.is_empty() || !config_enabled() {
+        return Dispatch::none();
     }
-    emit_publish(&HttpSink, true, &install_id::load(), input);
+    let anonymous_id = install_id::load();
+    client::dispatch_in_background(
+        inputs
+            .into_iter()
+            .filter_map(|input| publish_event(&anonymous_id, input))
+            .collect(),
+    )
 }
 
 /// Record a `runtime.connected`; no-op when analytics is disabled.
@@ -434,6 +442,22 @@ mod tests {
         assert!(!env_opts_out(Some(""), None));
         assert!(env_opts_out(None, Some("off")));
         assert!(!env_opts_out(None, Some("on")));
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(super::config_file_enabled(&path), "no file is the default");
+        for (text, enabled) in [
+            ("[analytics]\nenabled = true\n", true),
+            ("[analytics]\nenabled = false\n", false),
+            ("[analytics]\nenabled = \"false\"\n", false),
+            ("[analytics\n", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(super::config_file_enabled(&path), enabled, "{text}");
+        }
     }
 
     use std::cell::RefCell;

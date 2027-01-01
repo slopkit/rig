@@ -17,7 +17,7 @@ use crate::acp::AcpBridge;
 use crate::backends::firecracker::FirecrackerBackend;
 use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
-use crate::session::SessionRecord;
+use crate::session::{ListedSession, SessionRecord};
 use crate::store::{SessionStore, SessionUsage};
 
 pub use crate::gc::normalize_keep;
@@ -65,6 +65,12 @@ pub struct SessionRegistry {
     /// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`: how long a stopped session waits
     /// before the reaper archives it.
     pub(crate) stopped_archive_after_ms: AtomicU64,
+    /// `RIG_HOME_LOGINS`, set once at startup. None is set: no session is a
+    /// personal home.
+    pub(crate) homes: std::sync::OnceLock<crate::homes::HomeLogins>,
+    /// When a GC pass last did its store part, for `gc_tick`. None until the
+    /// first one after start.
+    pub(crate) store_gc_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
@@ -111,7 +117,23 @@ impl SessionRegistry {
             unbound_ttl_ms: AtomicU64::new(DEFAULT_UNBOUND_TTL_MS),
             models: crate::acp_catalog::ModelCache::new(data_dir),
             stopped_archive_after_ms: AtomicU64::new(DEFAULT_STOPPED_ARCHIVE_AFTER_MS),
+            homes: std::sync::OnceLock::new(),
+            store_gc_at: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// For tests: a bridge of its own, because the store of the shared one is
+    /// swapped by every other registry the test process opens.
+    #[doc(hidden)]
+    pub fn own_bridge(self: &mut Arc<Self>) {
+        let registry = Arc::get_mut(self).expect("sole owner");
+        registry.bridge = AcpBridge::new(crate::session_logs::SessionLogStore::new(1024));
+        registry.bridge.set_store(registry.db.clone());
+    }
+
+    /// Changes when a session record is written or removed.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.db.changes()
     }
 
     pub fn bridge(&self) -> &AcpBridge {
@@ -147,10 +169,6 @@ impl SessionRegistry {
         };
         crate::session_fs::validate_workdir_name(name)?;
         crate::workdir_claims::claim(&self.data_dir, name, claimant)
-    }
-
-    pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
-        self.lifecycle_defaults
     }
 
     /// Keep a deleted session's transcript for `retention`
@@ -200,6 +218,15 @@ impl SessionRegistry {
         self.stopped_archive_after_ms.store(ms, Ordering::Relaxed);
     }
 
+    /// The login names that open a personal home, once, before serving.
+    pub fn set_homes(&self, homes: crate::homes::HomeLogins) {
+        let _ = self.homes.set(homes);
+    }
+
+    pub fn homes(&self) -> &crate::homes::HomeLogins {
+        self.homes.get_or_init(Default::default)
+    }
+
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
         self.db.get(id)
     }
@@ -217,13 +244,20 @@ impl SessionRegistry {
         self.db.list()
     }
 
-    /// The transcript `GET /v1/transcripts/{id}` serves. Reads the store only:
-    /// it never loads the session into the ACP bridge, resumes it, or touches
-    /// its idle clock.
+    /// [`Self::list`] with the env, token bag and home token left sealed: what
+    /// a reader that only looks at the sessions uses.
+    pub fn list_without_secrets(&self) -> Result<Vec<ListedSession>, RigError> {
+        self.db.list_without_secrets()
+    }
+
+    /// The transcript `GET /v1/transcripts/{id}` serves, up to the last update
+    /// of a running turn. Reads the store only: it never loads the session into
+    /// the ACP bridge, resumes it, or touches its idle clock.
     pub fn transcript(
         &self,
         id: &str,
     ) -> Result<Option<crate::transcripts::SessionTranscript>, RigError> {
+        self.bridge.flush(id);
         self.db.transcript(id)
     }
 
@@ -281,12 +315,7 @@ impl SessionRegistry {
     }
 
     pub(crate) fn take_names(&self) -> Result<HashSet<String>, RigError> {
-        Ok(self
-            .db
-            .list()?
-            .into_iter()
-            .filter_map(|record| record.name)
-            .collect())
+        self.db.names()
     }
 
     pub(crate) fn lock_for(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
@@ -298,7 +327,8 @@ impl SessionRegistry {
             .clone()
     }
 
-    pub(crate) fn runtime_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+    /// Held while the processes of a session start or stop.
+    pub fn runtime_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
         self.runtime_locks
             .lock()
             .expect("runtime locks")

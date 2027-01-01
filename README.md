@@ -1,5 +1,7 @@
 # SlopKit Rig monorepo
 
+[![AI:X, written by AI](https://img.shields.io/badge/AI-EXECUTE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://wito.dev/blog/my-ai-philosophy)
+
 Three products (see [`AGENTS.md`](./AGENTS.md)):
 
 | Project | Path | Role |
@@ -103,7 +105,8 @@ Bare `name:tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG
 ```bash
 # secrets: copy .env.example → .env (or keyring) via secretspec (AWS_*, …)
 rig publish s3://my-bucket/agents/deepwriter:0.1.0
-rig publish https://repo.slopkit.dev/agents/deepwriter:latest ./agents/deepwriter
+rig publish https://repo.slopkit.dev/agents/deepwriter:latest --path ./agents/deepwriter
+rig publish s3://my-bucket/agents/deepwriter s3://my-bucket/agents/devops --tag latest --tag 0.1.0
 rig publish --all s3://my-bucket --tag latest
 # website = image: https://repo.slopkit.dev/agents/deepwriter/tags/latest
 
@@ -187,7 +190,7 @@ rig runtime stop
 Bare `devenv shell` / direnv is monorepo DX only (Bun, git, rig, bubblewrap) — no agent layers.
 Agent tools live in the session root: `rig agent build` then `rig shell` / `rig attach`.
 Inside devenv, `rig` is on PATH and runs the Rust CLI (`cargo run --manifest-path rig-cli/Cargo.toml --`).
-On Linux the shell also carries the pinned stable Rust (`1.99.1`), `mbx`, and `pkgs.stdenv.cc`, so `cargo check --workspace`,
+On Linux the shell also carries the pinned stable Rust (`1.101.0`), `mbx`, and `pkgs.stdenv.cc`, so `cargo check --workspace`,
 `cargo clippy` and `cargo test` run from the checkout. That is the only place a local compile is possible:
 a `rig` session root has no cargo and no C compiler, so clippy there is CI-only.
 
@@ -199,16 +202,17 @@ compiled from `mbx-cache.techtailors.net`; without it the store stays local unde
 `~/.cache/mbx`. Outside devenv, `bash scripts/install-mbx.sh` installs the same
 release into `~/.local/bin`.
 
-### Rig box (T3 Code environment)
+### Rig box
 
-On a Linux host you reach from T3 Code (desktop, web, mobile), `rig box setup` runs the runtime as a systemd user service, installs T3 and its background service, adds a "Rig" provider whose models are the host's agents, and prints the SSH, Caddy and T3 Connect routes. It asks before each change and prints anything that needs root.
+On a Linux host, `rig box setup` runs the runtime as a systemd user service. `--with t3-env` also makes the host an environment for T3 Code (desktop, web, mobile): it installs T3 and its background service, adds a "Rig" provider whose models are the host's agents, and prints the SSH, Caddy and T3 Connect routes. Setup asks before each change and prints anything that needs root. A rerun includes the add-ons the host already has.
 
 ```bash
-rig box setup --agents wito-opencode,claude-code --hostname t3.box.example.com
+rig box setup --agents wito-opencode,claude-code
+rig box setup --with t3-env --set hostname=t3.box.example.com
 rig box status
 ```
 
-NixOS hosts use the `services.rig-box` module instead. Details: [`AGENTS.md`](./AGENTS.md#rig-boxes-rig-box-setup).
+NixOS hosts use the `services.rig-box` module instead. Details: [design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
 
 ### Transcript retention
 
@@ -243,7 +247,7 @@ rig agents as the models of one "Rig" provider:
 
 ```nix
 # flake inputs: rig.url = "git+https://gitlab.techtailors.net/slopkit/rig";
-imports = [ rig.nixosModules.rig-box ];
+imports = [ rig.nixosModules.rig-box-t3-env ];   # rig-box alone: the runtime only
 services.rig-box = {
   enable = true;
   user = "alice";
@@ -253,8 +257,7 @@ services.rig-box = {
 };
 ```
 
-Details: [`AGENTS.md`](./AGENTS.md#rig-box-a-runner-that-is-also-a-t3-code-environment),
-[design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
+Details: [design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
 
 ## Direnv
 

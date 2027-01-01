@@ -8,8 +8,6 @@
 //! token or a `RIG_TRANSCRIPT_TOKENS` entry, and a transcript token opens
 //! nowhere else. Relative paths: the entry point nests this group under `/v1`.
 
-use std::collections::BTreeMap;
-
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -17,10 +15,13 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rig_core::core::error::RigError;
-use rig_core::session_wire::{parse_workdir_spec, AttachInfo, SessionWork};
-use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
+use rig_core::session_wire::{
+    AttachInfo, CreateSessionRequest, SessionView, SessionWork, WorkdirSpec,
+};
+use rig_runtime_core::session::{
+    ListedSession, SessionBag, SessionRecord, SessionSpec, SessionStatus,
+};
 use rig_runtime_core::tokens::{scope, Token};
-use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::{allows_unbound_scope, authenticate, authorized_admin, bearer_credential};
@@ -69,32 +70,38 @@ async fn require_transcript_read(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateSessionBody {
-    name: Option<String>,
-    agent: String,
-    backend: Option<String>,
-    work: Option<SessionWork>,
-    workdir: Option<serde_json::Value>,
-    /// Guest path the workdir is bound onto. An editor sends its project
-    /// directory so the agent's file paths resolve there.
-    #[serde(default)]
-    guest_workdir: Option<String>,
-    env: Option<BTreeMap<String, String>>,
-    /// Workspace directory a catalog agent builds from (`rig run` sends its
-    /// project root). Ignored for image refs.
-    #[serde(default)]
-    workspace: Option<String>,
-    /// `missing`, `always` or `never`; absent picks per ref.
-    #[serde(default)]
-    pull: Option<rig_core::registry::pull::PullPolicy>,
+/// Turn a parsed create request into the runtime's spec. `id`, `bag` and
+/// `creator_token` come from the request path and its caller, not the body.
+/// `trigger_key` is set only by trigger creation, which builds a spec itself.
+fn spec_from_request(
+    request: CreateSessionRequest,
+    id: String,
+    bag: Option<SessionBag>,
+    creator_token: Option<String>,
+) -> SessionSpec {
+    let workdir = request.workdir_spec();
+    SessionSpec {
+        id,
+        name: request.name,
+        agent: request.agent,
+        backend: request.backend.unwrap_or_else(|| "nix".to_string()),
+        work: request.work,
+        workdir,
+        guest_workdir: request.guest_workdir,
+        env: request.env.unwrap_or_default(),
+        workspace: request.workspace,
+        pull: request.pull,
+        home_seed: None,
+        bag,
+        creator_token,
+        trigger_key: None,
+    }
 }
 
 async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<CreateSessionBody>,
+    Json(body): Json<CreateSessionRequest>,
 ) -> Response {
     // The layer already admitted the caller; a JWT also limits the agents and
     // brings its bag, and any non-administrative caller is recorded as the
@@ -118,11 +125,7 @@ async fn create_session(
         },
         None => None,
     };
-    let workdir = body.workdir.as_ref().and_then(parse_workdir_spec);
-    if matches!(
-        workdir,
-        Some(rig_core::session_wire::WorkdirSpec::Host { .. })
-    ) {
+    if matches!(body.workdir_spec(), Some(WorkdirSpec::Host { .. })) {
         let administrative = caller.as_ref().is_none_or(Token::is_administrative);
         if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
@@ -152,23 +155,8 @@ async fn create_session(
         )
             .into_response();
     }
-    let backend = body.backend.unwrap_or_else(|| "nix".to_string());
-    let mut spec = SessionSpec {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: body.name,
-        agent: body.agent,
-        backend,
-        work: body.work,
-        workdir,
-        guest_workdir: body.guest_workdir,
-        env: body.env.unwrap_or_default(),
-        workspace: body.workspace,
-        pull: body.pull,
-        home_seed: None,
-        bag,
-        creator_token: caller.as_ref().and_then(Token::creator_token),
-        trigger_key: None,
-    };
+    let creator_token = caller.as_ref().and_then(Token::creator_token);
+    let mut spec = spec_from_request(body, uuid::Uuid::new_v4().to_string(), bag, creator_token);
     // A persistent workdir is its first opener's ([`workdir_claims`]).
     let claimant = caller.as_ref().and_then(Token::tenant);
     if let Err(err) =
@@ -185,7 +173,8 @@ async fn create_session(
     let registry = state.registry.clone();
     let create_spec = spec.clone();
     tokio::spawn(async move { registry.run_create(create_spec).await });
-    (StatusCode::CREATED, Json(record)).into_response()
+    // Create answers the record directly, with no manager redaction.
+    (StatusCode::CREATED, Json(SessionView::from(record))).into_response()
 }
 
 async fn list_sessions(
@@ -197,19 +186,27 @@ async fn list_sessions(
     // `require_bearer` let a non-administrative token through only to list
     // the sessions it may enter.
     let caller = authenticate(&state, &headers).filter(|token| !token.is_administrative());
-    match state.registry.list() {
+    match state.registry.list_without_secrets() {
         Ok(sessions) => {
-            let sessions: Vec<SessionRecord> = sessions
+            let sessions: Vec<ListedSession> = sessions
                 .into_iter()
                 .filter(|session| {
                     caller.as_ref().is_none_or(|token| {
+                        let session = session.as_ref();
                         ws::may_enter(token, session) || token.manages_session(session)
                     })
                 })
-                .map(|session| view_for(caller.as_ref(), session))
+                .map(|session| match &caller {
+                    // As in [`view_for`].
+                    Some(token) if !ws::may_enter(token, session.as_ref()) => {
+                        session.redacted_for_manager()
+                    }
+                    _ => session,
+                })
                 .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);
+            let sessions: Vec<SessionView> = sessions.into_iter().map(SessionView::from).collect();
             Json(json!({ "sessions": sessions })).into_response()
         }
         Err(err) => internal(err),
@@ -218,14 +215,16 @@ async fn list_sessions(
 
 /// A session as `caller` reads it: whole for the administrative token and a
 /// token that may enter it, without the conversation for one that only
-/// manages it ([`SessionRecord::redacted_for_manager`]).
-fn view_for(caller: Option<&Token>, session: SessionRecord) -> SessionRecord {
-    match caller {
+/// manages it ([`SessionRecord::redacted_for_manager`]). Redaction shapes the
+/// record first, then the shared view is cut from it.
+fn view_for(caller: Option<&Token>, session: SessionRecord) -> SessionView {
+    let session = match caller {
         Some(token) if !token.is_administrative() && !ws::may_enter(token, &session) => {
             session.redacted_for_manager()
         }
         _ => session,
-    }
+    };
+    SessionView::from(session)
 }
 
 async fn get_session(
@@ -274,7 +273,7 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
         Ok(true) => {
             if let Some(session) = resolved {
                 state.tokens.revoke_session(&session.id);
-                crate::t3_home::revoke_home_token(&state, &session);
+                crate::homes::revoke_home_token(&state, &session);
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -286,7 +285,7 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
 // Every route a non-administrative token reaches answers with [`view_for`]:
 // a managing token gets `GET`/`DELETE /sessions/{id}`, `/stop`, by-name and
 // the list (`auth::manage_route`), a token that may enter gets the reads and
-// resume (`auth::enter_route`). `DELETE` answers no body, and a refusal names
+// resume, a home token `DELETE` too (`auth::enter_route`). `DELETE` answers no body, and a refusal names
 // the session's id or name only.
 
 async fn suspend_session(
@@ -328,10 +327,6 @@ async fn stop_session(
         }
         Err(err) => bad_request_or_not_found(err),
     }
-}
-
-fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
-    socket_info_with(session, websocket_path, note, None)
 }
 
 /// `tty`: the harness terminal's socket, when the agent declares one.
@@ -384,7 +379,7 @@ async fn shell_info(State(state): State<AppState>, Path(id): Path<String>) -> Re
     match state.registry.resolve(&id) {
         Ok(Some(session)) => {
             let path = format!("/v1/sessions/{}/shell/ws", session.id);
-            socket_info(&session, path, None)
+            socket_info_with(&session, path, None, None)
         }
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
@@ -428,6 +423,7 @@ async fn acp_request(
                     let work = SessionWork {
                         prompt: Some(prompt),
                         context,
+                        author: None,
                     };
                     let bridge = registry.bridge().clone();
                     rig_runtime_core::session_turn::enqueue_session_turn(
@@ -555,6 +551,7 @@ mod manager_view_tests {
         record.work = Some(SessionWork {
             prompt: Some("the private prompt".into()),
             context: Some(json!({ "mr": "secret context" })),
+            author: None,
         });
         record.progress = Some("reading the private diff".into());
         record.extra.insert("title".into(), json!("private title"));
@@ -590,14 +587,11 @@ mod tests {
     use crate::router;
     use crate::test_support::{
         call, call_raw, connect_token, delete, get, get_with_cookie, is_millis_rfc3339, mem_frames,
-        post, put, seed_frames, seed_session, seed_session_as, seed_session_with_fs, test_state,
-        ws_handshake_status, MEM_AGENT, READER_TOKEN,
+        post, put, seed_frames, seed_session, seed_session_as, seed_session_with_fs, spec_named,
+        test_state, ws_handshake_status, MEM_AGENT, READER_TOKEN,
     };
-    use crate::ws;
     use axum::http::header;
-    use axum::http::StatusCode;
     use rig_runtime_core::tokens::TokenSpec;
-    use serde_json::json;
     use tower::ServiceExt;
 
     #[tokio::test]
@@ -990,20 +984,8 @@ mod tests {
         let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let mut spec = SessionSpec {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: None,
-            agent: "deepwriter".to_string(),
-            backend: "nix".to_string(),
-            work: None,
-            workdir: None,
-            guest_workdir: None,
-            env: Default::default(),
             workspace: Some("/home/dev/project".to_string()),
-            pull: Default::default(),
-            home_seed: None,
-            bag: None,
-            creator_token: None,
-            trigger_key: None,
+            ..spec_named("deepwriter")
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();
@@ -1286,10 +1268,11 @@ mod tests {
 /// before a later task moves any of these shapes.
 #[cfg(test)]
 mod wire_pins {
-    use super::{view_for, CreateSessionBody};
+    use super::{spec_from_request, view_for};
     use crate::test_support::{call, call_raw, get, post, tempdir, test_state};
     use axum::http::StatusCode;
-    use rig_runtime_core::session::SessionRecord;
+    use rig_core::session_wire::CreateSessionRequest;
+    use rig_runtime_core::session::{SessionRecord, SessionSpec};
     use rig_runtime_core::store::SessionStore;
     use rig_runtime_core::tokens::Token;
     use serde_json::json;
@@ -1570,7 +1553,7 @@ mod wire_pins {
                 "workspace": "/home/dev/project",
                 "pull": "always"
             });
-            let body: CreateSessionBody = serde_json::from_value(raw).unwrap();
+            let body: CreateSessionRequest = serde_json::from_value(raw).unwrap();
             assert_eq!(body.name.as_deref(), Some("s1"));
             assert_eq!(body.agent, "echo");
             assert_eq!(body.backend.as_deref(), Some("nix"));
@@ -1584,6 +1567,87 @@ mod wire_pins {
             assert_eq!(body.workspace.as_deref(), Some("/home/dev/project"));
             assert_eq!(serde_json::to_value(body.pull).unwrap(), json!("always"));
         }
+    }
+
+    /// The CLI's body and a body carrying `env` from another caller go through
+    /// the same request type and map to the same spec, save for the env the
+    /// CLI never sends.
+    #[test]
+    fn cli_shaped_and_env_shaped_requests_parse_to_equal_specs() {
+        let shared = json!({
+            "name": "demo",
+            "agent": "deepwriter:latest",
+            "backend": "nix",
+            "work": {"prompt": "do it", "context": {"mr": 7}},
+            "workdir": {"kind": "clone", "url": "https://gitlab.com/a/b.git", "ref": "main"},
+            "guestWorkdir": "/home/dev/project",
+            "workspace": "/home/dev/project",
+            "pull": "always"
+        });
+        let mut with_env = shared.clone();
+        with_env["env"] = json!({
+            "KIT_TOKEN_OPERATOR": "glpat-x",
+            "KIT_SESSION_NAME": "agency-operator-c1"
+        });
+        with_env["unknownTopLevel"] = json!(true);
+
+        let cli: CreateSessionRequest = serde_json::from_value(shared).unwrap();
+        let other: CreateSessionRequest = serde_json::from_value(with_env).unwrap();
+        let cli = spec_from_request(cli, "s1".into(), None, Some("tok-1".into()));
+        let other = spec_from_request(other, "s1".into(), None, Some("tok-1".into()));
+
+        assert_eq!(
+            cli,
+            SessionSpec {
+                env: Default::default(),
+                ..other.clone()
+            },
+            "every field they share maps to the same spec"
+        );
+        assert_eq!(cli.workspace.as_deref(), Some("/home/dev/project"));
+        assert_eq!(cli.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert_eq!(
+            serde_json::to_value(cli.pull).unwrap(),
+            json!("always"),
+            "pull reaches the spec"
+        );
+        assert_eq!(
+            other.env,
+            std::collections::BTreeMap::from([
+                (
+                    "KIT_SESSION_NAME".to_string(),
+                    "agency-operator-c1".to_string()
+                ),
+                ("KIT_TOKEN_OPERATOR".to_string(), "glpat-x".to_string()),
+            ]),
+            "env reaches the spec"
+        );
+    }
+
+    /// The npm client test's exact create body parses into the shared request
+    /// with its env intact.
+    #[test]
+    fn the_npm_client_create_body_parses() {
+        let body: CreateSessionRequest = serde_json::from_value(json!({
+            "name": "n1",
+            "agent": "agency-developer",
+            "backend": "nix",
+            "work": {"prompt": "hi", "context": {"role": "developer"}},
+            "workdir": {"kind": "clone", "url": "https://example.com/repo.git", "ref": "main"},
+            "env": {
+                "KIT_TOKEN_OPERATOR": "glpat-x",
+                "KIT_SESSION_NAME": "agency-operator-c1"
+            }
+        }))
+        .unwrap();
+        let spec = spec_from_request(body, "s1".into(), None, None);
+        assert_eq!(spec.name.as_deref(), Some("n1"));
+        assert_eq!(spec.agent, "agency-developer");
+        assert_eq!(spec.env["KIT_TOKEN_OPERATOR"], "glpat-x");
+        assert_eq!(
+            serde_json::to_value(spec.workdir).unwrap(),
+            json!({"kind": "clone", "url": "https://example.com/repo.git", "ref": "main"})
+        );
     }
 
     #[tokio::test]
@@ -1703,6 +1767,48 @@ mod wire_pins {
                 "the stored row carries no workdir; a real backend create is not reached here"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_top_level_create_key_is_ignored() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let raw = json!({
+            "name": "with-future-key",
+            "agent": "echo",
+            "futureTopLevelKey": {"any": "shape"}
+        });
+        let (status, created) = call(
+            state.clone(),
+            post("/v1/sessions", Some("global-token"), &raw.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["name"], json!("with-future-key"));
+        let id = created["id"].as_str().unwrap();
+        let record = state.registry.get(id).unwrap().unwrap();
+        assert!(!record.extra.contains_key("futureTopLevelKey"));
+    }
+
+    #[tokio::test]
+    async fn create_refuses_env_naming_a_runtime_secret_with_400() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let raw = json!({
+            "agent": "echo",
+            "env": {"SOME_TOKEN": "global-token"}
+        });
+        let (status, body) = call(
+            state.clone(),
+            post("/v1/sessions", Some("global-token"), &raw.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains("SOME_TOKEN"), "{error}");
+        assert!(!error.contains("global-token"), "the secret leaks: {error}");
+        let (_, listed) = call(state, get("/v1/sessions", Some("global-token"))).await;
+        assert_eq!(listed, json!({"sessions": []}), "no session was created");
     }
 
     fn seed_attach_session(
@@ -1855,6 +1961,85 @@ mod wire_pins {
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "{route}: {body:?}");
             assert_eq!(body, format!("session {id} is stopped"), "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_token_with_work_gets_its_work_back() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let token = crate::test_support::connect_token(&state).await;
+        let (status, created) = call(
+            state,
+            post(
+                "/v1/sessions",
+                Some(&token),
+                &json!({
+                    "agent": "echo",
+                    "work": { "prompt": "write a test" },
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["work"]["prompt"], json!("write a test"));
+        assert_eq!(created["agent"], json!("echo"));
+        for key in [
+            "env",
+            "envSealed",
+            "bag",
+            "bagSealed",
+            "homeToken",
+            "homeTokenSealed",
+        ] {
+            assert!(created.get(key).is_none(), "{key} leaked: {created}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_routes_answer_the_shared_view() {
+        let dir = tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut record = parse_record(
+            &json!({
+                "id": "s-life",
+                "name": "life",
+                "agent": "echo",
+                "backend": "test",
+                "status": "idle",
+                "createdAt": "2026-12-01T00:00:00.000Z"
+            }),
+            &[],
+        );
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-life-secret".into());
+        upsert_record(dir.path(), &record);
+        for route in ["suspend", "resume", "stop"] {
+            let (status, body) = call(
+                state.clone(),
+                post(
+                    &format!("/v1/sessions/s-life/{route}"),
+                    Some("global-token"),
+                    "",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert_eq!(body["id"], json!("s-life"), "{route}");
+            assert_eq!(body["agent"], json!("echo"), "{route}");
+            assert!(!body.to_string().contains("glpat-life-secret"), "{route}");
+            for key in [
+                "env",
+                "envSealed",
+                "bag",
+                "bagSealed",
+                "homeToken",
+                "homeTokenSealed",
+            ] {
+                assert!(body.get(key).is_none(), "{route} carries {key}: {body}");
+            }
         }
     }
 }

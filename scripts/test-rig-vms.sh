@@ -93,12 +93,6 @@ vm_lxc_relpath() {
   esac
 }
 
-vm_skip_duplicate() {
-  local fp1="$3"
-  local fp2="$4"
-  [ -n "$fp1" ] && [ "$fp1" = "$fp2" ]
-}
-
 vm_cache_dir() {
   printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/rig/vm-images"
 }
@@ -123,13 +117,6 @@ vm_cached_disk() {
     ln "$legacy" "$dest" 2>/dev/null || mv "$legacy" "$dest"
   fi
   printf '%s\n' "$dest"
-}
-
-vm_cleanup_targets() {
-  local t
-  for t in "$@"; do
-    printf 'rm -f %s\n' "$t"
-  done
 }
 
 vm_parse_args() {
@@ -440,13 +427,6 @@ vm_ssh_user_for() {
   printf 'root\n'
 }
 
-vm_needs_disk_inject() {
-  case "$1" in
-    nixos | gentoo) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 vm_debugfs_bin() {
   if command -v debugfs >/dev/null 2>&1; then
     command -v debugfs
@@ -677,15 +657,6 @@ vm_lxc_latest() {
     return 1
   fi
   printf '%s\n' "$dates"
-}
-
-vm_disk_url() {
-  local guest="$1"
-  local arch="$2"
-  local relpath date
-  relpath="$(vm_lxc_relpath "$guest" "$arch")"
-  date="$(vm_lxc_latest "$relpath")"
-  printf '%s/%s/%s/disk.qcow2\n' "$VM_LXC_BASE" "$relpath" "$date"
 }
 
 vm_guest_bootstrap_script() {

@@ -15,9 +15,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::RigError;
-use crate::oci::layer::{
-    encode_store_path, sha256_digest, store_path_base, EncodedLayer, LAYER_MEDIA_TYPE,
-};
+use crate::oci::layer::{encode_store_path, sha256_digest, store_path_base, EncodedLayer};
 use crate::oci::manifest::{
     canonical_json, store_path_layer, Descriptor, ImageManifest, StorePathInfo,
     AGENT_ARTIFACT_TYPE, ANNOTATION_HOME, ANNOTATION_ROOT, ANNOTATION_TITLE, CONFIG_MEDIA_TYPE,
@@ -50,6 +48,11 @@ impl ImageConfig {
         } else {
             AGENT_ARTIFACT_TYPE
         }
+    }
+
+    /// Refuse a config that names anything but store paths as its roots.
+    pub fn check(&self) -> Result<(), RigError> {
+        Ok(rig_nix::store_path::check_all(&self.roots())?)
     }
 
     /// The store paths the image is built from: its closure roots.
@@ -189,16 +192,20 @@ impl BlobStore {
     }
 
     /// Encode a layer into a staging file named after `label`, then move it
-    /// under its digest.
+    /// under its digest. The staging name is unique per call: images encoded at
+    /// the same time share store paths, and two writers of one file would leave
+    /// the second without anything to move.
     pub fn put_layer(
         &self,
         label: &str,
         encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<EncodedLayer>,
     ) -> io::Result<EncodedLayer> {
-        let staging = self
-            .root
-            .join("tmp")
-            .join(format!("{label}.{}", std::process::id()));
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let staging = self.root.join("tmp").join(format!(
+            "{label}.{}.{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -281,10 +288,6 @@ pub fn build_image(
         layers,
         annotations,
     );
-    debug_assert!(manifest
-        .layers
-        .iter()
-        .all(|l| l.media_type == LAYER_MEDIA_TYPE));
     blobs
         .put(&manifest.media_type, &manifest.to_bytes())
         .map_err(|e| RigError::new(format!("cannot write the image manifest: {e}")))?;
@@ -393,6 +396,30 @@ mod tests {
     }
 
     #[test]
+    fn images_encoded_at_once_may_share_store_paths() {
+        let (store, infos) = store_with_paths(&["shared", "other"]);
+        let cache = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::new(cache.path());
+        let shared = &infos[0].store_path;
+        let source = store_path_source(Some(store.path()), shared);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    // Every thread is past the "is it cached" check before the
+                    // first one moves its file into place.
+                    blobs
+                        .put_layer("shared", |out| {
+                            start.wait();
+                            encode_store_path(&source, shared, out)
+                        })
+                        .unwrap();
+                });
+            }
+        });
+    }
+
+    #[test]
     fn a_cached_layer_is_not_encoded_again() {
         let (store, infos) = store_with_paths(&["bash"]);
         let cache = tempfile::tempdir().unwrap();
@@ -423,17 +450,6 @@ mod tests {
     #[ignore = "needs nix and a real store path"]
     fn a_real_closure_digests_the_same_twice() {
         let path = crate::core::env::var("RIG_TEST_STORE_PATH").expect("RIG_TEST_STORE_PATH");
-        let closure: Vec<StorePathInfo> =
-            rig_nix::path_info::closure(std::slice::from_ref(&path), None)
-                .unwrap()
-                .into_iter()
-                .map(|info| StorePathInfo {
-                    store_path: info.path,
-                    nar_hash: info.nar_hash,
-                    nar_size: info.nar_size,
-                    references: info.references,
-                })
-                .collect();
         let config = ImageConfig {
             kind: "layer".into(),
             name: "real".into(),
@@ -441,6 +457,7 @@ mod tests {
             store_path: Some(path),
             materialize_store_path: None,
         };
+        let closure = closure_of(&config, None).unwrap();
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();

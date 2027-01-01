@@ -68,7 +68,6 @@ mod tests {
     fn prefers_env_before_path() {
         let env = |key: &str| match key {
             "NIX" => Some("/custom/nix".to_string()),
-            "PATH" => None,
             _ => None,
         };
         let which = |_: &str| Some(PathBuf::from("/path/nix"));

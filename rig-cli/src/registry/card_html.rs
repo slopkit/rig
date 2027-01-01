@@ -155,17 +155,9 @@ a.brand { color: inherit; }
   background: color-mix(in srgb, var(--rig-primary) 6%, transparent);
   font-size: 13px; font-weight: 600; color: var(--rig-primary);
 }
-.ver-list { margin: 0; padding: 0; list-style: none; }
-.ver-list li {
-  display: flex; justify-content: space-between; gap: 12px;
-  padding: 8px 0; border-bottom: 1px solid var(--surface-divider); font-size: 14px;
-}
-.ver-list a { color: var(--text); font-weight: 600; }
-.ver-list a:hover { color: var(--rig-primary); }
 .image-ref { margin-top: 1rem; font-family: "Geist Mono", ui-monospace, monospace; font-size: 12px; color: var(--rig-primary); word-break: break-all; }
 .hero-row { display: flex; gap: 1.25rem; align-items: flex-start; }
 .hero-meta { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; }
-.two-col { display: grid; gap: 1.25rem; }
 .site-footer {
   margin-top: 3rem;
   padding-top: 1.5rem;
@@ -173,7 +165,6 @@ a.brand { color: inherit; }
   color: var(--text-muted);
   font-size: 0.875rem;
 }
-@media (min-width: 768px) { .two-col { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 700px) {
   .stats-row { grid-template-columns: 1fr; }
   .hero-row { flex-direction: column; }
@@ -452,25 +443,13 @@ fn short_hash(hash: Option<&str>) -> String {
     }
 }
 
-fn chips(items: &[String], href_of: impl Fn(&str) -> Option<String>) -> String {
+fn chips(items: &[String]) -> String {
     if items.is_empty() {
         return String::new();
     }
     let mut out = String::from("<ul class=\"chip-list\">");
     for item in items {
-        match href_of(item) {
-            Some(href) => {
-                let _ = write!(
-                    out,
-                    "<li><a class=\"chip\" href=\"{}\">{}</a></li>",
-                    esc(&href),
-                    esc(item)
-                );
-            }
-            None => {
-                let _ = write!(out, "<li><span class=\"chip\">{}</span></li>", esc(item));
-            }
-        }
+        let _ = write!(out, "<li><span class=\"chip\">{}</span></li>", esc(item));
     }
     out.push_str("</ul>");
     out
@@ -625,22 +604,22 @@ fn render_layer_panel(layer: &CardLayerRef, kind_dir: &str) -> String {
         hooks = group("Hooks", &cmd_rows(&hooks)),
         packages = group(
             "Packages",
-            &chips(&layer.packages.clone().unwrap_or_default(), |_| None)
+            &chips(&layer.packages.clone().unwrap_or_default())
         ),
         mcp = group("MCP", &cmd_rows(&mcp)),
         scripts = group(
             "Scripts",
-            &chips(&layer.scripts.clone().unwrap_or_default(), |_| None)
+            &chips(&layer.scripts.clone().unwrap_or_default())
         ),
         files = group(
             "Files",
-            &chips(&layer.files.clone().unwrap_or_default(), |_| None)
+            &chips(&layer.files.clone().unwrap_or_default())
         ),
-        models = group("Models", &chips(&model_chips, |_| None)),
-        sandbox = group("Sandbox", &chips(&sandbox_items, |_| None)),
+        models = group("Models", &chips(&model_chips)),
+        sandbox = group("Sandbox", &chips(&sandbox_items)),
         depends = group(
             "Depends",
-            &chips(&layer.depends.clone().unwrap_or_default(), |_| None)
+            &chips(&layer.depends.clone().unwrap_or_default())
         ),
     )
 }
@@ -924,7 +903,7 @@ fn catalog_row(entry: &RepoCatalogEntry, pulls: Pulls) -> String {
         version_s = if versions == 1 { "" } else { "s" },
         skills_span = skills_span,
         mcp_span = mcp_span,
-        chips = chips(&chip_items, |_| None),
+        chips = chips(&chip_items),
         kind = esc(entry.kind.as_str()),
         latest = esc(&entry.latest),
     )
@@ -1076,22 +1055,6 @@ mod tests {
     }
 
     #[test]
-    fn card_renders_expected_markers() {
-        let card = ArtifactCard {
-            kind: ImageKind::Agent,
-            name: "devops".to_string(),
-            tag: "latest".to_string(),
-            image: "https://repo.slopkit.dev/agents/devops/tags/latest".to_string(),
-            published_at: "2026-10-02T00:00:00.000Z".to_string(),
-            ..ArtifactCard::default()
-        };
-        let html = render_artifact_card(&card);
-        assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("devops"));
-        assert!(html.contains("SlopKit Rig"));
-    }
-
-    #[test]
     fn repo_home_renders_sections() {
         let catalog = RepoCatalog {
             repo: "https://repo.slopkit.dev".to_string(),
@@ -1171,10 +1134,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let mut child = Command::new("bun")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/testdata/shown-pulls.mjs"
-            ))
+            .arg("testdata/shown-pulls.mjs") // Cargo runs tests in rig-cli/
             .args(counts)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

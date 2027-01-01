@@ -1,7 +1,3 @@
----
-mr_iid: 219
----
-# Format the five core composition Nix files and delete their nixfmt waivers
 
 ## Problem statement
 

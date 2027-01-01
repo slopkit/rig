@@ -1,4 +1,4 @@
-//! Locate agent/layer config for `rig publish <ref|path> [path]`.
+//! Locate agent/layer config for `rig publish <ref|path> [--path DIR]`.
 //!
 //! Port of `rig/src/lib/push-source.ts`. When a path is omitted the current
 //! directory (then the workspace) is searched. Flake kind detection goes
@@ -43,10 +43,7 @@ fn kind_from_workspace_path(kit_root: &Path, dir: &Path) -> Option<ImageKind> {
     let rel = dir.strip_prefix(absolute(kit_root)).ok()?;
     let mut parts = rel.components();
     let first = parts.next()?.as_os_str().to_str()?;
-    let second = parts.next()?;
-    if second.as_os_str().is_empty() {
-        return None;
-    }
+    parts.next()?;
     match first {
         "agents" => Some(ImageKind::Agent),
         "layers" => Some(ImageKind::Layer),
@@ -176,7 +173,7 @@ fn kind_hint_from_dest(dest: &str) -> Option<ImageKind> {
     }
 }
 
-/// Resolve `rig publish <image> [path]` to a canonical image ref.
+/// Resolve `rig publish <image> [--path DIR]` to a canonical image ref.
 pub fn resolve_push_image(
     dest: &str,
     path: Option<&str>,

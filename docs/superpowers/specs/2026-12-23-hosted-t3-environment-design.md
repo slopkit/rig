@@ -4,6 +4,8 @@
 **Date:** 2026-12-23
 **Related:** [ADR: T3 Code box](../../adr/2026-12-19-t3-code-box-adr.md) (amended by this design), [rig box](./2026-12-19-rig-box-design.md), [agents as models](./2026-12-19-acp-agents-as-models-design.md), [editor ACP proxy](./2026-10-31-editor-acp-proxy-design.md)
 
+**Amended 2026-12-27:** the T3-specific parts of the runtime (the reserved user, the token, the home mapping, the release cache in section 3) became [personal homes](../../adr/2026-12-27-personal-homes-adr.md), which the `t3-env` layer declares. Behaviour for a holder is the same.
+
 ## Goal
 
 A token holder adds the hosted runtime (`rig-runtime.slopkit.dev`) to T3 Code
@@ -299,7 +301,7 @@ download, and `t3 serve` ran from the read-only bind.
 - `lifecycle` as in section 3, and T3's provider seeded into
   `~/.t3/userdata/settings.json` on first start (`providerInstances.rig`:
   `commandPath` = the layer's `rig`, `commandArgs = ["acp"]`), with the same
-  guard as `rigbox::t3_settings`.
+  guard as `layers/t3-env/box/settings.rs`.
 
 The hosted runner's catalog (`[acp] agents` in `RIG_USER_CONFIG`) lists the
 agents T3's model picker offers and leaves `t3-env` out; the SSH login resolves

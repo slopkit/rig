@@ -151,6 +151,11 @@ async fn mint(
         return no_jwt();
     };
     let request = body.map(|Json(body)| body).unwrap_or_default();
+    // The keys log in as the new token at once, the home follows below.
+    let _handing_over = match request.replaces {
+        Some(_) => Some(crate::homes::HANDING_OVER.write().await),
+        None => None,
+    };
     match bags.mint(&token, request) {
         Ok(minted) => {
             // The minter always sees what it minted: a child descends from
@@ -165,6 +170,7 @@ async fn mint(
                 // The replaced token's sessions move first, so retiring its
                 // descendants' below never reaches them.
                 let moved = hand_over(&state, old, &minted.jti).await;
+                crate::ssh_server::recheck_logins();
                 let descendants: Vec<String> = minted
                     .revoked
                     .iter()
@@ -192,20 +198,15 @@ async fn mint(
 /// whose token was rotated keeps its threads. Returns how many moved; a store
 /// failure is logged and counts none.
 async fn hand_over(state: &AppState, old: &str, new: &str) -> usize {
-    let registry = state.registry.clone();
-    let (old, new) = (old.to_string(), new.to_string());
-    let moved = tokio::task::spawn_blocking(move || {
-        registry.transfer_token_sessions(&old, &new).map_err(|err| {
+    match state.registry.transfer_token_sessions(old, new).await {
+        Ok(ids) => ids.len(),
+        Err(err) => {
             tracing::warn!(
                 "token {new} replaces {old}: sessions not moved: {}",
                 err.message
             );
-        })
-    })
-    .await;
-    match moved {
-        Ok(Ok(ids)) => ids.len(),
-        _ => 0,
+            0
+        }
     }
 }
 
@@ -273,6 +274,7 @@ pub(crate) async fn retire_sessions(
     jtis: &[String],
     opaque_id: Option<&str>,
 ) -> Vec<String> {
+    crate::ssh_server::recheck_logins();
     let ids = match state.registry.sessions_created_by(jtis, opaque_id) {
         Ok(ids) => ids,
         Err(err) => {
@@ -337,14 +339,6 @@ async fn unset_secret(
     }
 }
 
-/// A JWT's bag as a session receives it: `None` for any other credential.
-pub(crate) fn session_bag(
-    state: &AppState,
-    token: &Token,
-) -> Result<Option<rig_runtime_core::session::SessionBag>, rig_core::core::error::RigError> {
-    state.tokens.session_bag(token)
-}
-
 /// How often one token's request re-resolves every session it created, on a
 /// route that names none (`/v1/acp`).
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -362,12 +356,8 @@ enum Reach {
 }
 
 fn reach(path: &str) -> Option<Reach> {
-    if let Some(rest) = path.strip_prefix("/v1/sessions/") {
-        let id = rest.split('/').next().unwrap_or("");
-        if !id.is_empty() && id != "by-name" && id != "import" {
-            return Some(Reach::Session(id.to_string()));
-        }
-        return None;
+    if let Some(id) = crate::auth::session_path_segment(path) {
+        return crate::auth::is_session_id_segment(id).then(|| Reach::Session(id.to_string()));
     }
     (path == "/v1/acp" || path.starts_with("/v1/acp/")).then_some(Reach::Sweep)
 }
@@ -439,7 +429,7 @@ fn refresh(state: &AppState, raw: &str, reach: Reach) {
     if ids.is_empty() {
         return;
     }
-    let values: BTreeMap<String, String> = match session_bag(state, &token) {
+    let values: BTreeMap<String, String> = match state.tokens.session_bag(&token) {
         Ok(Some(bag)) => bag.values,
         _ => return,
     };
@@ -456,9 +446,7 @@ mod tests {
     use crate::test_support::{
         call, connect_token, delete, get, mint_jwt, post, seed_owned, test_state,
     };
-    use axum::http::StatusCode;
     use rig_runtime_core::session::SessionStatus;
-    use serde_json::json;
 
     #[test]
     fn requests_reach_the_session_they_name() {

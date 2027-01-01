@@ -120,6 +120,38 @@ let
       + "    })().catch(() => {});\n"
       + "    return () => controller.abort();\n";
 
+  # The `permissions` rules below hide the tools, but a workdir's own
+  # `opencode.json` comes after them and can allow every tool again. This
+  # holds whatever the workdir says.
+  onlyLayerToolsBlock =
+    if !disableNativeTools then
+      ""
+    else
+      "    const layerTools = new Set(${builtins.toJSON toolNames});\n"
+      + "    await ctx.session.hook('context', async (event) => {\n"
+      + "      event.tools = Object.fromEntries(Object.entries(event.tools).filter(([name]) => layerTools.has(name)));\n"
+      + "    });\n"
+      + "    await ctx.tool.hook('execute.before', async (event) => {\n"
+      + "      if (!layerTools.has(event.tool)) throw new Error('this agent has no tool ' + event.tool);\n"
+      + "    });\n";
+  # `system` holds OpenCode's own prompt, every AGENTS.md, the skill and MCP
+  # guidance, the date and the paths. What changes in those later arrives as
+  # a system message inside the conversation.
+  systemPromptBlock =
+    if conversation.systemPrompt == null then
+      ""
+    else
+      let
+        parts = lib.optional (conversation.systemPrompt != "") {
+          type = "text";
+          text = conversation.systemPrompt;
+        };
+      in
+      "    await ctx.session.hook('context', async (event) => {\n"
+      + "      event.system = ${builtins.toJSON parts};\n"
+      + "      event.messages = event.messages.filter((message) => message.role !== 'system');\n"
+      + "    });\n";
+
   # An OpenCode 2.x plugin (`{ id, setup(ctx) }`), found by OpenCode in
   # `.opencode/plugins/`. It imports nothing from npm.
   plugin = ''
@@ -131,7 +163,7 @@ let
     export default {
       id: "rig.kit-hooks",
       async setup(ctx) {
-    ${toolBeforeBlock}${toolAfterBlock}${promptBlock}${permissionBlock}${eventBlock}  },
+    ${onlyLayerToolsBlock}${systemPromptBlock}${toolBeforeBlock}${toolAfterBlock}${promptBlock}${permissionBlock}${eventBlock}  },
     };
   '';
 
@@ -170,6 +202,29 @@ let
         };
       '';
 
+  # OpenCode counts a turn's cost from `cost`, and compacts from
+  # `limit.context`. A model it does not know has neither: the turn then costs
+  # 0, and nothing that limits spending sees it. OpenCode has one price per
+  # model, so `peak` is left out and a call in the peak hours counts as the
+  # base price.
+  mapModel =
+    kind: m:
+    {
+      inherit (m) name;
+    }
+    // lib.optionalAttrs (m ? cost) {
+      cost = {
+        inherit (m.cost) input output;
+        cache = {
+          read = m.cost.cacheRead;
+          write = m.cost.cacheWrite;
+        };
+      };
+    }
+    // lib.optionalAttrs (kind != "anthropic" && m ? contextWindow) {
+      limit.context = m.contextWindow;
+    };
+
   # Native OpenCode 2.x provider config. The openai-compatible package is
   # built into OpenCode, so nothing is installed from npm at startup. An
   # `anthropic` provider names no package: OpenCode then takes its package,
@@ -192,7 +247,7 @@ let
     kindConfig
     // {
       inherit (p) name;
-      models = lib.mapAttrs (_: m: { inherit (m) name; }) p.models;
+      models = lib.mapAttrs (_: mapModel p.kind) p.models;
     }
     // lib.optionalAttrs (p.apiKeyEnv != null) { env = [ p.apiKeyEnv ]; }
     // lib.optionalAttrs (settings != { }) { inherit settings; };

@@ -1,0 +1,13 @@
+{
+  // The published package only: Node does not strip types under node_modules.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "types": [],
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src"]
+}

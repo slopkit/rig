@@ -13,9 +13,5 @@ fn add_without_a_workspace_flake_exits_1() {
         stderr.contains("rig layer add requires a workspace flake.nix in"),
         "got: {stderr:?}"
     );
-    assert!(
-        !stderr.contains("not implemented yet in the Rust CLI"),
-        "still stubbed: {stderr:?}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

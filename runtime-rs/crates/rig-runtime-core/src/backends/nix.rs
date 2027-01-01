@@ -21,7 +21,7 @@ use rig_core::registry::pull::{
 };
 use rig_core::registry::store_trust::{is_trusted_pull, TRUSTED_REGISTRIES_ENV};
 use rig_nix::build::build_out_path;
-use rig_nix::eval::eval_catalog;
+use rig_nix::eval::{eval_agent_names, eval_catalog, eval_one_agent, AgentMeta, Catalog};
 use rig_nix::system::host_nix_system;
 
 use crate::backends::{ensure_suspendable, Backend, Capabilities, Fetch};
@@ -55,8 +55,6 @@ enum AgentSource {
     Image(String),
     Catalog(String),
 }
-
-use crate::backends::Fetch as Registries;
 
 /// A root runtime fetches an image as itself, on the pod network: a tenant's
 /// ref naming any host would reach LAN, cluster and metadata addresses and
@@ -96,6 +94,38 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     } else {
         AgentSource::Image(format!("{trimmed}:latest"))
     }
+}
+
+/// The workspace agent `name`, by its directory name, in any case. `alone`
+/// evaluates one agent. When it does not answer, `names` tells whether the
+/// agent is absent or written in another case. Whatever those leave open, a
+/// broken agent above all, the whole `catalog` decides, and its error is the
+/// one to show.
+fn catalog_agent(
+    name: &str,
+    alone: impl Fn(&str) -> Result<AgentMeta, rig_nix::Error>,
+    names: impl FnOnce() -> Result<BTreeMap<String, String>, rig_nix::Error>,
+    catalog: impl FnOnce() -> Result<Catalog, rig_nix::Error>,
+) -> Result<AgentMeta, RigError> {
+    if let Ok(agent) = alone(name) {
+        return Ok(agent);
+    }
+    let missing = || RigError::new(format!("agent '{name}' is not in the workspace catalog"));
+    if let Some(names) = names().ok().filter(|names| !names.contains_key(name)) {
+        let key = names.keys().find(|key| key.eq_ignore_ascii_case(name));
+        if let Ok(agent) = alone(key.ok_or_else(missing)?) {
+            return Ok(agent);
+        }
+    }
+    let mut agents = catalog()?.agents;
+    if let Some(agent) = agents.remove(name) {
+        return Ok(agent);
+    }
+    agents
+        .into_iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, agent)| agent)
+        .ok_or_else(missing)
 }
 
 /// A root runtime evaluates and builds a catalog as root, with no sandbox and
@@ -151,7 +181,7 @@ impl NixBackend {
         agent: &str,
         workspace: Option<&str>,
         pull: Option<PullPolicy>,
-        registries: Registries,
+        registries: Fetch,
     ) -> Result<ResolvedOutputs, RigError> {
         let backend = NixBackend {
             workspace_root: match workspace {
@@ -171,15 +201,15 @@ impl NixBackend {
                 session_agent_source(&agent, &backend.workspace_root)
             };
             match source {
-                AgentSource::Image(reference) if registries == Registries::StoreOnly => {
+                AgentSource::Image(reference) if registries == Fetch::StoreOnly => {
                     backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), registries)
                 }
                 AgentSource::Image(reference) => {
                     backend.resolve_image_outputs(&reference, pull, registries)
                 }
-                AgentSource::Catalog(_) if registries == Registries::StoreOnly => Err(
-                    RigError::new("an unauthenticated request builds no catalog agent"),
-                ),
+                AgentSource::Catalog(_) if registries == Fetch::StoreOnly => Err(RigError::new(
+                    "an unauthenticated request builds no catalog agent",
+                )),
                 AgentSource::Catalog(name) => {
                     catalog_build_refusal(&backend.workspace_root, &backend.data_dir)?;
                     backend.resolve_catalog_outputs(&name)
@@ -194,7 +224,7 @@ impl NixBackend {
         &self,
         reference: &str,
         pull: Option<PullPolicy>,
-        registries: Registries,
+        registries: Fetch,
     ) -> Result<ResolvedOutputs, RigError> {
         if !is_session_image_ref(reference) {
             return Err(RigError::new(format!("not an image ref: {reference}")));
@@ -253,12 +283,12 @@ impl NixBackend {
         &self,
         reference: &str,
         system: rig_nix::system::NixSystem,
-        registries: Registries,
+        registries: Fetch,
     ) -> Result<(PullResult, RealizedImage), RigError> {
         match registries {
-            Registries::Any => {}
-            Registries::Trusted => untrusted_pull_refusal(reference)?,
-            Registries::StoreOnly => {
+            Fetch::Any => {}
+            Fetch::Trusted => untrusted_pull_refusal(reference)?,
+            Fetch::StoreOnly => {
                 return Err(RigError::new(format!(
                     "{reference} is not in this runtime's store"
                 )))
@@ -319,20 +349,12 @@ impl NixBackend {
     }
 
     fn resolve_catalog_outputs(&self, name: &str) -> Result<ResolvedOutputs, RigError> {
-        let catalog = eval_catalog(&self.workspace_root)?;
-        let resolved = catalog
-            .agents
-            .get(name)
-            .or_else(|| {
-                catalog
-                    .agents
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| value)
-            })
-            .ok_or_else(|| {
-                RigError::new(format!("agent '{name}' is not in the workspace catalog"))
-            })?;
+        let resolved = catalog_agent(
+            name,
+            |key| eval_one_agent(&self.workspace_root, key),
+            || eval_agent_names(&self.workspace_root),
+            || eval_catalog(&self.workspace_root),
+        )?;
         let resolved_name = if resolved.name.is_empty() {
             name.to_string()
         } else {
@@ -361,6 +383,7 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
+        session.log_missing_secrets();
         // Its network before any of its processes: public addresses for the
         // operator's names, and the rules scoped to its image and tenant.
         crate::session_net::refresh_public_hosts(false).await;
@@ -470,7 +493,7 @@ async fn prepare_dev_env(data_dir: &Path, session_id: &str, fs: &crate::session_
         // runtime evaluates nothing there.
         note_process(
             session_id,
-            "[rig-runtime] no workspace environment: the workdir is a T3 home mapping",
+            "[rig-runtime] no workspace environment: the workdir is a home mapping",
         );
         return;
     }
@@ -569,7 +592,7 @@ impl Backend for NixBackend {
                     &spec.agent,
                     spec.workspace.as_deref(),
                     spec.pull,
-                    Registries::for_tenants(&tenants),
+                    Fetch::for_tenants(&tenants),
                 )
                 .await?;
             // Live until the registry writes the record that names them
@@ -741,9 +764,7 @@ impl Backend for NixBackend {
     }
 
     async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        stop_session_services(record).await;
-        stop_secret_guard_socket(&record.id);
-        crate::session_ns::stop_session_namespace(&record.id);
+        self.park(record).await?;
         record.status = SessionStatus::Stopped;
         Ok(())
     }
@@ -798,6 +819,239 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn a_catalog_agent_is_evaluated_alone_and_a_broken_one_has_the_catalogs_error() {
+        let agent = || AgentMeta {
+            name: "echo".to_string(),
+            ..Default::default()
+        };
+        let alone = |key: &str| match key {
+            "Echo" => Ok(agent()),
+            _ => Err(rig_nix::Error::new("not there or broken")),
+        };
+        let names = || {
+            Ok(["Echo", "Broken"]
+                .map(|key| (key.to_string(), key.to_string()))
+                .into())
+        };
+        let unasked = || panic!("asked for the whole catalog");
+        let found = catalog_agent("Echo", alone, || panic!("asked for every name"), unasked);
+        assert_eq!(found.unwrap().name, "echo");
+        let other_case = catalog_agent("echo", alone, names, unasked);
+        assert_eq!(other_case.unwrap().name, "echo");
+        let missing = catalog_agent("nope", alone, names, unasked);
+        assert_eq!(
+            missing.unwrap_err().message,
+            "agent 'nope' is not in the workspace catalog"
+        );
+        for broken in ["Broken", "broken"] {
+            let whole = || Err(rig_nix::Error::new("what nix says"));
+            let err = catalog_agent(broken, alone, names, whole).unwrap_err();
+            assert_eq!(err.message, "what nix says");
+        }
+        // No names to go by: the whole catalog answers, as it always did.
+        let whole = || {
+            Ok(Catalog {
+                agents: [("Echo".to_string(), agent())].into(),
+                ..Default::default()
+            })
+        };
+        let no_names = || Err(rig_nix::Error::new("no names"));
+        let broken = |_: &str| Err(rig_nix::Error::new("no"));
+        assert_eq!(
+            catalog_agent("ECHO", broken, no_names, whole).unwrap().name,
+            "echo"
+        );
+    }
+
+    /// The quick lookups against the whole evaluation, with a real nix: over
+    /// this repository's own agents, and over small flakes that are broken or
+    /// odd in one place each. The same names, fields and error texts.
+    #[test]
+    #[ignore = "needs nix, and evaluates this repository's whole catalog"]
+    fn quick_lookups_answer_what_the_whole_catalog_answers() {
+        use rig_core::session::agent::{resolve_agent_name, resolve_session_agent};
+        use rig_nix::eval::{eval_agent_summaries, eval_layer_summaries};
+        let good = |name: &str| {
+            format!(
+                r#"{{ name = "{name}"; description = "d"; compose = [ "base" ]; publish = false; }}"#
+            )
+        };
+        let layer = r#"{ name = "base"; description = "b"; compose = [ ]; publish = true; }"#;
+        let flake = |agents: &str, layers: &str| {
+            format!("{{ outputs = _: {{ rig.catalog = {{ agents = {{ {agents} }}; layers = {{ {layers} }}; }}; }}; }}")
+        };
+        let base = format!("base = {layer};");
+        let one = format!("a = {};", good("a"));
+        let flakes = [
+            (
+                "healthy",
+                flake(&format!("{one} B = {};", good("B")), &base),
+            ),
+            (
+                "renamed",
+                flake(&format!("{one} dir = {};", good("other")), &base),
+            ),
+            (
+                "swapped",
+                flake(&format!("a = {}; b = {};", good("b"), good("a")), &base),
+            ),
+            ("empty", flake("", "")),
+            (
+                "odd-name",
+                flake(&format!(r#"{one} "x%y z" = {};"#, good("x%y z")), &base),
+            ),
+            (
+                "throws",
+                flake(&format!(r#"{one} bad = throw "bad agent";"#), &base),
+            ),
+            (
+                "field-throws",
+                flake(
+                    &format!(
+                        r#"{one} bad = {} // {{ skills = throw "bad skill"; }};"#,
+                        good("bad")
+                    ),
+                    &base,
+                ),
+            ),
+            (
+                "name-throws",
+                flake(
+                    &format!(
+                        r#"{one} bad = {} // {{ name = throw "bad name"; }};"#,
+                        good("bad")
+                    ),
+                    &base,
+                ),
+            ),
+            (
+                "null-field",
+                flake(
+                    &format!("{one} bad = {} // {{ compose = null; }};", good("bad")),
+                    &base,
+                ),
+            ),
+            (
+                "bare",
+                flake(r#"a = { name = "a"; };"#, r#"base = { name = "base"; };"#),
+            ),
+            ("layer-throws", flake(&one, r#"base = throw "bad layer";"#)),
+            ("undefined", flake("a = nowhere;", &base)),
+            ("no-catalog", "{ outputs = _: { }; }".to_string()),
+            (
+                "no-agents",
+                "{ outputs = _: { rig.catalog.layers = { }; }; }".to_string(),
+            ),
+            ("syntax", "{ outputs = _: {".to_string()),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut roots = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")];
+        for (name, text) in &flakes {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("flake.nix"), text).unwrap();
+            roots.push(root);
+        }
+        let mut compared = 0;
+        for root in &roots {
+            let whole = eval_catalog(root);
+            let at = root.file_name().unwrap_or_default().to_string_lossy();
+            let error = |err: &rig_nix::Error| err.message.clone();
+            let mut inputs: Vec<String> =
+                ["a", "A", "b", "bad", "other", "dir", "x%y z", "%61", "nope"]
+                    .map(str::to_string)
+                    .into();
+            if let Ok(catalog) = &whole {
+                inputs.extend(catalog.agents.keys().cloned());
+                // Where a kind is missing the listing takes the whole catalog.
+                let agents = match eval_agent_summaries(root) {
+                    Err(_) if catalog.agents.is_empty() => Default::default(),
+                    agents => agents.unwrap(),
+                };
+                let layers = eval_layer_summaries(root).unwrap();
+                assert!(agents.keys().eq(catalog.agents.keys()), "{at}");
+                assert!(layers.keys().eq(catalog.layers.keys()), "{at}");
+                for (key, agent) in &catalog.agents {
+                    let quick = &agents[key];
+                    assert_eq!(
+                        (&quick.compose, quick.publish),
+                        (&agent.compose, agent.publish),
+                        "{at}"
+                    );
+                }
+                for (key, layer) in &catalog.layers {
+                    let quick = &layers[key];
+                    assert_eq!(
+                        (&quick.description, &quick.compose, quick.publish),
+                        (&layer.description, &layer.compose, layer.publish),
+                        "{at}"
+                    );
+                }
+            }
+            for input in &inputs {
+                let itself = eval_one_agent(root, input).is_ok();
+                let cli = resolve_session_agent(root, dir.path(), input)
+                    .map(|found| found.agent)
+                    .map_err(|err| err.message);
+                let runtime = catalog_agent(
+                    input,
+                    |key| eval_one_agent(root, key),
+                    || eval_agent_names(root),
+                    || eval_catalog(root),
+                )
+                .map(|agent| (agent.name, agent.avatar))
+                .map_err(|err| err.message);
+                match &whole {
+                    Ok(catalog) => {
+                        let names: Vec<String> = catalog
+                            .agents
+                            .values()
+                            .map(|agent| agent.name.clone())
+                            .collect();
+                        let old = resolve_agent_name(input, &names).map_err(|err| err.message);
+                        assert_eq!(cli, old, "{at}: {input}");
+                        let old = catalog
+                            .agents
+                            .get(input)
+                            .or_else(|| {
+                                let mut agents = catalog.agents.iter();
+                                agents
+                                    .find(|(key, _)| key.eq_ignore_ascii_case(input))
+                                    .map(|(_, agent)| agent)
+                            })
+                            .map(|agent| (agent.name.clone(), agent.avatar.clone()))
+                            .ok_or(format!("agent '{input}' is not in the workspace catalog"));
+                        assert_eq!(runtime, old, "{at}: {input}");
+                    }
+                    // Another agent's fault: this one may answer, or be named
+                    // as absent when every name could be read.
+                    Err(_) if itself || input.eq_ignore_ascii_case("a") => {}
+                    Err(err) => {
+                        let absent = eval_agent_names(root).is_ok_and(|names| {
+                            !names.keys().any(|key| key.eq_ignore_ascii_case(input))
+                        });
+                        if absent {
+                            assert!(
+                                cli.unwrap_err().starts_with("unknown agent"),
+                                "{at}: {input}"
+                            );
+                            assert!(
+                                runtime.unwrap_err().contains("is not in the workspace"),
+                                "{at}"
+                            );
+                        } else {
+                            assert_eq!(cli.unwrap_err(), error(err), "{at}: {input}");
+                            assert_eq!(runtime.unwrap_err(), error(err), "{at}: {input}");
+                        }
+                    }
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared > 100, "{compared}");
     }
 
     #[test]
@@ -896,8 +1150,6 @@ mod tests {
     #[test]
     fn a_catalog_ref_create_realizes_and_records_the_image() {
         use crate::test_support::{repo_config_lock, EnvVarGuard};
-        use rig_core::registry::local_images::open_rig_db;
-        use rig_nix::system::host_nix_system;
         let _lock = repo_config_lock();
         let dir = tempfile::tempdir().unwrap();
         let system = host_nix_system().expect("host system");
@@ -926,21 +1178,20 @@ mod tests {
         let _env = EnvVarGuard::set_config(&cfg);
 
         let reference = format!("{repo}/agents/operator/tags/latest");
-        let never =
-            backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), Registries::Any);
+        let never = backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), Fetch::Any);
         assert!(
             never.is_err_and(|e| e.message.contains("--pull never")),
             "never refuses an image that was never pulled"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let outputs = backend
-            .resolve_image_outputs(&reference, None, Registries::Any)
+            .resolve_image_outputs(&reference, None, Fetch::Any)
             .expect("a reachable repo with a realized store path resolves");
         let fetched = hits.load(std::sync::atomic::Ordering::SeqCst);
         assert!(fetched > 0, "a moving tag asks the registry first");
         for policy in [PullPolicy::Missing, PullPolicy::Never] {
             let again = backend
-                .resolve_image_outputs(&reference, Some(policy), Registries::Any)
+                .resolve_image_outputs(&reference, Some(policy), Fetch::Any)
                 .expect("a pulled image resolves from the inventory");
             assert_eq!(again.root, outputs.root);
         }
@@ -950,7 +1201,7 @@ mod tests {
             "missing and never resolve a pulled image offline"
         );
         backend
-            .resolve_image_outputs(&reference, Some(PullPolicy::Always), Registries::Any)
+            .resolve_image_outputs(&reference, Some(PullPolicy::Always), Fetch::Any)
             .expect("always pulls again");
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > fetched);
         assert_eq!(
@@ -981,7 +1232,7 @@ mod tests {
         .unwrap();
         let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         let current = backend
-            .resolve_image_outputs(&old, None, Registries::Any)
+            .resolve_image_outputs(&old, None, Fetch::Any)
             .expect("the old spelling resolves to the current pull");
         assert_eq!(current.root, outputs.root);
         assert!(

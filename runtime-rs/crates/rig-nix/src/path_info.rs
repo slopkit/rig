@@ -95,6 +95,7 @@ pub fn parse(stdout: &[u8]) -> Result<Vec<PathInfo>, Error> {
 /// The closure of `paths` in the default store, or in `store` (a `--store`
 /// URI or a chroot store directory).
 pub fn closure(paths: &[String], store: Option<&str>) -> Result<Vec<PathInfo>, Error> {
+    crate::store_path::check_all(paths)?;
     let nix = crate::bin::resolve_nix()?;
     let argv = closure_argv(&nix, store, paths);
     let output = command::run(&argv, &command::cache_dir(), None)?;

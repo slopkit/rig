@@ -13,25 +13,29 @@ let
     "permission.ask" = "PermissionRequest";
   };
 
-  grouped = lib.foldl'
-    (acc: h:
-      let
-        ev = claudeEvent.${h.id} or null;
-      in
-      if ev == null then acc
-      else
-        acc // {
-          ${ev} = (acc.${ev} or [ ]) ++ [{
+  grouped = lib.foldl' (
+    acc: h:
+    let
+      ev = claudeEvent.${h.id} or null;
+    in
+    if ev == null then
+      acc
+    else
+      acc
+      // {
+        ${ev} = (acc.${ev} or [ ]) ++ [
+          {
             matcher = "*";
-            hooks = [{
-              type = "command";
-              command = h.command;
-            }];
-          }];
-        }
-    )
-    { }
-    hooks;
+            hooks = [
+              {
+                type = "command";
+                command = h.command;
+              }
+            ];
+          }
+        ];
+      }
+  ) { } hooks;
 
   settingsJson = builtins.toJSON { hooks = grouped; } + "\n";
 in

@@ -87,6 +87,7 @@ impl SessionRegistry {
         // Re-read: the turn the export waited for changed the record.
         let record = self.store().get(&record.id)?.unwrap_or(record);
         let store = self.store().clone();
+        self.bridge.flush(&record.id);
         let built = {
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || {
@@ -168,8 +169,11 @@ impl SessionRegistry {
             }
         };
         let record = &unpacked.record;
-        self.store()
-            .import_session_rows(&id, &unpacked.updates, &unpacked.logs)?;
+        let (store, into) = (self.store().clone(), id.clone());
+        let (updates, logs) = (unpacked.updates, unpacked.logs);
+        tokio::task::spawn_blocking(move || store.import_session_rows(&into, &updates, &logs))
+            .await
+            .map_err(|e| RigError::new(format!("the import task failed: {e}")))??;
         let taken: std::collections::HashSet<String> =
             self.list()?.into_iter().filter_map(|r| r.name).collect();
         let name = match options.name {
@@ -178,7 +182,7 @@ impl SessionRegistry {
                 .name
                 .as_deref()
                 .map(|name| fork_name_base(name, &record.agent))
-                .and_then(|base| crate::session_names::allocate_from_base(&base, &taken)),
+                .and_then(|base| self.free_name(&base, taken).ok()),
         };
         let mut env = unpacked.env;
         env.extend(options.env);
@@ -215,7 +219,7 @@ impl SessionRegistry {
                 return Err(err);
             }
         };
-        let pending: Option<crate::session::PendingTurn> = record
+        let pending: Option<rig_core::session_wire::PendingTurn> = record
             .pending_turn
             .clone()
             .and_then(|turn| serde_json::from_value(turn).ok());
@@ -399,7 +403,7 @@ fn remove_tree(dir: &Path) {
 fn snapshot(fs_info: &SessionFs, dir: &Path) -> Result<(), RigError> {
     if fs_info.is_home_mapped() {
         return Err(RigError::new(
-            "a T3 thread session works on its home's worktree; export the home session instead",
+            "this session works in its owner's home; export the home session instead",
         ));
     }
     fs::create_dir_all(dir)

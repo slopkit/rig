@@ -136,13 +136,11 @@ pub(crate) async fn token(State(state): State<AppState>, Json(body): Json<TokenB
         DevicePoll::SlowDown => error("slow_down"),
         DevicePoll::Denied => error("access_denied"),
         DevicePoll::Expired => error("expired_token"),
-        DevicePoll::Approved(minted) => Json(json!({
-            "token": minted.token,
-            "scopes": minted.record.scopes,
-            "expiresAt": minted.record.expires_at,
-            "runner": well_known_body(&state),
-        }))
-        .into_response(),
+        DevicePoll::Approved(minted) => {
+            let mut body = crate::minting::minted_token_body(&minted);
+            body["runner"] = json!(well_known_body(&state));
+            Json(body).into_response()
+        }
     }
 }
 
@@ -186,7 +184,6 @@ pub(crate) fn settle(
 #[derive(Deserialize)]
 pub(crate) struct SshKeyBody {
     key: String,
-    #[serde(default)]
     label: Option<String>,
 }
 

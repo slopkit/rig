@@ -1,6 +1,7 @@
 //! `nix build` wrappers: materialize an agent into `<root>/.agent`, and print
 //! an out path for publish. All argv is built by pure functions.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -8,6 +9,7 @@ use serde::Deserialize;
 
 use crate::bin::resolve_nix;
 use crate::command;
+use crate::eval::nix_string;
 use crate::process::failure_detail;
 use crate::system::{host_nix_system, NixSystem};
 use crate::Error;
@@ -85,6 +87,105 @@ pub fn build_out_path(root: &Path, installable: &str) -> Result<String, Error> {
         )));
     }
     Ok(out.to_string())
+}
+
+/// A package's derivation and default output, as Nix evaluated them.
+#[derive(Debug, Clone, Deserialize)]
+struct EvaluatedPackage {
+    drv: String,
+    out: String,
+}
+
+/// The attribute set [`flake_installable`] picks package attrs from.
+fn package_set_installable(root: &str, target: NixSystem, build_host: NixSystem) -> String {
+    if target == build_host {
+        format!("{root}#packages.{}", target.as_str())
+    } else {
+        format!("{root}#cross.{}", target.as_str())
+    }
+}
+
+/// The exact argv that evaluates `attrs` of one package set in one go.
+fn eval_packages_argv(nix: &Path, installable: &str, attrs: &[String]) -> Vec<String> {
+    let picked: String = attrs
+        .iter()
+        .map(|attr| {
+            let name = nix_string(attr);
+            format!("{name} = pick packages.{name}; ")
+        })
+        .collect();
+    let mut argv = command::prefix(nix);
+    argv.push("eval".to_string());
+    argv.push("--json".to_string());
+    argv.push("--no-update-lock-file".to_string());
+    argv.push("--no-write-lock-file".to_string());
+    argv.push("--apply".to_string());
+    argv.push(format!(
+        "packages: let pick = package: {{ drv = package.drvPath; out = package.outPath; }}; in {{ {picked}}}"
+    ));
+    argv.push(installable.to_string());
+    argv
+}
+
+/// The exact argv that builds already evaluated derivations.
+fn build_derivations_argv<'a>(nix: &Path, drvs: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut argv = command::prefix(nix);
+    argv.push("build".to_string());
+    argv.push("--no-link".to_string());
+    argv.push("--keep-going".to_string());
+    argv.extend(drvs.into_iter().map(|drv| format!("{drv}^*")));
+    argv
+}
+
+/// Build many package attrs of the workspace at `root` and return each one's
+/// out path.
+///
+/// Evaluating the workspace is the slow part of a build that is already in the
+/// store, and a workspace whose lock file changed has no evaluation cache, so
+/// one `nix build` per attr pays for it every time. This evaluates once and
+/// builds the derivations together. An attr that does not evaluate fails the
+/// call; a derivation that does not build fails only its own entry.
+pub fn build_out_paths(
+    root: &Path,
+    attrs: &[String],
+    system: NixSystem,
+) -> Result<BTreeMap<String, Result<String, Error>>, Error> {
+    if attrs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let nix = resolve_nix()?;
+    let host = host_nix_system().unwrap_or(system);
+    let installable = package_set_installable(&root.to_string_lossy(), system, host);
+    let output = run_command(&eval_packages_argv(&nix, &installable, attrs), Some(root))?;
+    if !output.status.success() {
+        return Err(Error::new(format!(
+            "nix eval {installable} failed: {}",
+            failure_detail(&output)
+        )));
+    }
+    let packages: BTreeMap<String, EvaluatedPackage> = serde_json::from_slice(&output.stdout)
+        .map_err(|e| {
+            Error::new(format!(
+                "nix eval {installable} returned unexpected JSON: {e}"
+            ))
+        })?;
+    let drvs = packages.values().map(|package| package.drv.as_str());
+    let output = run_command(&build_derivations_argv(&nix, drvs), Some(root))?;
+    let failure = (!output.status.success()).then(|| failure_detail(&output));
+    Ok(packages
+        .into_iter()
+        .map(|(attr, package)| {
+            let built = if Path::new(&package.out).exists() {
+                Ok(package.out)
+            } else {
+                Err(Error::new(format!(
+                    "nix build {attr} failed: {}",
+                    failure.as_deref().unwrap_or("it produced no output")
+                )))
+            };
+            (attr, built)
+        })
+        .collect())
 }
 
 /// Materialize agent `agent` into `<root>/.agent` and read its compose metadata.
@@ -253,6 +354,47 @@ mod tests {
                 );
                 expected
             },
+        );
+    }
+
+    #[test]
+    fn package_set_follows_the_target() {
+        let host = NixSystem::X86_64Linux;
+        assert_eq!(
+            package_set_installable("/ws", host, host),
+            "/ws#packages.x86_64-linux"
+        );
+        assert_eq!(
+            package_set_installable("/ws", NixSystem::Aarch64Darwin, host),
+            "/ws#cross.aarch64-darwin"
+        );
+    }
+
+    #[test]
+    fn many_attrs_are_one_evaluation_and_one_build() {
+        let nix = Path::new("/nix/bin/nix");
+        let argv = eval_packages_argv(
+            nix,
+            "/ws#packages.x86_64-linux",
+            &["agents-a".to_string(), "agents-a-root".to_string()],
+        );
+        assert_eq!(
+            argv.iter().rev().take(3).rev().collect::<Vec<_>>(),
+            [
+                "--apply",
+                "packages: let pick = package: { drv = package.drvPath; out = package.outPath; }; in { \"agents-a\" = pick packages.\"agents-a\"; \"agents-a-root\" = pick packages.\"agents-a-root\"; }",
+                "/ws#packages.x86_64-linux",
+            ]
+        );
+        let argv = build_derivations_argv(nix, ["/nix/store/a.drv", "/nix/store/b.drv"]);
+        assert_eq!(
+            argv.iter().rev().take(4).rev().collect::<Vec<_>>(),
+            [
+                "--no-link",
+                "--keep-going",
+                "/nix/store/a.drv^*",
+                "/nix/store/b.drv^*",
+            ]
         );
     }
 

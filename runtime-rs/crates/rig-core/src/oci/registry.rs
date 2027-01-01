@@ -467,14 +467,19 @@ fn pull_into(
         &crate::core::async_rt::block_on(registry.get_blob_bytes(&manifest.config.digest))?,
         "the image config",
     )?;
+    config.check()?;
+    if let Some(card) = &card {
+        card.check()?;
+    }
 
     // Only the layers this store lacks are fetched.
     let mut wanted = Vec::new();
     let mut skipped = 0;
     let mut seen = BTreeSet::new();
     for layer in &manifest.layers {
-        let info = layer_store_path_info(layer)
-            .ok_or_else(|| RigError::new(format!("layer {} names no store path", layer.digest)))?;
+        let info = layer_store_path_info(layer).ok_or_else(|| {
+            RigError::new(format!("layer {} names no valid store path", layer.digest))
+        })?;
         if !seen.insert(info.store_path.clone()) {
             continue;
         }
@@ -552,7 +557,6 @@ fn pull_into(
             ImageKind::Agent
         },
         name: config.name.clone(),
-        tag: reference.inventory_tag(),
         ..Default::default()
     });
     card.image = reference.display();

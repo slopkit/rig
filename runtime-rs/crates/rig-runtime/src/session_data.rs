@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::Router;
 use rig_core::core::error::RigError;
+use rig_runtime_core::session::SessionRecord;
 use rig_runtime_core::tokens::scope;
 use serde::Deserialize;
 use serde_json::json;
@@ -26,25 +27,15 @@ use crate::auth::{authenticate, query_credential};
 use crate::reject::{self, bad_request, internal, not_found};
 use crate::AppState;
 
-/// `GET /v1/sessions/{id}/context` — the merged session context plus the
-/// agent/backend/status/workdir/base metadata. Secret-looking context values are
-/// redacted; no secret value ever leaves the host.
-async fn session_context_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let session = match state.registry.resolve(&id) {
-        Ok(Some(session)) => session,
-        Ok(None) => return not_found("session", &id),
-        Err(err) => return internal(err),
-    };
-    let Some(fs) = session.fs.as_ref() else {
-        return (
-            StatusCode::CONFLICT,
-            format!("session {} has no filesystem\n", session.id),
-        )
-            .into_response();
-    };
+/// The `_rig/session_context` payload: `GET /v1/sessions/{id}/context` and the
+/// ACP `_rig/session_context` notification both answer this object. Secret-looking
+/// context values are redacted; no secret value ever leaves the host. `None`
+/// when the session has no filesystem.
+pub(crate) fn session_context_payload(session: &SessionRecord) -> Option<serde_json::Value> {
+    let fs = session.fs.as_ref()?;
     let context =
         rig_runtime_core::session_context::read_session_context(std::path::Path::new(&fs.home_dir));
-    Json(json!({
+    Some(json!({
         "sessionId": session.id,
         "agent": session.agent,
         "backend": session.backend,
@@ -53,7 +44,25 @@ async fn session_context_route(State(state): State<AppState>, Path(id): Path<Str
         "base": fs.root_store_path,
         "context": rig_runtime_core::session_context::redact_secrets(&context),
     }))
-    .into_response()
+}
+
+/// `GET /v1/sessions/{id}/context` — the merged session context plus the
+/// agent/backend/status/workdir/base metadata, redacted by
+/// [`session_context_payload`].
+async fn session_context_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let session = match state.registry.resolve(&id) {
+        Ok(Some(session)) => session,
+        Ok(None) => return not_found("session", &id),
+        Err(err) => return internal(err),
+    };
+    let Some(payload) = session_context_payload(&session) else {
+        return (
+            StatusCode::CONFLICT,
+            format!("session {} has no filesystem\n", session.id),
+        )
+            .into_response();
+    };
+    Json(payload).into_response()
 }
 
 /// `GET /v1/sessions/{id}/files[?root=1]` — the workdir tree, or the virtual
@@ -61,7 +70,6 @@ async fn session_context_route(State(state): State<AppState>, Path(id): Path<Str
 /// repository must not bloat every session load.
 #[derive(Deserialize, Default)]
 struct FilesQuery {
-    #[serde(default)]
     root: Option<String>,
 }
 
@@ -254,11 +262,11 @@ async fn session_git_diff_route(
     }
 }
 
-/// Why git does not run on a T3 thread session's workdir: it is the home
+/// Why git does not run on a home-mapped workdir: it is the home
 /// session's worktree, which that session changes at will, and git runs on a
 /// workdir by path.
 const MAPPED_REFUSAL: &str =
-    "this session works on a T3 home's worktree; T3 shows its files and git state";
+    "this session works in its owner's home, which shows its files and git state";
 
 fn mapped_refusal() -> Response {
     (StatusCode::CONFLICT, format!("{MAPPED_REFUSAL}\n")).into_response()
@@ -298,12 +306,7 @@ async fn session_data_auth(
     // Decoded as the handlers' `Path` decodes it: the check must resolve the
     // session the handler then serves (`%72eviewer` is `reviewer`).
     let id = rig_core::core::url::percent_decode(
-        request
-            .uri()
-            .path()
-            .strip_prefix("/v1/sessions/")
-            .and_then(|rest| rest.split('/').next())
-            .unwrap_or(""),
+        crate::auth::session_path_segment(request.uri().path()).unwrap_or(""),
     );
     if id.is_empty() {
         return reject::unauthorized();

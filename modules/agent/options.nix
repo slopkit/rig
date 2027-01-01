@@ -61,17 +61,10 @@
       description = "Agent-level model settings, applied after the layer compose: a set default, effort or cacheLifetime wins, and a provider replaces the layers' provider of the same id.";
     };
 
-    conversation = {
-      autoCompact = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Let the harness summarize a long conversation on its own. Set false when the whole transcript must stay as sent; a full context window then fails the turn. Only OpenCode maps it.";
-      };
-      generateTitle = lib.mkOption {
-        type = lib.types.bool;
-        default = true;
-        description = "Let the harness ask the model for a conversation title, an extra model call per session. Only OpenCode maps it.";
-      };
+    conversation = lib.mkOption {
+      type = lib.types.submodule (import ./conversation.nix);
+      default = { };
+      description = "Agent-level conversation settings, applied after the layer compose: a set value wins.";
     };
 
     services = lib.mkOption {
@@ -84,6 +77,12 @@
       type = lib.types.nullOr (lib.types.submodule (import ./tty.nix { inherit lib; }));
       default = null;
       description = "Agent-level terminal surface. Replaces the one the compose collected.";
+    };
+
+    home = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./home.nix { inherit lib; }));
+      default = null;
+      description = "Agent-level personal-home declaration. Replaces the one the compose collected.";
     };
 
     contextEnv = lib.mkOption {
@@ -111,7 +110,7 @@
       persistentHome = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace, such as t3-env's.";
+        description = "Recycle keeps the session home (processes and the Nix overlay still go). For a home that is the user's workspace (`agent.home`).";
       };
       keepPaths = lib.mkOption {
         type = lib.types.listOf lib.types.str;

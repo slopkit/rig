@@ -12,7 +12,7 @@ use crate::core::error::RigError;
 
 /// Read `path` as UTF-8 text, treating a missing file as empty: callers edit a
 /// user config that may not exist yet.
-pub(crate) fn read_text_or_empty(path: &Path) -> Result<String, RigError> {
+pub fn read_text_or_empty(path: &Path) -> Result<String, RigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),

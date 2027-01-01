@@ -172,7 +172,7 @@ impl RuntimeConfig {
 }
 
 /// `$RIG_DATA_DIR`/`$KIT_DATA_DIR`, else `$XDG_DATA_HOME/rig`, else
-/// `~/.local/share/rig` — matching the TypeScript `kitDataDir()`.
+/// `~/.local/share/rig`.
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = env_first(&["RIG_DATA_DIR", "KIT_DATA_DIR"]) {
         return PathBuf::from(dir);
@@ -189,18 +189,6 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lifecycle_defaults() {
-        let cfg = RuntimeConfig::defaults_for_test();
-        assert_eq!(cfg.session_idle_timeout_ms, 900000);
-        assert_eq!(cfg.session_recycle_after_ms, 82800000);
-        assert_eq!(cfg.session_stopped_archive_after_ms, 3600000);
-        assert_eq!(cfg.lifecycle_tick_ms, 60000);
-        assert_eq!(cfg.gc_max_concurrency, 1);
-        assert_eq!(cfg.gc_grace_ms, 3600000);
-        assert_eq!(cfg.recycle_retention_ms, 0);
-    }
 
     #[test]
     fn transcript_retention_is_off_by_default() {

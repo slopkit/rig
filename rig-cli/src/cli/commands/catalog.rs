@@ -8,6 +8,7 @@
 
 use serde_json::{Map, Value};
 
+use super::inspect::join_or;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
@@ -62,11 +63,7 @@ fn format_pulled_agents(agents: &[LocalAgent]) -> String {
     }
     let mut text = String::from("Pulled agents:");
     for agent in agents {
-        let compose = if agent.compose.is_empty() {
-            "(none)".to_string()
-        } else {
-            agent.compose.join(" ")
-        };
+        let compose = join_or(&agent.compose, " ", "(none)");
         text.push_str(&format!(
             "\n  {} {}  compose: {}",
             pad(&agent.name),
@@ -83,11 +80,7 @@ fn format_pulled_layers(layers: &[LocalLayer]) -> String {
     }
     let mut text = String::from("Pulled layers:");
     for layer in layers {
-        let used = if layer.used_by.is_empty() {
-            "(none)".to_string()
-        } else {
-            layer.used_by.join(" ")
-        };
+        let used = join_or(&layer.used_by, " ", "(none)");
         text.push_str(&format!(
             "\n  {} {}  used by: {}",
             pad(&layer.name),

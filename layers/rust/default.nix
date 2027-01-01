@@ -9,8 +9,8 @@ let
   # The release is the same one rust-toolchain.toml, .gitlab-ci.yml,
   # scripts/lib/rust-toolchain.sh and devenv.nix pin;
   # scripts/check-rust-toolchain.sh fails when they disagree.
-  rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
-  rust = (pkgs.extend rustOverlay).rust-bin.stable."1.99.1".default;
+  rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/a1f0647af3cee99ebb5588c72b326ec46437bd9f");
+  rust = (pkgs.extend rustOverlay).rust-bin.stable."1.101.0".default;
 in
 {
     description = "Rust toolchain: rustc, cargo, clippy, rustfmt (one pinned stable release).";

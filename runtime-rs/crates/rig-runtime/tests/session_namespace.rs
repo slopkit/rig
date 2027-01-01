@@ -327,8 +327,8 @@ fn sessions_do_not_share_an_ipc_namespace() {
         assert_eq!(a1, a2);
         assert_ne!(a1, b, "not another session's");
     } else {
-        // Each process has its own; the background one still holds a's.
-        assert_ne!(a2, b);
+        // Each process has its own; the background one still holds a's. The
+        // one `a2` ran in is gone, so b's may have its inode number.
         let held = ipc("ipc-a", "for p in /proc/[0-9]*; do [[ $(tr '\\0' ' ' < $p/cmdline) == sleep* ]] && readlink $p/ns/ipc; done; true");
         assert_ne!(held, b, "not another session's");
         assert_eq!(held, a1);
@@ -370,4 +370,37 @@ fn the_inherited_descriptors_are_only_the_sessions_own_namespaces() {
     }
     assert!(!fds.iter().any(|fd| fd.starts_with("ipc:[")), "{out}");
     session_ns::stop_session_namespace("fds");
+}
+
+/// Entries that arrive together at a session that has no holder yet start one
+/// and share it; sessions that start together each get their own.
+#[test]
+fn entries_at_the_same_time_share_one_holder_per_session() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let sessions = ["together-a", "together-b", "together-c"];
+    let mut seen: Vec<(&str, String)> = std::thread::scope(|scope| {
+        let entries: Vec<_> = (0..12)
+            .map(|i| {
+                let (fx, session) = (&fx, sessions[i % sessions.len()]);
+                scope.spawn(move || {
+                    let (code, out, err) = fx.run(session, "readlink /proc/self/ns/pid");
+                    assert_eq!(code, 0, "{out}{err}");
+                    (session, out)
+                })
+            })
+            .collect();
+        entries.into_iter().map(|e| e.join().unwrap()).collect()
+    });
+    for session in sessions {
+        session_ns::stop_session_namespace(session);
+        assert!(!session_ns::has_session_namespace(session));
+    }
+    seen.sort();
+    seen.dedup();
+    let names: Vec<&str> = seen.iter().map(|(session, _)| *session).collect();
+    assert_eq!(names, sessions, "one namespace per session: {seen:?}");
+    seen.sort_by(|a, b| a.1.cmp(&b.1));
+    seen.dedup_by(|a, b| a.1 == b.1);
+    assert_eq!(seen.len(), sessions.len(), "none shared: {seen:?}");
 }

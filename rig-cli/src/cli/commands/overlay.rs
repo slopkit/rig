@@ -316,13 +316,7 @@ pub fn import(
     client: &crate::runtime::client::RuntimeClient,
     file: &Path,
     name: Option<&str>,
-) -> Result<
-    (
-        Option<OverlayRecord>,
-        crate::runtime::session::RuntimeSession,
-    ),
-    RigError,
-> {
+) -> Result<(Option<OverlayRecord>, rig_core::session_wire::SessionView), RigError> {
     // No key of our own is not an error yet: the runner may hold one.
     let identities = keys::identities().unwrap_or_default();
     if identities.is_empty() || !rig_core::oci::overlay::can_open(file, &identities)? {

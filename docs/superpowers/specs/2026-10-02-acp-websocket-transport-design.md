@@ -134,8 +134,11 @@ can be cancelled.
 
 ### `_rig/*` extension notifications
 
-`run_prompt_turn` sends three ACP extension notifications after each turn, and `session/load`
-sends them when the transcript attaches. They carry the session data the chat's
+Three ACP extension notifications follow each turn and each `session/load`.
+`_rig/session_context` goes out before the answer, on a load with the transcript. The two git
+ones come after the answer, once git has run, so git never holds up an answer. They are
+dropped when the client closed the session, loaded it again or saw a later turn end in the
+meantime. They carry the session data the chat's
 Context/Files/Git/Diff tabs render, so those tabs update without polling.
 
 | Method | Payload |

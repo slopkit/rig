@@ -1,0 +1,1 @@
+Make launch films with the `cinetic` skill: create projects with `--no-install`, link or copy `$CINETIC_NODE_MODULES` as the project's `node_modules`, and run `frames.mjs check` before handing over a render.

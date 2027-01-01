@@ -41,7 +41,7 @@ $ glab job artifact refs/merge-requests/<iid>/head deploy_review   # writes ./pr
 $ cd e2e && RIG_RUNTIME_URL=<preview URL> RIG_RUNTIME_TOKEN="$(cat ../preview-runtime-token)" hunt run
 ```
 
-The preview URL is the MR's environment link, or `PUSH_ENVIRONMENT_URL` in the job's `push-environment.env`. When `@slopkit/hunt` cannot be installed from the registry, link the copy the Rig `hunt` layer ships instead of `npm ci`: `mkdir -p node_modules/@slopkit && ln -s "$HUNT_SDK" node_modules/@slopkit/hunt`.
+The preview URL is the MR's environment link, or `PUSH_ENVIRONMENT_URL` in the job's `push-environment.env`. When `@slopkit/hunt` cannot be installed from the registry, link the copy Hunt's layer (`rig/layers/hunt` in slopkit/hunt) ships instead of `npm ci`: `mkdir -p node_modules/@slopkit && ln -s "$HUNT_SDK" node_modules/@slopkit/hunt`.
 
 The runtime needs the `echo` agent, started by name: pulled (`rig agent import`) or in a catalog the runtime lists. The Scenario starts it and stops it again when it ends, so it leaves no running Session behind. The URL and token are read from the environment only; the token is the runtime's administrative token, the one Settings asks for.
 
@@ -49,7 +49,7 @@ The runtime needs the `echo` agent, started by name: pulled (`rig agent import`)
 
 ## Baseline
 
-A Screen's screenshot is compared with the Baseline in `e2e/features/__snapshots__/`. None is committed: the first run writes it (`hunt run`, or `-u` to replace it), and the Baseline belongs to the Reference Environment, so it is committed after a run there. On any other machine without the Baseline's images a differing screenshot is "unverified", not a failure. `[server]` in `e2e/hunt.toml` points at the hosted Hunt service (`https://hunt-server.slopkit.dev`, project `rig`): with `HUNT_TOKEN` set, `hunt run` fetches the Baseline images it lacks and `hunt upload` publishes the run there. The agency tester gets that token from the runtime (`deploy.nix`). The Sessions list, its counters, the version and the Session's name and status are masked, and `tolerance_percent = 1.0` in `e2e/hunt.toml` covers the uptimes inside the chat's shadow DOM.
+A Screen's screenshot is compared with the Baseline in `e2e/features/__snapshots__/`. The first run writes it (`hunt run`, or `-u` to replace it); the Baseline belongs to the Reference Environment, so it is committed after a run there. On any other machine without the Baseline's images a differing screenshot is "unverified", which fails its Step from hunt 0.5.0 (the `hunt` layer's version) and passes in older ones. `[server]` in `e2e/hunt.toml` points at the hosted Hunt service (`https://hunt-server.slopkit.dev`, project `rig`): with `HUNT_TOKEN` set, `hunt run` fetches the Baseline images it lacks, sends a video of each Scenario (it needs `ffmpeg`, which the `hunt` layer ships), and `hunt upload` publishes the run there. The agency tester gets that token from the runtime (`deploy.nix`). The Sessions list, its counters, the version and the Session's name and status are masked, and `tolerance_percent = 1.0` in `e2e/hunt.toml` covers the uptimes inside the chat's shadow DOM.
 
 ## Things to know
 
