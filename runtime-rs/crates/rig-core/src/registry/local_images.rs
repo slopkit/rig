@@ -388,6 +388,17 @@ pub struct PulledImage {
     pub materialize_store_path: Option<String>,
 }
 
+impl From<&crate::registry::pull::PullResult> for PulledImage {
+    fn from(pulled: &crate::registry::pull::PullResult) -> Self {
+        Self {
+            image: pulled.image.clone(),
+            card: pulled.card.clone(),
+            store_path: pulled.store_path.clone(),
+            materialize_store_path: pulled.materialize_store_path.clone(),
+        }
+    }
+}
+
 pub fn list_local_inspect_images(db: &Connection) -> Result<Vec<LocalInspectImage>, RigError> {
     let mut stmt = db.prepare(&format!(
         "SELECT id, kind, name, tag, image, store_path, card_json FROM images

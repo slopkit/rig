@@ -172,18 +172,23 @@ async fn redeem_login_ticket(
     redirect_with_token_cookie(&location, &state.token, is_secure(request.headers()))
 }
 
+/// The request's `rig-runtime-token` cookie value, when it carries one.
+fn token_cookie(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    read_cookie(cookie, TOKEN_COOKIE)
+}
+
 /// What the token cookie allows on these pages: `valid` (the administrative
 /// token: everything), `creator` (a token that only starts sessions, see
 /// [`form_creator`]), `invalid`, or `missing`.
 fn token_state(state: &AppState, headers: &HeaderMap) -> &'static str {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    match read_cookie(cookie, TOKEN_COOKIE) {
-        None => "missing",
-        Some(token) => match state.tokens.validate(&token) {
-            Some(valid) if valid.is_administrative() => "valid",
-            Some(valid) if may_create_from_form(&valid) => "creator",
-            _ => "invalid",
-        },
+    let Some(token) = token_cookie(headers) else {
+        return "missing";
+    };
+    match state.tokens.validate(&token) {
+        Some(valid) if valid.is_administrative() => "valid",
+        Some(valid) if may_create_from_form(&valid) => "creator",
+        _ => "invalid",
     }
 }
 
@@ -197,8 +202,7 @@ fn may_create_from_form(token: &Token) -> bool {
 /// token, or one [`may_create_from_form`] admits. A JWT brings its `agents`
 /// list and its bag, as on `POST /v1/sessions`.
 fn form_creator(state: &AppState, headers: &HeaderMap) -> Option<Token> {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    let token = state.tokens.validate(&read_cookie(cookie, TOKEN_COOKIE)?)?;
+    let token = state.tokens.validate(&token_cookie(headers)?)?;
     (token.is_administrative() || may_create_from_form(&token)).then_some(token)
 }
 
@@ -212,8 +216,7 @@ fn cookie_reaches(state: &AppState, headers: &HeaderMap, session: &SessionRecord
 /// The cookie's token. A JWT's signature is checked and its claims are opened:
 /// for a list, once and not per session.
 fn cookie_token(state: &AppState, headers: &HeaderMap) -> Option<Token> {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    read_cookie(cookie, TOKEN_COOKIE).and_then(|raw| state.tokens.validate(&raw))
+    token_cookie(headers).and_then(|raw| state.tokens.validate(&raw))
 }
 
 fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {

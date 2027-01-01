@@ -13,11 +13,11 @@ use std::path::Path;
 use rig_core::core::error::RigError;
 use serde::Deserialize;
 
-use crate::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_HOME};
+use crate::bwrap::{bwrap_enter_args, GUEST_HOME};
 use crate::harness_runner::{
     context_env_from_context, harness_process_id, resolve_harness_run, HarnessJson,
 };
-use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
+use crate::secret_guard::guarded_bwrap_opts;
 use crate::session::SessionRecord;
 use crate::session_context::read_session_context;
 use crate::session_services::{read_runtime_json, read_services_json};
@@ -94,29 +94,14 @@ pub fn tty_argv(session: &SessionRecord, surface: &TtySurface) -> Result<Vec<Str
         },
         &command,
     );
-    let guard = apply_secret_guard(&ApplySecretGuardOpts {
-        session_id: session.id.clone(),
-        home_dir: fs.home_dir.clone(),
-        layer_root: fs.materialize_path.clone(),
-        root_store_path: fs.root_store_path.clone(),
+    // Under a PTY: the terminal stays the process's controlling one.
+    bwrap_enter_args(&guarded_bwrap_opts(
+        session,
+        fs,
+        command,
         process_id,
-        env: tty_env(session, surface, home),
-        raw: false,
-    })?;
-    let session_ns = guard.session_ns(&session.id);
-    let net_session = guard.net_session(&session.id);
-    let no_workspace_env = guard.privileged;
-    bwrap_enter_args(&BwrapOpts {
-        clear_env: Some(true),
-        env: guard.env,
-        extra_args: guard.extra_args,
-        nix_store: fs.nix_store_mount(),
-        // Under a PTY: the terminal stays the process's controlling one.
-        session_id: session_ns,
-        no_workspace_env,
-        net_session,
-        ..BwrapOpts::for_session(fs, command)
-    })
+        tty_env(session, surface, home),
+    )?)
 }
 
 #[cfg(test)]

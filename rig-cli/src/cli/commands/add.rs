@@ -57,15 +57,7 @@ fn add(cwd: &Path, reference: &str, out: &Output) -> Result<(), RigError> {
     let paths = Paths::from_env();
     realize_pulled_image(&result, &paths.data_dir().join("store"))?;
     let mut db = open_rig_db(paths.data_dir())?;
-    record_pulled_image(
-        &mut db,
-        &PulledImage {
-            image: result.image.clone(),
-            card: result.card.clone(),
-            store_path: result.store_path.clone(),
-            materialize_store_path: result.materialize_store_path.clone(),
-        },
-    )?;
+    record_pulled_image(&mut db, &PulledImage::from(&result))?;
     drop(db);
 
     let workspace_lock = workspace.join("flake.lock");

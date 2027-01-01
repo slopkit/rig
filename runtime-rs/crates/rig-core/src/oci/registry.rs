@@ -625,15 +625,7 @@ pub fn pull_oci_and_record(
         ))
     })?;
     let mut db = open_rig_db(data_dir)?;
-    record_pulled_image(
-        &mut db,
-        &PulledImage {
-            image: result.image.clone(),
-            card: result.card.clone(),
-            store_path: result.store_path.clone(),
-            materialize_store_path: result.materialize_store_path.clone(),
-        },
-    )?;
+    record_pulled_image(&mut db, &PulledImage::from(&result))?;
     Ok((result, realized, pulled))
 }
 

@@ -96,15 +96,7 @@ fn pull_published_image(reference: &str, cfg: &KitConfig, out: &Output, started:
         Ok(db) => db,
         Err(err) => return fail_pull(reference, AgentKind::Agent, out, &err, started),
     };
-    if let Err(err) = record_pulled_image(
-        &mut db,
-        &PulledImage {
-            image: result.image.clone(),
-            card: result.card.clone(),
-            store_path: result.store_path.clone(),
-            materialize_store_path: result.materialize_store_path.clone(),
-        },
-    ) {
+    if let Err(err) = record_pulled_image(&mut db, &PulledImage::from(&result)) {
         return fail_pull(reference, AgentKind::Agent, out, &err, started);
     }
 
