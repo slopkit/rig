@@ -377,7 +377,16 @@
                 test "${toString (builtins.length careful.hooks)}" = 1
                 test '${builtins.toJSON careful.hooks}' = '[{"command":"${hook.command}","id":"tool.before"}]'
                 test "${hook.command}" = "${builtins.head careful.packages}/bin/rig-careful-hook"
-                test '${builtins.toJSON { inherit (careful) mcp secrets services tools; }}' \
+                test '${
+                  builtins.toJSON {
+                    inherit (careful)
+                      mcp
+                      secrets
+                      services
+                      tools
+                      ;
+                  }
+                }' \
                   = '{"mcp":{},"secrets":{},"services":{},"tools":{}}'
                 test '${builtins.toJSON careful.sandbox}' \
                   = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
