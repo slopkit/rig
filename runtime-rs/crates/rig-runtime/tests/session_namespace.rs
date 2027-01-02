@@ -8,6 +8,9 @@ use std::process::Command;
 
 use rig_runtime_core::bwrap::{bwrap_enter_args, resolve_bwrap, sandbox_command, BwrapOpts};
 use rig_runtime_core::session_ns;
+use rig_runtime_core::session_services::{
+    session_has_agent_process, start_session_services, stop_session_services, StartServicesOpts,
+};
 
 fn store_path(marker: &str, relative: &str) -> Option<String> {
     for entry in std::fs::read_dir("/nix/store").ok()?.flatten() {
@@ -403,4 +406,197 @@ fn entries_at_the_same_time_share_one_holder_per_session() {
     seen.sort_by(|a, b| a.1.cmp(&b.1));
     seen.dedup_by(|a, b| a.1 == b.1);
     assert_eq!(seen.len(), sessions.len(), "none shared: {seen:?}");
+}
+
+/// A session whose only service runs `script`, and its home.
+fn session_with_service(
+    fx: &Fixture,
+    id: &str,
+    script: &str,
+) -> (rig_runtime_core::session::SessionRecord, std::path::PathBuf) {
+    let dir = fx.data.join("sessions").join(id);
+    let (home, workdir) = (dir.join("home"), dir.join("workdir"));
+    for dir in [&home, &workdir] {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let services = serde_json::json!({"services": {"harness": {
+        "command": ["/bin/bash", "-c", script],
+        "env": {"PATH": fx.path},
+    }}});
+    std::fs::write(home.join("services.json"), services.to_string()).unwrap();
+    let mut session = rig_runtime_core::session::SessionRecord::new(
+        id.into(),
+        None,
+        "agent".into(),
+        "nix".into(),
+        "2027-01-02T00:00:00Z".into(),
+    );
+    session.fs = serde_json::from_value(serde_json::json!({
+        "homeDir": home,
+        "workdirHostPath": workdir,
+        "rootStorePath": fx.root,
+    }))
+    .unwrap();
+    (session, home)
+}
+
+async fn start(session: &rig_runtime_core::session::SessionRecord) {
+    let opts = StartServicesOpts {
+        env: Default::default(),
+        acp_handshake_timeout_ms: None,
+        logs: None,
+    };
+    start_session_services(session, opts).await.expect("start");
+}
+
+/// The host's PIDs of the commands that sleep for `seconds`: each test has a
+/// number of its own.
+fn sleepers(seconds: &str) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            std::fs::read(entry.path().join("cmdline")).is_ok_and(|line| {
+                let mut args = line.split(|byte| *byte == 0);
+                args.next().is_some_and(|name| name.ends_with(b"sleep"))
+                    && args.next() == Some(seconds.as_bytes())
+            })
+        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !holds() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The children of this process that run a service: its outer bwrap.
+fn outer_bwraps(session: &str) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            let line = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let line = String::from_utf8_lossy(&line).into_owned();
+            (parent == std::process::id().to_string()
+                && line.contains(&format!("/sessions/{session}/"))
+                && line.contains("--unshare-pid"))
+            .then(|| entry.file_name().to_str()?.parse().ok())?
+        })
+        .collect()
+}
+
+/// The kernel ends a `--die-with-parent` process when the thread that started
+/// it exits, and the runtime starts services from pool threads. Only bwrap's
+/// outer part would end: the session's agent works on, out of reach, and the
+/// next message starts a second one.
+#[test]
+fn a_service_outlives_the_thread_that_started_it() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let (session, _) = session_with_service(&fx, "thread", "sleep 86401");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let starter = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                starter.block_on(async {
+                    start(&session).await;
+                    until("the service runs", || sleepers("86401").len() == 1).await;
+                });
+                // Its pumps and its waiter end with it, as the service must not.
+                starter.shutdown_background();
+            })
+            .join()
+            .unwrap();
+    });
+    runtime.block_on(async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !is_zombie(outer_bwraps("thread")[0]),
+            "the runtime still has the service in hand"
+        );
+        stop_session_services(&session).await;
+        until("it ends when told to", || sleepers("86401").is_empty()).await;
+    });
+    session_ns::stop_session_namespace("thread");
+}
+
+fn is_zombie(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| Some(stat.rsplit_once(')')?.1.trim_start().starts_with('Z')))
+        .unwrap_or(true)
+}
+
+/// The session's namespace stays (a resume, a replaced service), so nothing
+/// but the stop itself ends the service. bwrap neither passes SIGTERM on nor
+/// ends with its command while the command left something behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_service_hears_it_and_ends_with_everything_it_started() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let (session, home) = session_with_service(
+        &fx,
+        "told",
+        "trap 'echo told > /home/agent/told; exit 0' TERM; sleep 86402 & wait",
+    );
+    start(&session).await;
+    until("the service runs", || sleepers("86402").len() == 1).await;
+
+    stop_session_services(&session).await;
+    until("the service ends", || sleepers("86402").is_empty()).await;
+    assert_eq!(
+        std::fs::read_to_string(home.join("told")).unwrap().trim(),
+        "told"
+    );
+    assert!(session_ns::has_session_namespace("told"));
+    until("its bwrap ends too", || outer_bwraps("told").is_empty()).await;
+    session_ns::stop_session_namespace("told");
+}
+
+/// Whatever ended the part the runtime sees, two agents must never work on one
+/// conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_ends_what_is_left_of_the_last_one() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let (session, _) = session_with_service(&fx, "again", "trap '' TERM; sleep 86403 & wait");
+    start(&session).await;
+    until("the service runs", || sleepers("86403").len() == 1).await;
+    let first = sleepers("86403")[0];
+    let outer = outer_bwraps("again")[0];
+    assert!(Command::new("kill")
+        .args(["-9", &outer.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    until("the runtime notices", || {
+        !session_has_agent_process("again")
+    })
+    .await;
+    assert_eq!(sleepers("86403"), [first], "the agent itself lives on");
+
+    start(&session).await;
+    until("the next one runs", || {
+        sleepers("86403").iter().any(|pid| *pid != first)
+    })
+    .await;
+    assert_eq!(sleepers("86403").len(), 1, "and it is the only one");
+    stop_session_services(&session).await;
+    session_ns::stop_session_namespace_within("again", std::time::Duration::ZERO);
 }

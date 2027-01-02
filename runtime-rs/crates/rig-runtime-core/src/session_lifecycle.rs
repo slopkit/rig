@@ -796,21 +796,23 @@ impl SessionRegistry {
         self.wait_for_turns(budget.turn_grace).await;
         let grace = budget.service_grace;
         let sessions = self.db.list().unwrap_or_default();
-        let mut pids: Vec<u32> = crate::session_services::tracked_pids();
         for session in sessions.iter().filter(|s| s.status.is_live()) {
             crate::session_services::stop_session_services(session).await;
         }
         let deadline = std::time::Instant::now() + grace;
+        let mut left;
         loop {
-            pids.retain(|pid| crate::session_processes::pid_alive(*pid));
-            if pids.is_empty() || std::time::Instant::now() >= deadline {
+            left = crate::service_tree::all_running();
+            if left.is_empty() || std::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        for pid in pids {
-            runtime_log(format!("shutdown: SIGKILL session pid {pid}"));
-            crate::session_processes::sigkill(pid);
+        if !left.is_empty() {
+            runtime_log(format!("shutdown: SIGKILL {} service(s)", left.len()));
+        }
+        for service in left {
+            service.kill();
         }
         self.bridge.close();
     }

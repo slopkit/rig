@@ -101,16 +101,6 @@ fn forget_pid_when_done(session_id: &str, pid: u32, mut child: tokio::process::C
     });
 }
 
-/// Every tracked service pid across sessions, for a graceful shutdown drain.
-pub fn tracked_pids() -> Vec<u32> {
-    pids()
-        .lock()
-        .expect("service pids")
-        .values()
-        .flat_map(ServicePids::all)
-        .collect()
-}
-
 fn stdins() -> &'static Mutex<HashMap<String, Arc<AsyncMutex<ChildStdin>>>> {
     static STDINS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<ChildStdin>>>>> = OnceLock::new();
     STDINS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -526,7 +516,8 @@ async fn start_services_now(
         entry.only_watching = only_watching;
         std::mem::take(&mut entry.watching)
     };
-    stop_pids(&left.into_iter().collect::<Vec<_>>());
+    crate::service_tree::stop(&session.id, &left.into_iter().collect::<Vec<_>>());
+    crate::service_tree::end_left(&session.id).await?;
 
     let mut started: Vec<u32> = Vec::new();
     let result = start_each(session, &bound, opts, &logs, &mut started).await;
@@ -551,7 +542,7 @@ fn rollback_services(session_id: &str, started: &[u32]) {
     }
     unregister_acp_work(session_id);
     crate::turn_watch::unregister(session_id);
-    stop_pids(started);
+    crate::service_tree::stop(session_id, started);
     pids().lock().expect("service pids").remove(session_id);
     stdins().lock().expect("service stdins").remove(session_id);
 }
@@ -597,6 +588,9 @@ async fn start_each(
         } else {
             Vec::new()
         };
+        let report = crate::service_tree::InitReport::new()?;
+        let mut sandbox_opts = sandbox_opts;
+        sandbox_opts.extra_args.extend(report.bwrap_args());
         let argv = bwrap_enter_args(&BwrapOpts {
             unshare_pid: true,
             new_session: true,
@@ -626,6 +620,7 @@ async fn start_each(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         crate::bwrap::held_dirs::inherit_tokio(&mut command, &argv);
+        report.pass_to(&mut command);
         let spawned = command.spawn();
         crate::bwrap::held_dirs::release(&argv);
         let mut child =
@@ -639,6 +634,7 @@ async fn start_each(
                 set.agent.insert(pid);
             }
         }
+        report.register(&session.id, pid).await;
 
         let mut stdin = child.stdin.take();
         let mut stdout = child.stdout.take();
@@ -812,13 +808,7 @@ pub async fn stop_session_services(session: &SessionRecord) {
     let removed = pids().lock().expect("service pids").remove(&session.id);
     stdins().lock().expect("service stdins").remove(&session.id);
     if let Some(pids) = removed {
-        stop_pids(&pids.all().collect::<Vec<_>>());
-    }
-}
-
-fn stop_pids(pids: &[u32]) {
-    for pid in pids {
-        crate::session_processes::terminate(*pid);
+        crate::service_tree::stop(&session.id, &pids.all().collect::<Vec<_>>());
     }
 }
 

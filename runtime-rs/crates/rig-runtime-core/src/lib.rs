@@ -22,6 +22,7 @@ pub mod lines;
 pub mod log;
 pub mod sandbox;
 pub mod secret_guard;
+pub mod service_tree;
 pub mod session;
 pub mod session_context;
 pub mod session_create;

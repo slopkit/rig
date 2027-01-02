@@ -1418,6 +1418,108 @@ mod tests {
         bridge.end_turn(&theirs, "end_turn");
     }
 
+    /// A harness that writes down what it is asked, and works on a prompt until
+    /// the file `<asked>.done` is there.
+    async fn busy_harness(session: &str, asked: &std::path::Path) -> tokio::process::Child {
+        const SCRIPT: &str = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      until [ -e "$0.done" ]; do sleep 0.05; done
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"#;
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(asked)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("a harness");
+        let client = rig_runtime_core::acp_work::connect_acp_work(
+            child.stdin.take().expect("stdin"),
+            child.stdout.take().expect("stdout"),
+            Some(5_000),
+            "/home/agent/workdir",
+            &[],
+            None,
+        )
+        .await
+        .expect("connected");
+        rig_runtime_core::session_services::register_acp_work(session, client);
+        child
+    }
+
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !holds() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_outlives_its_connection_and_a_waiting_one_does_not() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (home, workdir) = (dir.path().join("home"), dir.path().join("workdir"));
+        for dir in [&home, &workdir] {
+            std::fs::create_dir_all(dir).expect("directory");
+        }
+        // No command: the runtime starts nothing beside the harness below.
+        let services = json!({"services": {"harness": {"command": [], "work": {"kind": "acp"}}}});
+        std::fs::write(home.join("services.json"), services.to_string()).expect("services");
+        std::fs::write(home.join("harness.json"), r#"{"mode":"service"}"#).expect("harness");
+        let id = crate::test_support::seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let asked = dir.path().join("asked");
+        let _harness = busy_harness(&id, &asked).await;
+        let heard =
+            |what: &str| std::fs::read_to_string(&asked).is_ok_and(|asked| asked.contains(what));
+        let bridge = state.registry.bridge().clone();
+
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let prompt =
+            |text: &str| json!({"sessionId": id, "prompt": [{"type": "text", "text": text}]});
+        wire.send("session/prompt", prompt("the first"));
+        until("the harness works", || heard("the first")).await;
+        wire.send("session/prompt", prompt("the second"));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let running = bridge.active_turn(&id);
+        wire.connection.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(bridge.active_turn(&id), running);
+        let status = || {
+            let record = state.registry.get(&id).expect("get");
+            record.expect("record").status
+        };
+        assert_eq!(status(), SessionStatus::Running);
+
+        // Who comes back asks for more, and waits for the harness like anyone.
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        let third = wire.send("session/prompt", prompt("the third"));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!heard("the third"), "the harness is at work");
+        std::fs::write(dir.path().join("asked.done"), "").expect("done");
+        let frames = wire.frames().await;
+        let answer = frames.iter().find(|frame| frame["id"] == json!(third));
+        assert_eq!(
+            answer.expect("answered")["result"]["stopReason"],
+            "end_turn"
+        );
+        assert!(heard("the third") && !heard("the second"), "{frames:?}");
+        assert!(!heard("session/cancel"));
+        assert_eq!(status(), SessionStatus::Idle);
+    }
+
     /// `session/list`, `_rig/follow_turns` and `GET /v1/sessions` as they
     /// answered when each read every session whole (`all`) and then asked, one
     /// by one, whether the caller reaches it.
