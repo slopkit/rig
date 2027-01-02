@@ -164,11 +164,27 @@ const answers = (p) =>
 const count = (p, text) => answers(p).split(text).length - 1
 const asked = (p, text) => p.messages.filter((m) => m.role === 'user' && m.text.includes(text)).length
 const lastRun = (p) => [...p.runs].sort((a, b) => a.ordinal - b.ordinal).at(-1)
-const shows = (thread, text, status, ms) =>
-  until(async () => {
+/**
+ * T3 holds a thread's provider updates back for a few seconds while no client
+ * has it open, and reading its projection does not count as open. Subscribe as
+ * the desktop does, so a turn is seen while it runs.
+ */
+const viewers = new Map()
+const watch = async (thread) => {
+  const known = viewers.get(thread)
+  if (known?.owner === t3) return
+  known?.connection.close()
+  const connection = await T3.open(t3Port, file(STATE, 't3-token'))
+  connection.call('orchestration.subscribeThread', { threadId: thread }, () => {}).catch(() => {})
+  viewers.set(thread, { owner: t3, connection })
+}
+const shows = async (thread, text, status, ms) => {
+  await watch(thread)
+  return until(async () => {
     const p = await projection(thread)
     return count(p, text) > 0 && (!status || lastRun(p).status === status) && p
   }, ms)
+}
 
 let failures = 0
 let checks = 0
