@@ -6,6 +6,7 @@ parent: careful-and-layout-shift-layers
 spec: trending-2027-01-02
 source_mr_iid: 366
 split_from_mr_iid: 366
+mr_iid: 368
 ---
 # A careful layer blocks destructive shell commands in both harnesses
 
