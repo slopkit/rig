@@ -1,20 +1,20 @@
 # Git layer — shared VCS tooling for forge layers.
 { layers, pkgs, ... }:
 {
-    description = "Git CLI and base VCS conventions.";
+  description = "Git CLI and base VCS conventions.";
   compose = [ layers.base ];
 
-    skills = [
-      {
-        name = "git";
-        path = ./SKILL.md;
-      }
-    ];
+  skills = [
+    {
+      name = "git";
+      path = ./SKILL.md;
+    }
+  ];
 
-    sandbox = {
-      # no egress by default from git alone
-      fs.writeAllow = [ "/workspace" ];
-    };
+  sandbox = {
+    # no egress by default from git alone
+    fs.writeAllow = [ "/workspace" ];
+  };
 
-    packages = [ pkgs.gitMinimal ];
+  packages = [ pkgs.gitMinimal ];
 }
