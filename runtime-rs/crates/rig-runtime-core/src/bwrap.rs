@@ -996,6 +996,18 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     argv.push(opts.root_store_path.clone());
     argv.push("/".to_string());
     argv.extend(host_resolver_binds());
+    for (file, guest) in crate::session_ns::user_files(
+        &opts.root_store_path,
+        &opts.home_dir,
+        &opts.workdir_host_path,
+    )
+    .into_iter()
+    .flatten()
+    {
+        argv.push("--ro-bind".to_string());
+        argv.push(file.to_string_lossy().into_owned());
+        argv.push(guest.to_string());
+    }
     for value in ["/home", GUEST_HOME] {
         argv.push("--dir".to_string());
         argv.push(value.to_string());

@@ -72,4 +72,12 @@ pkgs.runCommand name { } ''
   # Placeholders so bwrap can overlay host DNS without replacing /etc
   # (which holds the CA bundle from pkgs.cacert).
   touch "$out/etc/resolv.conf" "$out/etc/hosts"
+  # Real files too: the runtime covers them with ones that name the session's
+  # own user (`session_ns::user_files`), and a runnable image, whose user is
+  # root, uses them as they are.
+  rm -f "$out/etc/passwd" "$out/etc/group"
+  printf '%s\n' \
+    'root:x:0:0:root:/home/agent:/bin/bash' \
+    'nobody:x:65534:65534:nobody:/var/empty:/bin/false' > "$out/etc/passwd"
+  printf '%s\n' 'root:x:0:' 'nogroup:x:65534:' > "$out/etc/group"
 ''

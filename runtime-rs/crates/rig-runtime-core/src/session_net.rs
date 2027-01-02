@@ -1037,8 +1037,21 @@ pub fn doh_addresses(body: &serde_json::Value) -> Vec<std::net::Ipv4Addr> {
     out
 }
 
-fn write_world_readable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write a file that sessions have mounted over one of their own (`/etc/hosts`,
+/// `/etc/resolv.conf`, `/etc/passwd`). An existing file is written in place and
+/// never replaced: behind a mount, a replaced file is a deleted one, and the
+/// kernel refuses to mount that again. In such a session every sandbox that
+/// takes `/etc/hosts` along failed, so Nix could download nothing ("bind mount
+/// from "/etc/hosts" … failed: No such file or directory").
+pub(crate) fn write_world_readable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+        // The new text first, then the rest of a longer old one goes: a reader
+        // never sees an empty file.
+        file.write_all(bytes)?;
+        return file.set_len(bytes.len() as u64);
+    }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
@@ -1584,5 +1597,18 @@ mod tests {
         );
         assert_eq!(socket_addr("[::1]", 9).map(|a| a.port()), Some(9));
         assert_eq!(socket_addr("example.com", 80), None);
+    }
+
+    #[test]
+    fn a_file_sessions_have_mounted_is_never_replaced() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session-hosts");
+        write_world_readable(&path, b"192.0.2.1 a\n192.0.2.2 b\n").unwrap();
+        let first = std::fs::metadata(&path).unwrap();
+        assert_eq!(first.permissions().mode() & 0o777, 0o644);
+        write_world_readable(&path, b"192.0.2.3 a\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"192.0.2.3 a\n");
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), first.ino());
     }
 }
