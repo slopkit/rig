@@ -85,7 +85,7 @@ fn import_into<R: Read>(
         &staging.join("spill"),
         |layer, reader| {
             let info = layer_store_path_info(layer).ok_or_else(|| {
-                RigError::new(format!("layer {} names no store path", layer.digest))
+                RigError::new(format!("layer {} names no valid store path", layer.digest))
             })?;
             // A present path is reused only with this layer's content.
             if target.reuse(&info.store_path, &info.nar_hash)? {
@@ -100,6 +100,8 @@ fn import_into<R: Read>(
     )?;
     let card: ArtifactCard = parse_json(&archive.card, "the archive's card")?;
     let config: ImageConfig = parse_json(&archive.config, "the archive's image config")?;
+    card.check()?;
+    config.check()?;
     let infos = manifest_infos(&archive.manifest);
     // The layers a partial archive left out are the receiver's: they must be
     // what this image names too.
@@ -237,10 +239,6 @@ pub(crate) fn nar_dir(staging: &Path) -> PathBuf {
     staging.join("cache").join("nar")
 }
 
-fn nar_file(nar_dir: &Path, store_path: &str) -> PathBuf {
-    nar_dir.join(format!("{}.nar", store_base(store_path)))
-}
-
 fn store_base(store_path: &str) -> &str {
     store_path.rsplit('/').next().unwrap_or(store_path)
 }
@@ -252,7 +250,7 @@ pub(crate) fn unpack_layer(
     nar_dir: &Path,
 ) -> Result<(), RigError> {
     let base = store_base(&info.store_path).to_string();
-    let path = nar_file(nar_dir, &info.store_path);
+    let path = nar_dir.join(format!("{base}.nar"));
     let failed = |e: io::Error| RigError::new(format!("cannot unpack {}: {e}", info.store_path));
     let file = fs::File::create(&path).map_err(failed)?;
     let mut hashing = HashingWriter::new(io::BufWriter::new(file));
@@ -310,6 +308,7 @@ mod tests {
     use crate::oci::archive::{read_archive, write_archive, ArchiveContents};
     use crate::oci::image::{build_image, BlobStore};
     use crate::oci::layer::tar_store_path;
+    use crate::oci::manifest::{ANNOTATION_REFERENCES, ANNOTATION_STORE_PATH};
     use std::collections::BTreeSet;
 
     /// A fake store with real NAR hashes, and the image of it.
@@ -375,6 +374,10 @@ mod tests {
 
     fn archive(f: &Fixture, infos: &[StorePathInfo]) -> (Vec<u8>, String) {
         let manifest = build_image(&f.blobs, &f.config, infos, Some(&f.store)).unwrap();
+        write(f, manifest)
+    }
+
+    fn write(f: &Fixture, manifest: ImageManifest) -> (Vec<u8>, String) {
         let card = serde_json::to_vec(&ArtifactCard {
             name: "demo".into(),
             ..Default::default()
@@ -461,6 +464,35 @@ mod tests {
         let err = import_archive(&bytes[..], "x86_64-linux", &dest, &f._dir.path().join("s"))
             .unwrap_err();
         assert!(err.message.contains("other content"), "{}", err.message);
+    }
+
+    #[test]
+    fn an_archive_that_names_no_plain_store_path_is_refused() {
+        let import = |f: &Fixture, bytes: &[u8]| {
+            let dest = f._dir.path().join("empty-store");
+            let err =
+                import_archive(bytes, "x86_64-linux", &dest, &f._dir.path().join("s")).unwrap_err();
+            assert!(!dest.join("nix").exists());
+            err.message
+        };
+        // A layer's own path, or one it refers to: both end up in the cache
+        // `nix copy` reads, the first also in its arguments.
+        for (path, reference) in [("--expr", None), ("", Some("/nix/store/.."))] {
+            let f = fixture();
+            let mut manifest = build_image(&f.blobs, &f.config, &f.infos, Some(&f.store)).unwrap();
+            let annotations = &mut manifest.layers[0].annotations;
+            match reference {
+                None => annotations.insert(ANNOTATION_STORE_PATH.into(), path.into()),
+                Some(other) => annotations.insert(ANNOTATION_REFERENCES.into(), other.into()),
+            };
+            let message = import(&f, &write(&f, manifest).0);
+            assert!(message.contains("no valid store path"), "{message}");
+        }
+        let mut f = fixture();
+        f.config.materialize_store_path = Some("/".into());
+        let (bytes, _) = archive(&f, &f.infos);
+        let message = import(&f, &bytes);
+        assert!(message.contains("is not a /nix/store/"), "{message}");
     }
 
     #[test]

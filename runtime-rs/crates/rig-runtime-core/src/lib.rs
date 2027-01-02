@@ -385,8 +385,4 @@ pub(crate) mod test_support {
         record.trigger_key = trigger.map(str::to_string);
         record.creator_token = creator.map(str::to_string);
     }
-
-    pub(crate) fn tenants(record: &SessionRecord) -> Vec<String> {
-        crate::session_secrets::tenants_of_session(record)
-    }
 }

@@ -74,7 +74,6 @@ pub struct TriggerProvider {
     pub id: String,
     pub auth: ProviderAuth,
     pub routes: Vec<ProviderRoute>,
-    /// Declaration order is preserved by the JSON object ordering.
     #[serde(default)]
     pub kinds: BTreeMap<String, ProviderKind>,
 }
@@ -128,8 +127,14 @@ pub fn read_trigger_providers(home: &str) -> Option<TriggerProvidersFile> {
     Some(TriggerProvidersFile { providers })
 }
 
-pub fn read_triggers(home: &str) -> Option<TriggersFile> {
-    crate::beneath::read_home_json(std::path::Path::new(home), "triggers.json")
+/// The agent's triggers, `None` when it declares none. A `triggers.json` that
+/// cannot be read or parsed is an error, not an agent without triggers.
+pub fn read_triggers(home: &str) -> std::io::Result<Option<TriggersFile>> {
+    match crate::beneath::read_home_text(std::path::Path::new(home), "triggers.json") {
+        Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Match a remaining path against provider routes (`:param` segments allowed).
@@ -182,7 +187,7 @@ mod tests {
         let dir = home.path().to_string_lossy().into_owned();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let triggers = super::read_triggers(&dir).is_none();
+            let triggers = super::read_triggers(&dir).is_err();
             let providers = super::read_trigger_providers(&dir).is_none();
             let files = crate::session_secrets::secret_files(std::path::Path::new(&dir)).is_empty();
             let _ = crate::dev_env::fingerprint(

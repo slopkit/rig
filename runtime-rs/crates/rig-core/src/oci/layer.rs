@@ -294,27 +294,8 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 
 /// `<hash>-<name>` of `/nix/store/<hash>-<name>`, refusing anything else.
 pub fn store_path_base(store_path: &str) -> io::Result<&str> {
-    let base = store_path
-        .strip_prefix("/nix/store/")
-        .filter(|rest| !rest.is_empty() && !rest.contains('/'))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("'{store_path}' is not a /nix/store/<hash>-<name> path"),
-            )
-        })?;
-    let valid_hash = base.len() > 33
-        && base.as_bytes()[32] == b'-'
-        && base[..32]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase());
-    if !valid_hash {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("'{store_path}' does not start with a 32-character store hash"),
-        ));
-    }
-    Ok(base)
+    rig_nix::store_path::base(store_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.message))
 }
 
 /// `sha256:<hex>` of a byte slice.

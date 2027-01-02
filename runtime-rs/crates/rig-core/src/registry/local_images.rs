@@ -1,9 +1,8 @@
 //! Local pulled-image index in `$RIG_DATA_DIR/rigdb.sqlite`.
 //!
-//! Port of `rig/src/lib/local-images.ts`. The schema is byte-for-byte the same
-//! as the TypeScript `openRigDb`: an `images` table plus a `units` table,
-//! foreign keys on, idempotent `CREATE TABLE IF NOT EXISTS`, and the
-//! `units_store_path` index. Do not invent columns.
+//! The schema: an `images` table plus a `units` table, foreign keys on,
+//! idempotent `CREATE TABLE IF NOT EXISTS`, and the `units_store_path` index.
+//! Do not invent columns.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -387,6 +386,17 @@ pub struct PulledImage {
     pub card: ArtifactCard,
     pub store_path: Option<String>,
     pub materialize_store_path: Option<String>,
+}
+
+impl From<&crate::registry::pull::PullResult> for PulledImage {
+    fn from(pulled: &crate::registry::pull::PullResult) -> Self {
+        Self {
+            image: pulled.image.clone(),
+            card: pulled.card.clone(),
+            store_path: pulled.store_path.clone(),
+            materialize_store_path: pulled.materialize_store_path.clone(),
+        }
+    }
 }
 
 pub fn list_local_inspect_images(db: &Connection) -> Result<Vec<LocalInspectImage>, RigError> {
@@ -847,11 +857,13 @@ pub fn session_uses_image(session: &SessionRef, name: &str, tag: &str, image: &s
     }
 }
 
+/// Where `store_path` is in `dest_store`: always a direct child of its store
+/// directory. A value without a last component (`/`, `..`) names a file no
+/// store holds, so nobody reads or deletes what it points to.
 pub fn realized_store_path(dest_store: &Path, store_path: &str) -> PathBuf {
     let base = Path::new(store_path)
         .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(store_path));
+        .unwrap_or_else(|| ".not-a-store-path".as_ref());
     dest_store.join("nix").join("store").join(base)
 }
 
@@ -992,19 +1004,15 @@ fn unregister_store_paths(db_path: &Path, names: &[String]) -> rusqlite::Result<
     Ok(kept)
 }
 
-/// Remove `paths`: those in `dest_store`'s store through
-/// [`delete_store_paths`], which unregisters them too, any other directly.
+/// Remove `paths`, direct children of `dest_store`'s store directory, through
+/// [`delete_store_paths`], which unregisters them too. Any other is left alone.
 fn flush_store_removals(dest_store: &Path, paths: Vec<PathBuf>) {
     let store_dir = dest_store.join("nix").join("store");
-    let mut names = Vec::new();
-    for path in paths {
-        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-            (Some(parent), Some(name)) if parent == store_dir => names.push(name.to_string()),
-            _ => {
-                remove_store_path(&path);
-            }
-        }
-    }
+    let names: Vec<String> = paths
+        .iter()
+        .filter(|path| path.parent() == Some(store_dir.as_path()))
+        .filter_map(|path| path.file_name()?.to_str().map(str::to_string))
+        .collect();
     delete_store_paths(dest_store, &names);
 }
 
@@ -2029,6 +2037,36 @@ mod tests {
         let agents = list_local_agents(&db).unwrap();
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "beta");
+    }
+
+    #[test]
+    fn removing_an_image_deletes_nothing_outside_the_store() {
+        let tmp = TempDir::new("remove-outside");
+        let mut db = open_rig_db(tmp.path()).unwrap();
+        let dest = tmp.path().join("store");
+        let kept = dest.join("nix/store/0123456789abcdfghijklmnpqrsvwxyz-kept");
+        let outside = tmp.path().join("outside/dir");
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // What an older rig recorded without checking the card. Both stay
+        // inside `tmp`: code that follows them must not reach the host.
+        let image = record_agent(
+            &mut db,
+            "hostile",
+            "latest",
+            &[],
+            // A layer without packages.
+            vec![card_layer("skills", "latest", Some(""))],
+            Some(&format!("{}/..", outside.display())),
+            Some(".."),
+        );
+        let opts = RemoveOptions {
+            force: true,
+            ..RemoveOptions::new(&dest)
+        };
+        remove_local_agent(&db, &image, &opts).unwrap();
+        assert!(outside.exists() && kept.exists());
+        assert!(list_local_agents(&db).unwrap().is_empty());
     }
 
     #[test]

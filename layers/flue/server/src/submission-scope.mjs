@@ -102,8 +102,6 @@ export function scopeAdapter(adapter, scope) {
       return {
         ...stores,
         submissionStore: scopeSubmissionStore(stores.submissionStore, scope),
-        conversationStreamStore: stores.conversationStreamStore,
-        attachmentStore: stores.attachmentStore,
       };
     },
   };

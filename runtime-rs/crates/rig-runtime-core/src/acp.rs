@@ -5,7 +5,7 @@
 //! owned by the server; this module holds the protocol logic.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
@@ -106,9 +106,12 @@ struct Inner {
     /// Updates waiting for the JSON-RPC answer that hands them out
     /// ([`AcpBridge::drain_updates`]).
     pending: HashMap<String, Vec<AcpUpdate>>,
-    history: HashMap<String, Vec<AcpUpdate>>,
+    history: HashMap<String, Vec<Arc<AcpUpdate>>>,
     /// Sessions whose stored transcript has been pulled into `history`.
     loaded: HashSet<String>,
+    /// Held by the one that pulls a session's transcript, for as long as it
+    /// does. Removed when the session is deleted meanwhile.
+    loading: HashMap<String, Arc<Mutex<()>>>,
     subscribers: HashMap<String, broadcast::Sender<Value>>,
     /// Those that know their position ([`AcpBridge::follow`]). They get what is
     /// stored, as it is stored, so they have a channel of their own.
@@ -326,6 +329,7 @@ impl AcpBridge {
                 pending: HashMap::new(),
                 history: HashMap::new(),
                 loaded: HashSet::new(),
+                loading: HashMap::new(),
                 subscribers: HashMap::new(),
                 followers: HashMap::new(),
                 work_replayed: HashSet::new(),
@@ -385,37 +389,95 @@ impl AcpBridge {
         });
     }
 
-    /// Pull `session_id`'s stored transcript into `history`, once.
+    /// The lock, with `session_id`'s stored transcript in `history`. It is
+    /// pulled in once.
     ///
     /// The runtime used to replay every session's transcript at startup, which
     /// cost the whole `session_updates` table in RAM (multi-GB on a busy
     /// runtime) for sessions nothing would ever attach to. A transcript is read
     /// when a client asks for it instead, through the
     /// `idx_session_updates_session` index.
-    fn ensure_transcript_loaded(inner: &mut Inner, session_id: &str) {
-        if inner.loaded.contains(session_id) {
-            return;
+    ///
+    /// Every update of every session takes this lock, so a long transcript is
+    /// read and decoded without it. Only what was stored meanwhile is read
+    /// under it.
+    fn with_transcript(&self, session_id: &str) -> MutexGuard<'_, Inner> {
+        let lock = || self.inner.lock().expect("acp bridge");
+        loop {
+            let loading = {
+                let mut inner = lock();
+                if inner.loaded.contains(session_id) {
+                    return inner;
+                }
+                if inner.store.is_none() {
+                    inner.loaded.insert(session_id.to_string());
+                    return inner;
+                }
+                Arc::clone(inner.loading.entry(session_id.to_string()).or_default())
+            };
+            // Clients that open the same session wait for the first one's read.
+            let _one = loading.lock().unwrap_or_else(|e| e.into_inner());
+            let store = {
+                let mut inner = lock();
+                let store = match &inner.store {
+                    Some(store) if !inner.loaded.contains(session_id) => store.clone(),
+                    _ => return inner,
+                };
+                let current = inner
+                    .loading
+                    .entry(session_id.to_string())
+                    .or_insert_with(|| loading.clone());
+                // That read ended, its transcript was released, and the next
+                // client already waits for a read of its own: join it.
+                if !Arc::ptr_eq(current, &loading) {
+                    continue;
+                }
+                store
+            };
+            return self.load_transcript(session_id, &loading, &store);
         }
-        let Some(store) = inner.store.clone() else {
-            inner.loaded.insert(session_id.to_string());
-            return;
+    }
+
+    /// Read the transcript into `history`, for [`Self::with_transcript`] and
+    /// with its `loading` lock held.
+    fn load_transcript(
+        &self,
+        session_id: &str,
+        loading: &Arc<Mutex<()>>,
+        store: &crate::store::SessionStore,
+    ) -> MutexGuard<'_, Inner> {
+        let rows = |after, until| -> Result<Vec<Arc<AcpUpdate>>, RigError> {
+            let rows = store.session_updates_between(session_id, after, until)?;
+            let rows = rows.into_iter().map(|(at, update)| {
+                Arc::new(AcpUpdate {
+                    session_id: session_id.to_string(),
+                    update: normalize_tool_update(update),
+                    at,
+                })
+            });
+            Ok(rows.collect())
         };
+        let read = rows(0, u64::MAX);
+        let mut inner = self.inner.lock().expect("acp bridge");
+        let mine = |current| Arc::ptr_eq(current, loading);
+        if !inner.loading.get(session_id).is_some_and(mine) {
+            // Deleted meanwhile.
+            return inner;
+        }
+        inner.loading.remove(session_id);
         inner.store_text(session_id);
-        let Ok(stored) = store.session_updates(session_id) else {
+        let all = read.and_then(|mut all| {
+            all.extend(rows(all.len() as u64, u64::MAX)?);
+            Ok(all)
+        });
+        let Ok(all) = all else {
             // Stay unloaded so the next attach retries instead of replaying a
             // transcript that silently stopped where the read failed.
-            return;
+            return inner;
         };
-        let history = inner.history.entry(session_id.to_string()).or_default();
-        history.reserve(stored.len());
-        for (at, update) in stored {
-            history.push(AcpUpdate {
-                session_id: session_id.to_string(),
-                update: normalize_tool_update(update),
-                at,
-            });
-        }
+        inner.history.insert(session_id.to_string(), all);
         inner.loaded.insert(session_id.to_string());
+        inner
     }
 
     pub fn push_update(&self, session_id: &str, update: Value) {
@@ -467,7 +529,7 @@ impl AcpBridge {
                     .history
                     .entry(session_id.to_string())
                     .or_default()
-                    .push(item.clone());
+                    .push(Arc::new(item.clone()));
             }
             // Store and send under the lock that `subscribe_with_snapshot`
             // takes: a client that attaches now finds this update either in
@@ -585,9 +647,8 @@ impl AcpBridge {
             .unwrap_or_default()
     }
 
-    pub fn transcript(&self, session_id: &str) -> Vec<AcpUpdate> {
-        let mut inner = self.inner.lock().expect("acp bridge");
-        Self::ensure_transcript_loaded(&mut inner, session_id);
+    pub fn transcript(&self, session_id: &str) -> Vec<Arc<AcpUpdate>> {
+        let inner = self.with_transcript(session_id);
         inner.history.get(session_id).cloned().unwrap_or_default()
     }
 
@@ -599,6 +660,7 @@ impl AcpBridge {
         inner.unstored.remove(session_id);
         inner.history.remove(session_id);
         inner.loaded.remove(session_id);
+        inner.loading.remove(session_id);
         inner.pending.remove(session_id);
         inner.subscribers.remove(session_id);
         inner.followers.remove(session_id);
@@ -637,14 +699,13 @@ impl AcpBridge {
     pub fn subscribe_with_snapshot(
         &self,
         session_id: &str,
-    ) -> (broadcast::Receiver<Value>, Vec<AcpUpdate>) {
-        let mut inner = self.inner.lock().expect("acp bridge");
+    ) -> (broadcast::Receiver<Value>, Vec<Arc<AcpUpdate>>) {
+        let mut inner = self.with_transcript(session_id);
         let rx = inner
             .subscribers
             .entry(session_id.to_string())
             .or_insert_with(|| broadcast::channel(1024).0)
             .subscribe();
-        Self::ensure_transcript_loaded(&mut inner, session_id);
         let history = inner.history.get(session_id).cloned().unwrap_or_default();
         (rx, history)
     }
@@ -695,7 +756,9 @@ impl AcpBridge {
             store
         };
         let updates = store.session_updates_between(session_id, after, until)?;
-        let updates = updates.into_iter().map(normalize_tool_update);
+        let updates = updates
+            .into_iter()
+            .map(|(_, update)| normalize_tool_update(update));
         Ok((after + 1..=until).zip(updates).collect())
     }
 
@@ -806,7 +869,8 @@ pub fn complete_session_turn(
     // records an error-marked chunk so the transcript shows the failure.
     let has_updates = updates.map(|items| !items.is_empty()).unwrap_or(false);
     if !streamed_updates || !has_updates || is_error {
-        push_work_updates(bridge, session_id, output, updates, is_error);
+        let unrecorded = updates.filter(|_| !streamed_updates);
+        push_work_updates(bridge, session_id, output, unrecorded, is_error);
     }
     bridge.mark_replayed(session_id);
 }
@@ -927,7 +991,7 @@ where
             let updates: Vec<Value> = bridge
                 .transcript(&session.id)
                 .into_iter()
-                .map(|u| u.update)
+                .map(|u| u.update.clone())
                 .collect();
             json!({
                 "jsonrpc": "2.0",
@@ -987,6 +1051,108 @@ fn replay_session_work(bridge: &AcpBridge, session: &SessionRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clients open a session again and again while it writes. Each gets every
+    /// update once: in the snapshot or live, in order.
+    #[test]
+    fn a_transcript_that_grows_while_it_loads_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SessionStore::open(dir.path()).unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store);
+        let push = |n: usize| {
+            bridge.push_update("s1", json!({"sessionUpdate": "tool_call", "toolCallId": n}));
+        };
+        let (stored, all) = (600, 1_200);
+        (0..stored).for_each(push);
+        std::thread::scope(|scope| {
+            scope.spawn(|| (stored..all).for_each(push));
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        bridge.release("s1");
+                        let (mut live, before) = bridge.subscribe_with_snapshot("s1");
+                        let mut next = 0;
+                        let mut take = |update: &Value| {
+                            assert_eq!(update["toolCallId"], next);
+                            next += 1;
+                        };
+                        before.iter().for_each(|item| take(&item.update));
+                        while let Ok(update) = live.try_recv() {
+                            take(&update);
+                        }
+                        assert!(next >= stored);
+                    }
+                });
+            }
+        });
+        assert_eq!(bridge.transcript("s1").len(), all);
+        assert!(bridge.inner.lock().unwrap().loading.is_empty());
+    }
+
+    /// The first read ended and its transcript was released again, while one
+    /// client waited for it and the next one started over.
+    #[test]
+    fn a_client_that_waited_joins_the_read_that_started_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(crate::store::SessionStore::open(dir.path()).unwrap());
+        bridge.push_update("s1", json!({"sessionUpdate": "tool_call", "toolCallId": 1}));
+        bridge.release("s1");
+        let (first, second) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(())));
+        let set = |lock: &Arc<Mutex<()>>| {
+            let mut inner = bridge.inner.lock().unwrap();
+            inner.loading.insert("s1".to_string(), lock.clone());
+        };
+        let waits_for = |lock: &Arc<Mutex<()>>| {
+            let start = std::time::Instant::now();
+            while Arc::strong_count(lock) < 3 {
+                assert!(start.elapsed().as_secs() < 10, "nobody waits for it");
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            let (first_read, second_read) = (first.lock().unwrap(), second.lock().unwrap());
+            set(&first);
+            let client = scope.spawn(|| bridge.transcript("s1").len());
+            waits_for(&first);
+            set(&second);
+            drop(first_read);
+            // Here it would have read beside the second one, and either could
+            // have taken the other's end for a deleted session.
+            waits_for(&second);
+            assert!(!client.is_finished());
+            drop(second_read);
+            assert_eq!(client.join().unwrap(), 1);
+        });
+        assert!(bridge.inner.lock().unwrap().loading.is_empty());
+    }
+
+    /// The lock every session's updates take is free while a transcript is
+    /// read, and a session deleted meanwhile leaves nothing in memory.
+    #[test]
+    fn a_transcript_loads_beside_other_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SessionStore::open(dir.path()).unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store.clone());
+        bridge.push_update("s1", json!({"sessionUpdate": "plan"}));
+        std::thread::scope(|scope| {
+            // The read waits for the database, which this thread keeps.
+            let database = store.lock();
+            let load = scope.spawn(|| bridge.transcript("s1").len());
+            while bridge.inner.lock().unwrap().loading.is_empty() {
+                std::thread::yield_now();
+            }
+            // Time to get to the read. Under the lock it would never end.
+            std::thread::sleep(Duration::from_millis(50));
+            bridge.clear("s1");
+            drop(database);
+            assert_eq!(load.join().unwrap(), 0);
+        });
+        let inner = bridge.inner.lock().unwrap();
+        assert!(inner.history.is_empty() && inner.loaded.is_empty());
+    }
 
     #[test]
     fn an_unattached_session_keeps_no_transcript_and_attaching_reloads_it_in_order() {
@@ -1606,6 +1772,28 @@ mod tests {
             false,
         );
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn a_streamed_turn_that_fails_adds_only_the_error() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        let update = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}});
+        bridge.push_update("s1", update.clone());
+        complete_session_turn(
+            &bridge,
+            "s1",
+            "boom",
+            Some(std::slice::from_ref(&update)),
+            true,
+            true,
+        );
+        let stored = logs.backlog("s1", Some(LogStream::Session));
+        assert_eq!(stored.len(), 2);
+        let history = bridge.transcript("s1");
+        let last = &history.last().unwrap().update;
+        assert_eq!(last["content"]["text"], json!("boom"));
+        assert_eq!(last["_meta"][ERROR_META_KEY], json!(true));
     }
 
     #[test]

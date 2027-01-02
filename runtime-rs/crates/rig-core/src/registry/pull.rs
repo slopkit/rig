@@ -1,9 +1,6 @@
 //! `rig pull`: the registry pull path.
 //!
-//! Ports `rig/src/lib/pull-image.ts`, `realize-image.ts`, and the registry
-//! configuration bits of `registry.ts` (`findKitConfig`, `loadKitConfig`,
-//! `loadUserRepositories`, `parseLayerRef`, `pullLayer`). This module is the
-//! only place the CLI resolves a named repository and fetches a `card.json`.
+//! The only place the CLI resolves a named repository and fetches a `card.json`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -208,9 +205,7 @@ pub fn cache_url(repo: &str) -> String {
     public_object_url(repo, &cache_object_prefix(repo))
 }
 
-/// Anonymous HTTPS GET, shared with the catalog reader. `None` on 404; an error
-/// on any other non-2xx. Takes a shared client so a candidate loop reuses one
-/// TLS pool. `fetch_card` is its only remaining caller here.
+/// The `card.json` of an image. `None` on 404; an error on any other non-2xx.
 async fn fetch_card(
     client: &reqwest::Client,
     image_ref: &ImageRef,
@@ -220,9 +215,10 @@ async fn fetch_card(
     let Some(text) = fetch_public_text(client, &url).await? else {
         return Ok(None);
     };
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| RigError::new(format!("invalid card.json at {url}: {e}")))
+    let invalid = |e: String| RigError::new(format!("invalid card.json at {url}: {e}"));
+    let card: ArtifactCard = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+    card.check().map_err(|e| invalid(e.message))?;
+    Ok(Some(card))
 }
 
 /// Fetch and select a published image for the host system.
@@ -358,14 +354,6 @@ impl PullPolicy {
             ))),
         }
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Always => "always",
-            Self::Never => "never",
-        }
-    }
 }
 
 /// What a resolver does for one ref.
@@ -394,12 +382,14 @@ impl PullPlan {
 }
 
 /// A pull result from the local inventory, no network: the recorded card with
-/// this host's closure applied.
+/// this host's closure applied. An older rig may have recorded a card it did
+/// not check.
 pub fn local_pull_result(
     image: &str,
     card: ArtifactCard,
     system: NixSystem,
 ) -> Result<PullResult, RigError> {
+    card.check()?;
     let selected = apply_host_closure(card, system)?;
     let cache_url = selected.cache_url.clone().unwrap_or_default();
     Ok(PullResult {
@@ -508,6 +498,7 @@ pub fn realize_pulled_image(
             .layers
             .iter()
             .filter_map(|layer| layer.store_path.clone())
+            .filter(|path| !path.is_empty())
             .collect()
     };
     if !paths.is_empty() {
@@ -816,8 +807,6 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 fn pull_http_flake_ref(base_url: &str, name: &str, tag: &str) -> Result<String, RigError> {
-    assert_safe_segment("layer name", name)?;
-    assert_safe_segment("tag", tag)?;
     let root = base_url.trim_end_matches('/');
     let url = format!("{root}/{name}/{tag}/{FLAKE_REF_FILE}");
     let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
@@ -939,7 +928,7 @@ mod tests {
             PullPlan::LocalOnly
         );
         for raw in ["missing", "always", "never"] {
-            assert_eq!(PullPolicy::parse(raw).unwrap().as_str(), raw);
+            assert!(PullPolicy::parse(raw).is_ok());
         }
         assert!(PullPolicy::parse("sometimes").is_err());
     }

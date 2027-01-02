@@ -3,45 +3,13 @@
 
 use std::collections::HashSet;
 
+pub use rig_core::core::session_names::image_name_base;
+
 pub const SESSION_NAME_SERIES: [&str; 26] = [
     "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet",
     "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango",
     "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
 ];
-
-/// The agent name in an image ref or address: the last path segment (or the
-/// name before `/tags/` / `/digests/` in a card URL), without `:tag`,
-/// `#digest`, or an `@runner` suffix.
-pub fn image_name_base(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("image name is empty".to_string());
-    }
-    let after_scheme = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
-    let body = &trimmed[after_scheme..];
-    let body = body.split('@').next().unwrap_or(body);
-    let body = body.split('#').next().unwrap_or(body);
-    let body = body.trim_end_matches('/');
-    let segments: Vec<&str> = body.split('/').collect();
-    let n = segments.len();
-    let leaf = if n >= 3 && matches!(segments[n - 2], "tags" | "digests") {
-        segments[n - 3]
-    } else {
-        segments[n - 1]
-    };
-    let leaf = match leaf.rfind(':') {
-        Some(colon) => &leaf[..colon],
-        None => leaf,
-    };
-    let leaf: String = leaf
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .collect();
-    if leaf.is_empty() {
-        return Err(format!("cannot derive a session name from '{raw}'"));
-    }
-    Ok(leaf)
-}
 
 /// `base`, then `base-alpha` … `base-zulu`, then `base-alpha-alpha`, …
 pub fn allocate_from_base(base: &str, taken: &HashSet<String>) -> Option<String> {

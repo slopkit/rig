@@ -1,5 +1,6 @@
 //! Trigger prompt delivery + trigger session upsert. Vendor-blind.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -338,15 +339,10 @@ pub async fn resolve_trigger_session(
             return settle_trigger_session(registry, exact, target).await;
         }
     }
-    if let Some(sibling) = pick_nato_live(registry, canonical, &may_reuse) {
+    let taken = registry.take_names().unwrap_or_default();
+    if let Some(sibling) = pick_nato_live(registry, canonical, &taken, &may_reuse) {
         return settle_trigger_session(registry, sibling, target).await;
     }
-    let taken: std::collections::HashSet<String> = registry
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| s.name)
-        .collect();
     let name = registry.free_name(canonical, taken).ok();
     create_trigger_session(registry, agent, target, name).await
 }
@@ -354,18 +350,24 @@ pub async fn resolve_trigger_session(
 fn pick_nato_live(
     registry: &SessionRegistry,
     canonical: &str,
+    taken: &HashSet<String>,
     may_reuse: &dyn Fn(&SessionRecord) -> bool,
 ) -> Option<SessionRecord> {
-    let mut live: Vec<SessionRecord> = registry
-        .list()
-        .unwrap_or_default()
-        .into_iter()
+    // Most deliveries name a session nobody has: then no record is read.
+    if !taken.iter().any(|name| is_nato_sibling(canonical, name)) {
+        return None;
+    }
+    let sessions = registry.list_without_secrets().unwrap_or_default();
+    let mut live: Vec<&SessionRecord> = sessions
+        .iter()
+        .map(AsRef::as_ref)
         .filter(|s| live_status(s.status) && s.name.is_some())
         .filter(|s| may_reuse(s))
         .filter(|s| is_nato_sibling(canonical, s.name.as_deref().unwrap_or("")))
         .collect();
     live.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    live.into_iter().next()
+    // The picked session is resumed and written: read it whole.
+    registry.get(&live.first()?.id).ok().flatten()
 }
 
 async fn settle_trigger_session(
@@ -400,7 +402,7 @@ async fn settle_trigger_session(
     }
     if is_terminal(&session) {
         let why = format!("settled to {}", session.status.as_str());
-        return reject(registry, &session, why);
+        return reject(&session, why);
     }
     // The trigger's env can carry a fresher credential than the one the
     // session was created with. A failed restart leaves the services stopped;
@@ -457,7 +459,7 @@ async fn create_trigger_session(
                 "failed to create: {}",
                 session.error.clone().unwrap_or_default()
             );
-            reject(registry, &session, why)
+            reject(&session, why)
         }
         Ok(session) => ResolvedTriggerSession {
             status: 202,
@@ -478,25 +480,20 @@ impl ResolvedTriggerSession {
     }
 }
 
-fn reject(
-    registry: &SessionRegistry,
-    session: &SessionRecord,
-    why: String,
-) -> ResolvedTriggerSession {
+fn reject(session: &SessionRecord, why: String) -> ResolvedTriggerSession {
     let message = format!(
         "trigger prompt rejected: session '{}' {why}",
         session.address()
     );
     runtime_log(&message);
-    append_trigger(registry, &session.id, &format!("{message}\n"));
+    append_trigger(&session.id, &format!("{message}\n"));
     ResolvedTriggerSession {
         status: 409,
         session: Some(session.clone()),
     }
 }
 
-fn append_trigger(registry: &SessionRegistry, session_id: &str, text: &str) {
-    let _ = registry;
+fn append_trigger(session_id: &str, text: &str) {
     session_log_store().append(
         session_id,
         LogAppend::process(ProcessChannel::Stdout, text.to_string()).category(LogCategory::Trigger),
@@ -552,8 +549,21 @@ pub async fn deliver_trigger_prompts(
         let Some(prompt_rel) = &trigger.prompt else {
             continue;
         };
-        let template =
-            crate::beneath::read_home_text(Path::new(&args.home), prompt_rel).unwrap_or_default();
+        let template = match crate::beneath::read_home_text(Path::new(&args.home), prompt_rel) {
+            Ok(template) => template,
+            Err(err) => {
+                let message = format!(
+                    "trigger prompt rejected: session '{}' cannot read {prompt_rel}: {err}",
+                    session.address()
+                );
+                runtime_log(&message);
+                append_trigger(&session.id, &format!("{message}\n"));
+                return ResolvedTriggerSession {
+                    status: 500,
+                    session: Some(session),
+                };
+            }
+        };
         let prompt = render_template(&template, &args.render_ctx.to_mustache_value());
         let context = context_overrides_from_payload(&args.render_ctx.payload);
         let message = format!(
@@ -562,7 +572,7 @@ pub async fn deliver_trigger_prompts(
             prompt.len()
         );
         runtime_log(&message);
-        append_trigger(registry, &session.id, &format!("{message}\n"));
+        append_trigger(&session.id, &format!("{message}\n"));
         if let Err(err) = registry
             .enqueue_turn(
                 session.clone(),
@@ -617,6 +627,34 @@ mod tests {
             status: SessionStatus::Failed,
             ..Default::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn a_trigger_whose_prompt_is_missing_fails_the_delivery() {
+        let (dir, registry) = crate::test_support::registry();
+        let session = crate::test_support::running_session(&registry, "s1");
+        let triggers = serde_json::from_value(serde_json::json!({"triggers": [
+            {"name": "t", "provider": "p", "kind": "k", "prompt": "triggers/gone.md"}
+        ]}))
+        .unwrap();
+        let delivery = deliver_trigger_prompts(
+            &registry,
+            DeliverPromptsArgs {
+                home: dir.path().to_string_lossy().into_owned(),
+                triggers,
+                provider_id: "p".into(),
+                matched_kind_names: vec!["k".into()],
+                route_params: Default::default(),
+                agent: "a".into(),
+                render_ctx: Default::default(),
+                resolved: Some(ResolvedTriggerSession {
+                    status: 202,
+                    session: Some(session),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(delivery.status, 500);
     }
 
     fn session(agent: &str, trigger_key: Option<&str>) -> SessionRecord {
@@ -723,6 +761,188 @@ mod tests {
             Some(&admin),
             None
         ));
+    }
+
+    /// [`pick_nato_live`] as it was when it read every session whole (`all`).
+    fn picked_before(
+        all: Vec<SessionRecord>,
+        canonical: &str,
+        may_reuse: &dyn Fn(&SessionRecord) -> bool,
+    ) -> Option<SessionRecord> {
+        let mut live: Vec<SessionRecord> = all
+            .into_iter()
+            .filter(|s| live_status(s.status) && s.name.is_some())
+            .filter(|s| may_reuse(s))
+            .filter(|s| is_nato_sibling(canonical, s.name.as_deref().unwrap_or("")))
+            .collect();
+        live.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        live.into_iter().next()
+    }
+
+    #[test]
+    fn every_caller_gets_the_sibling_it_got_when_all_sessions_were_opened() {
+        use crate::tokens::Token;
+        const STATUSES: [SessionStatus; 9] = [
+            SessionStatus::Creating,
+            SessionStatus::Unbound,
+            SessionStatus::Running,
+            SessionStatus::Idle,
+            SessionStatus::Suspended,
+            SessionStatus::Stopped,
+            SessionStatus::Failed,
+            SessionStatus::Archived,
+            SessionStatus::Recycled,
+        ];
+        let (_dir, registry) = crate::test_support::registry();
+        let store = registry.store();
+        let mut seed = 10u64;
+        let mut pick = |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let id = |id: &str| Some(id.to_string());
+        for (group, nato) in (0..12).flat_map(|g| ["", "-alpha", "-bravo", "-echo"].map(|n| (g, n)))
+        {
+            // Some have siblings, but not the first one.
+            if group > 6 && nato == "-alpha" {
+                continue;
+            }
+            let mut record = SessionRecord {
+                id: format!("id-{group}{nato}"),
+                name: Some(format!("dev-{group}{nato}")),
+                status: STATUSES[pick(9)],
+                created_at: format!("2026-12-10T09:00:{:02}.000Z", pick(60)),
+                ..session(["dev", "dev", "dev", "ops"][pick(4)], None)
+            };
+            match pick(6) {
+                0 => record.token_jti = id("me"),
+                1 => record.creator_token = id("link"),
+                2 => record.handed_to = vec!["link".into()],
+                _ => record.trigger_key = id(["work", "work", "review"][pick(3)]),
+            }
+            if pick(4) == 0 {
+                // Sealed to a key this runner does not have.
+                record.extra.insert("envSealed".into(), json!("AAAA"));
+            } else {
+                record.env = [("MR".to_string(), format!("{group}{nato}"))].into();
+                record.bag = [("KIT_TOKEN".to_string(), "kit".to_string())].into();
+            }
+            store.upsert(&record).unwrap();
+        }
+        let callers = [
+            None,
+            Some(Token::administrative()),
+            Some(Token {
+                jti: id("me"),
+                ..Default::default()
+            }),
+            Some(Token {
+                opaque_id: id("link"),
+                ..Default::default()
+            }),
+            Some(Token {
+                session_id: id("id-3-alpha"),
+                ..Default::default()
+            }),
+        ];
+        let mut found = 0;
+        let mut compare = |after: &str| {
+            let taken = registry.take_names().unwrap();
+            let all = registry.list().unwrap();
+            let names = all.iter().filter_map(|s| s.name.clone());
+            assert_eq!(taken, names.collect(), "{after}");
+            for group in 0..13 {
+                for caller in &callers {
+                    for key in ["work", "review"] {
+                        let may_reuse = |s: &SessionRecord| {
+                            trigger_may_reuse(s, "dev", caller.as_ref(), Some(key))
+                        };
+                        let canonical = format!("dev-{group}");
+                        let now = pick_nato_live(&registry, &canonical, &taken, &may_reuse);
+                        let before = picked_before(all.clone(), &canonical, &may_reuse);
+                        // Debug shows the secrets too.
+                        assert_eq!(
+                            format!("{now:?}"),
+                            format!("{before:?}"),
+                            "{canonical} for {caller:?} after: {after}"
+                        );
+                        found += usize::from(now.is_some_and(|s| !s.env.is_empty()));
+                    }
+                }
+            }
+        };
+        compare("nothing");
+        let mut record = registry.get("id-2-alpha").unwrap().unwrap();
+        record.name = Some("dev-12-alpha".into());
+        record.status = SessionStatus::Idle;
+        store.upsert(&record).unwrap();
+        compare("rename");
+        registry.hand_to("id-4-bravo", "link").unwrap();
+        compare("share");
+        store.delete("id-5-echo").unwrap();
+        compare("delete");
+        store
+            .tombstone("id-6-echo", "2026-12-11T09:00:00.000Z")
+            .unwrap();
+        compare("delete and keep the transcript");
+        assert!(found > 40, "compared {found} siblings with secrets");
+    }
+
+    /// Sealed values that this key cannot open are logged when somebody tries:
+    /// a read that logs nothing opened nothing. Opening them took a delivery
+    /// a second with 1000 sessions.
+    #[tokio::test]
+    async fn a_new_session_opens_no_other_sessions_secrets() {
+        let (dir, registry) = crate::test_support::registry();
+        for (name, status) in [
+            ("dev", SessionStatus::Failed),
+            ("other", SessionStatus::Idle),
+        ] {
+            let record = SessionRecord {
+                id: format!("id-{name}"),
+                name: Some(name.into()),
+                status,
+                env: [("MR".to_string(), "42".to_string())].into(),
+                bag: [("KIT_TOKEN".to_string(), "kit".to_string())].into(),
+                ..session("dev", Some("work"))
+            };
+            registry.store().upsert(&record).unwrap();
+        }
+        drop(registry);
+        std::fs::remove_file(dir.path().join("runner/identity")).unwrap();
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            crate::sessions::LifecycleDefaults {
+                idle_timeout_ms: 0,
+                recycle_after_ms: 0,
+            },
+        )
+        .unwrap();
+        let opened = || {
+            let lines = crate::log::take_lines();
+            lines.iter().filter(|l| l.contains("cannot open")).count()
+        };
+        opened();
+
+        let ctx = RenderContext::default();
+        let mut target = prompt_session_target("dev", &ctx, None);
+        target.trigger = Some("work".into());
+        // `get_by_name` reads the one session the delivery names.
+        registry.get_by_name("dev").unwrap();
+        assert_eq!(opened(), 2, "the env and the bag of `dev`");
+        // No image `dev` to start here; the name is what counts.
+        resolve_trigger_session(&registry, "dev", &target).await;
+        assert!(registry.get_by_name("dev-alpha").unwrap().is_some());
+        registry
+            .begin_create(&mut crate::test_support::spec_named("another"))
+            .unwrap();
+        assert_eq!(opened(), 0);
+
+        registry.list().unwrap();
+        assert_eq!(opened(), 2, "the env and the bag of `other`");
     }
 
     #[test]

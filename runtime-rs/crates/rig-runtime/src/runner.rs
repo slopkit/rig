@@ -184,7 +184,6 @@ pub(crate) fn settle(
 #[derive(Deserialize)]
 pub(crate) struct SshKeyBody {
     key: String,
-    #[serde(default)]
     label: Option<String>,
 }
 

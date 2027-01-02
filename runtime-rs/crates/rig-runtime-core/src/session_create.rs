@@ -680,7 +680,7 @@ mod tests {
         let settled = registry.when_settled(&record.id, 5_000).await;
         assert_eq!(settled.agent, "deepwriter");
         assert_eq!(
-            tenants(&settled),
+            crate::session_secrets::tenants_of_session(&settled),
             ["trigger:slack-agent:slack:webhooks/slack"]
         );
     }

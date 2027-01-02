@@ -20,7 +20,7 @@
   ...
 }:
 let
-  session = pkgs.rustPlatform.buildRustPackage {
+  session = (pkgs.callPackage ../../nix/rust-platform.nix { }).buildRustPackage {
     pname = "pile-session";
     version = "0.0.0";
     src = lib.fileset.toSource {

@@ -171,10 +171,6 @@ impl SessionRegistry {
         crate::workdir_claims::claim(&self.data_dir, name, claimant)
     }
 
-    pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
-        self.lifecycle_defaults
-    }
-
     /// Keep a deleted session's transcript for `retention`
     /// (`RIG_TRANSCRIPT_RETENTION_MS`). Zero deletes it with the session.
     pub fn set_transcript_retention(&self, retention: Duration) {
@@ -319,12 +315,7 @@ impl SessionRegistry {
     }
 
     pub(crate) fn take_names(&self) -> Result<HashSet<String>, RigError> {
-        Ok(self
-            .db
-            .list()?
-            .into_iter()
-            .filter_map(|record| record.name)
-            .collect())
+        self.db.names()
     }
 
     pub(crate) fn lock_for(&self, session_id: &str) -> Arc<AsyncMutex<()>> {

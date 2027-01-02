@@ -9,10 +9,11 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rig_core::core::address::{parse_address, Address, Runner};
+use rig_core::core::guest_workdir::guest_workdir_decision;
+use rig_core::core::session_names::image_name_base;
 use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
-use rig_runtime_names::image_session_name;
 use serde_json::{json, Value};
 
 use crate::core::async_rt::block_on;
@@ -24,9 +25,8 @@ use crate::render::Renderer;
 use crate::runtime::client::{RuntimeClient, TurnEnd};
 use crate::runtime::endpoint::{self, is_local_url, resolve_flag, RuntimeEndpoint};
 use crate::runtime::logs::{read_logs, wants_frame};
-use crate::runtime::session::RuntimeSession;
 use crate::runtime::supervisor;
-use rig_core::session_wire::{CreateSessionRequest, WorkdirSpec};
+use rig_core::session_wire::{CreateSessionRequest, SessionView, WorkdirSpec};
 
 /// Exit codes shared by `run`, `session prompt` and `logs`.
 pub const EXIT_OK: i32 = 0;
@@ -47,25 +47,15 @@ pub struct RunArgs<'a> {
     pub runtime: Option<&'a str>,
 }
 
-/// Session names the runtime picks follow `image_name_base`; the CLI mirrors
-/// the part it needs (the artifact name, never the tag) here.
-mod rig_runtime_names {
-    use rig_core::core::image_ref::{parse_image_ref, ImageKind};
-
-    /// `deepwriter`, `ghcr.io/acme/deepwriter:v2`, and a card URL all name the
-    /// session `deepwriter`.
-    pub fn image_session_name(image: &str) -> String {
-        if let Ok(parsed) = parse_image_ref(
-            image,
-            Some("https://repositories.invalid"),
-            ImageKind::Agent,
-        ) {
-            return parsed.name;
-        }
-        let tail = image.rsplit('/').next().unwrap_or(image);
-        let tail = tail.split('#').next().unwrap_or(tail);
-        tail.split(':').next().unwrap_or(tail).to_string()
+/// Session names the runtime picks: the shared derivation first, and the CLI's
+/// tag-stripping tail only when the shared rule refuses the input.
+fn image_session_name(image: &str) -> String {
+    if let Ok(name) = image_name_base(image) {
+        return name;
     }
+    let tail = image.rsplit('/').next().unwrap_or(image);
+    let tail = tail.split('#').next().unwrap_or(tail);
+    tail.split(':').next().unwrap_or(tail).to_string()
 }
 
 /// clap value parser for `--pull`.
@@ -126,27 +116,33 @@ pub fn parse_workdir(raw: &str, clone_depth: Option<u32>) -> Result<WorkdirSpec,
     }
 }
 
-/// Top-level directories a guest workdir cannot shadow (mirrors the runtime's
-/// `bwrap::guest_workdir_error`). A cwd under one of them keeps the default
+/// Whether a cwd may be the guest workdir of a local session: the CLI's boolean
+/// over the shared sandbox layout rule. A refused cwd keeps the default
 /// `/home/agent/workdir` inside the session.
-const RESERVED_GUEST_ROOTS: [&str; 14] = [
-    "etc", "nix", "proc", "dev", "sys", "usr", "bin", "sbin", "lib", "lib64", "tmp", "var", "run",
-    "boot",
-];
-
 pub fn guest_path_allowed(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    let mut components = path.components().skip(1);
-    let Some(first) = components.next() else {
-        return false;
-    };
-    let first = first.as_os_str().to_string_lossy();
-    if RESERVED_GUEST_ROOTS.contains(&first.as_ref()) {
-        return false;
+    guest_workdir_decision(&normalized_guest_path(path)).is_ok()
+}
+
+/// The guest path `path` names, with `.` components and repeated separators
+/// dropped the way `Path` compares them, so the shared string rule sees the
+/// same path the CLI always did.
+fn normalized_guest_path(path: &Path) -> String {
+    let mut out = String::new();
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if text == "/" {
+            out.push('/');
+        } else {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(&text);
+        }
     }
-    !path.starts_with("/home/agent")
+    out
 }
 
 /// The workdir a new session gets when `--workdir` is not given.
@@ -499,7 +495,7 @@ fn fork_overlay(
     address: &Address,
     args: &RunArgs,
     workdir: bool,
-) -> Result<RuntimeSession, (RigError, i32)> {
+) -> Result<SessionView, (RigError, i32)> {
     if workdir {
         out.progress("warning: --workdir is ignored; the overlay carries its own workdir");
     }
@@ -530,7 +526,7 @@ fn fork_overlay_ref(
     image: &str,
     address: &Address,
     args: &RunArgs,
-) -> Result<RuntimeSession, (RigError, i32)> {
+) -> Result<SessionView, (RigError, i32)> {
     let failed = |e: RigError| (e, EXIT_FAILED);
     let reference = rig_core::oci::distribution::OciRef::parse(image).map_err(failed)?;
     let dir = rig_core::oci::image::BlobStore::in_cache(&rig_nix::command::cache_dir())
@@ -570,7 +566,7 @@ fn ensure_session(
     args: &RunArgs,
     workdir: Option<WorkdirSpec>,
     local: bool,
-) -> Result<RuntimeSession, (RigError, i32)> {
+) -> Result<SessionView, (RigError, i32)> {
     let failed = |e: RigError| (e, EXIT_FAILED);
     let wanted = address
         .session
@@ -685,8 +681,8 @@ fn ensure_session(
 pub(crate) fn settle(
     out: &Output,
     client: &RuntimeClient,
-    session: RuntimeSession,
-) -> Result<RuntimeSession, (RigError, i32)> {
+    session: SessionView,
+) -> Result<SessionView, (RigError, i32)> {
     let session = if session.status == "creating" {
         block_on(client.wait_for_session(&session.id, |current| {
             if let Some(detail) = current.progress.as_deref() {
@@ -711,12 +707,7 @@ pub(crate) fn settle(
 }
 
 /// Deliver one turn and stream it; the exit code follows the turn.
-pub fn deliver(
-    out: &Output,
-    client: &RuntimeClient,
-    session: &RuntimeSession,
-    prompt: &str,
-) -> i32 {
+pub fn deliver(out: &Output, client: &RuntimeClient, session: &SessionView, prompt: &str) -> i32 {
     let color = out.color && std::io::stderr().is_terminal();
     let mut renderer = Renderer::new(std::io::stdout(), std::io::stderr(), color);
     let json = out.json;
@@ -791,7 +782,7 @@ fn print_line(value: &Value) {
 /// The harness's own terminal, when the agent declares a `tty`: `rig run` in a
 /// terminal with no prompt attaches to it. `None` means no terminal, so the
 /// caller opens the line chat.
-fn terminal(client: &RuntimeClient, session: &RuntimeSession) -> Option<i32> {
+fn terminal(client: &RuntimeClient, session: &SessionView) -> Option<i32> {
     use crate::runtime::attach::{self, AttachOptions, Surface};
     let mut info = block_on(client.attach_info(&session.id)).ok()?;
     info.websocket_path = info.tty.clone()?;
@@ -818,7 +809,7 @@ fn terminal(client: &RuntimeClient, session: &RuntimeSession) -> Option<i32> {
 fn chat(
     out: &Output,
     client: &RuntimeClient,
-    session: &RuntimeSession,
+    session: &SessionView,
     sync: Option<&crate::sync::RunSync>,
 ) -> i32 {
     let color = out.color && std::io::stderr().is_terminal();
@@ -891,7 +882,7 @@ fn existing_session(
     out: &Output,
     target: &str,
     runtime: Option<&str>,
-) -> Result<(RuntimeEndpoint, RuntimeClient, RuntimeSession), i32> {
+) -> Result<(RuntimeEndpoint, RuntimeClient, SessionView), i32> {
     let address = parse_address(target).map_err(|err| fail(out, (err, EXIT_USAGE)))?;
     let Some(name) = address.session_name().map(str::to_string) else {
         return Err(fail(
@@ -1059,6 +1050,17 @@ mod tests {
     }
 
     #[test]
+    fn guest_path_components_are_normalized_like_before() {
+        assert!(!guest_path_allowed(Path::new("/home/agent")));
+        assert!(!guest_path_allowed(Path::new("/home/agent/workdir")));
+        assert!(!guest_path_allowed(Path::new("/home//agent")));
+        assert!(!guest_path_allowed(Path::new("/home/./agent")));
+        assert!(!guest_path_allowed(Path::new("/etc/../x")));
+        assert!(guest_path_allowed(Path::new("/home/agentfoo")));
+        assert!(guest_path_allowed(Path::new("/home/../srv")));
+    }
+
+    #[test]
     fn the_default_session_name_is_the_artifact_name() {
         assert_eq!(image_session_name("deepwriter"), "deepwriter");
         assert_eq!(image_session_name("deepwriter:v2"), "deepwriter");
@@ -1070,6 +1072,30 @@ mod tests {
             image_session_name("https://repo.slopkit.dev/agents/deepwriter/tags/latest"),
             "deepwriter"
         );
+        // The runtime derivation wins where the old CLI parse disagreed.
+        assert_eq!(image_session_name("host.io/tags/x"), "host.io");
+        assert_eq!(image_session_name("https://host.io/tags/x"), "host.io");
+        assert_eq!(
+            image_session_name(
+                "s3://bucket/x/digests/sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ),
+            "x"
+        );
+        assert_eq!(image_session_name("deepwriter!"), "deepwriter");
+        assert_eq!(image_session_name("deep writer"), "deepwriter");
+        assert_eq!(image_session_name("deepwriter@local"), "deepwriter");
+        assert_eq!(
+            image_session_name("ghcr.io/acme/deepwriter@local"),
+            "deepwriter"
+        );
+        assert_eq!(image_session_name("deepwriter//"), "deepwriter");
+    }
+
+    #[test]
+    fn refused_name_inputs_keep_the_fallback_result() {
+        assert_eq!(image_session_name(""), "");
+        assert_eq!(image_session_name("!!!"), "!!!");
+        assert_eq!(image_session_name("/"), "");
     }
 
     #[test]

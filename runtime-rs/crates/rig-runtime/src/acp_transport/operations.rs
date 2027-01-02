@@ -15,7 +15,7 @@ use agent_client_protocol::{
 };
 use rig_core::session_wire::{PromptAuthor, WorkdirSpec};
 use rig_runtime_core::acp_catalog::{same_agent, MODEL_CONFIG_ID};
-use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
+use rig_runtime_core::session::{ListedSession, SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::sessions::SessionRegistry;
 use rig_runtime_core::store::SessionUsage;
 use rig_runtime_core::tokens::{scope, Token, TokenStore};
@@ -27,7 +27,7 @@ use crate::workdir_authority::{home_mapping, MappedWorkdir};
 
 use super::admission::{
     adopt_acp_creator, allowed_session, authorized_session, caller_bag, caller_of, creator_of,
-    reaches, reseal, token_scope, SharedScope, META_SESSION_TOKEN,
+    reseal, token_scope, SharedScope, META_SESSION_TOKEN,
 };
 use super::notifications::{
     expired_notice, relay_session_updates, run_prompt_turn, send_ext, send_git_state_later,
@@ -110,8 +110,14 @@ struct ConnectionContext {
 }
 
 impl ConnectionContext {
-    fn reaches(&self, token: &Token, record: &SessionRecord) -> bool {
-        reaches(token, record)
+    /// Every session, whoever asks: the caller filters. The records are
+    /// decoded on a thread that serves no requests.
+    async fn all_sessions(&self) -> Result<Vec<ListedSession>, agent_client_protocol::Error> {
+        let registry = self.registry.clone();
+        tokio::task::spawn_blocking(move || registry.list_without_secrets())
+            .await
+            .map_err(|err| internal_error(format!("the session list stopped: {err}")))?
+            .map_err(|err| internal_error(err.message))
     }
 }
 
@@ -407,20 +413,19 @@ pub(super) fn build_agent(
                 allowed_session(&follow_context.scope)?;
                 let mut events = follow_context.registry.bridge().turn_events();
                 let running: Vec<Value> = follow_context
-                    .registry
-                    .list()
-                    .map_err(|err| internal_error(err.message))?
+                    .all_sessions()
+                    .await?
                     .iter()
-                    .filter(|record| {
+                    .map(AsRef::<SessionRecord>::as_ref)
+                    .filter_map(|record| {
+                        let turn = follow_context.registry.bridge().active_turn(&record.id)?;
+                        // Reads the session whole, so only one that has a turn.
                         authorized_session(
                             &follow_context.scope,
                             &follow_context.registry,
                             &SessionId::from(record.id.clone()),
                         )
-                        .is_ok()
-                    })
-                    .filter_map(|record| {
-                        let turn = follow_context.registry.bridge().active_turn(&record.id)?;
+                        .ok()?;
                         Some(json!({"sessionId": record.id, "turnId": turn}))
                     })
                     .collect();
@@ -460,7 +465,7 @@ pub(super) fn build_agent(
                     .lock()
                     .expect("acp live sessions")
                     .remove(&session.id);
-                if let Some((relay, _)) = relay {
+                if let Some((Some(relay), _)) = relay {
                     relay.end();
                 }
                 // A client that opened a session someone else started (a
@@ -516,8 +521,16 @@ pub(super) fn build_agent(
                         Updates::Numbered(follower, total)
                     }
                     None => {
-                        let (updates, history) = bridge.subscribe_with_snapshot(&id);
-                        for notification in transcript_notifications(&requested, &history) {
+                        // A long transcript takes a while to decode, and what
+                        // this thread would do next waits for it.
+                        let (bridge, id, shown) = (bridge.clone(), id.clone(), requested.clone());
+                        let (updates, history) = tokio::task::spawn_blocking(move || {
+                            let (updates, history) = bridge.subscribe_with_snapshot(&id);
+                            (updates, transcript_notifications(&shown, &history))
+                        })
+                        .await
+                        .map_err(|err| internal_error(err.to_string()))?;
+                        for notification in history {
                             let _ = cx.send_notification(notification);
                         }
                         Updates::Live(updates)
@@ -566,9 +579,10 @@ pub(super) fn build_agent(
                         .live_sessions
                         .lock()
                         .expect("acp live sessions");
-                    let first = !live.contains_key(&id);
+                    let (relay, _) = live.entry(id).or_default();
+                    let first = relay.is_none();
                     if first {
-                        live.insert(id, (RelayBarrier(barrier), 0));
+                        *relay = Some(RelayBarrier(barrier));
                     }
                     first
                 };
@@ -601,16 +615,15 @@ pub(super) fn build_agent(
                 // that has not authorized yet lists nothing.
                 let allowed = allowed_session(&list_context.scope)?;
                 let caller = caller_of(&list_context.scope);
-                let sessions: Vec<SessionRecord> = list_context
-                    .registry
-                    .list()
-                    .map_err(|err| internal_error(err.message))?
+                let sessions: Vec<ListedSession> = list_context
+                    .all_sessions()
+                    .await?
                     .into_iter()
-                    .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
+                    .filter(|record| allowed.as_ref().is_none_or(|id| record.as_ref().id == *id))
                     .filter(|record| {
                         caller
                             .as_ref()
-                            .is_none_or(|token| list_context.reaches(token, record))
+                            .is_none_or(|token| token.reaches_session(record.as_ref()))
                     })
                     .collect();
                 let usage = list_context
@@ -822,13 +835,14 @@ fn new_session_spec(
 /// A session that reported its tokens carries them in `_meta.rig`: `usage`
 /// (`used`, `size` and the last turn's `breakdown`) and `lastRequestAt`.
 fn list_infos(
-    sessions: Vec<SessionRecord>,
+    sessions: Vec<impl AsRef<SessionRecord>>,
     usage: &HashMap<String, SessionUsage>,
     cwd: Option<&str>,
     agent: Option<&str>,
 ) -> Vec<SessionInfo> {
     let mut infos = Vec::new();
-    for session in sessions {
+    for session in &sessions {
+        let session = session.as_ref();
         // An unbound session is an editor's probe or a thread that never
         // picked an agent: nothing to list.
         if matches!(
@@ -1392,6 +1406,111 @@ mod tests {
         bridge.end_turn(&theirs, "end_turn");
     }
 
+    /// `session/list`, `_rig/follow_turns` and `GET /v1/sessions` as they
+    /// answered when each read every session whole (`all`) and then asked, one
+    /// by one, whether the caller reaches it.
+    fn lists_before(
+        state: &AppState,
+        all: Vec<SessionRecord>,
+        scope: &AcpScope,
+        token: &Token,
+    ) -> [Value; 3] {
+        let scope: SharedScope = Arc::new(Mutex::new(scope.clone()));
+        let allowed = allowed_session(&scope).expect("authorized");
+        let caller = caller_of(&scope);
+        let running: Vec<Value> = all
+            .iter()
+            .filter(|record| {
+                let id = SessionId::from(record.id.clone());
+                authorized_session(&scope, &state.registry, &id).is_ok()
+            })
+            .filter_map(|record| {
+                let turn = state.registry.bridge().active_turn(&record.id)?;
+                Some(json!({"sessionId": record.id, "turnId": turn}))
+            })
+            .collect();
+        let rest: Vec<SessionRecord> = all
+            .iter()
+            .filter(|record| crate::ws::may_enter(token, record) || token.manages_session(record))
+            .cloned()
+            .collect();
+        let listed: Vec<SessionRecord> = all
+            .into_iter()
+            .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
+            .filter(|record| {
+                caller
+                    .as_ref()
+                    .is_none_or(|token| token.reaches_session(record))
+            })
+            .collect();
+        [
+            json!(list_infos(listed, &HashMap::new(), None, None)),
+            json!(running),
+            json!(rest),
+        ]
+    }
+
+    #[tokio::test]
+    async fn every_caller_lists_and_follows_what_it_did_with_the_secrets_opened() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let mut crowd = crate::test_support::crowd(&state).await;
+        for id in crowd.sessions.iter().step_by(3) {
+            state
+                .registry
+                .bridge()
+                .begin_turn(id, &format!("turn {id}"));
+        }
+        // Connected once: a change must reach a connection that is open.
+        let mut wires = Vec::new();
+        for (who, credential) in &crowd.callers {
+            let token = state.tokens.validate(credential);
+            let Some(scope) = token.clone().and_then(token_scope) else {
+                continue;
+            };
+            let (registry, tokens) = (state.registry.clone(), state.tokens.clone());
+            let mut wire = Wire::connect_as(registry, tokens, scope.clone());
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            wires.push((who.clone(), credential.clone(), scope, token.unwrap(), wire));
+        }
+        let callers: Vec<&str> = wires.iter().map(|wire| wire.0.as_str()).collect();
+        assert_eq!(callers.len(), 9, "{callers:?}");
+
+        let mut after = "nothing";
+        for step in 0.. {
+            let all = state.registry.list().expect("list");
+            for (who, credential, scope, token, wire) in &mut wires {
+                let [listed, running, rest] = lists_before(&state, all.clone(), scope, token);
+                let case = format!("{who} after: {after}");
+                let answer = wire.call("session/list", json!({})).await;
+                assert_eq!(answer["result"]["sessions"], listed, "{case}");
+                let answer = wire.call("_rig/follow_turns", json!({})).await;
+                assert_eq!(answer["result"]["running"], running, "{case}");
+                let uri = "/v1/sessions?include=all";
+                let request = crate::test_support::get(uri, Some(credential));
+                let (status, answer) = crate::test_support::call(state.clone(), request).await;
+                if status.is_success() {
+                    assert_eq!(answer["sessions"], rest, "{case}");
+                }
+                if step == 0 {
+                    let some = |list: &Value| !list.as_array().unwrap().is_empty();
+                    assert!(some(&listed), "{case}: compares nothing");
+                }
+            }
+            match crowd.change(&state, step).await {
+                Some(change) => after = change,
+                None => break,
+            }
+        }
+        // Nothing at all before the first message brought a token.
+        let (registry, tokens) = (state.registry.clone(), state.tokens.clone());
+        let mut wire = Wire::connect_as(registry, tokens, AcpScope::FirstMessage);
+        for method in ["session/list", "_rig/follow_turns"] {
+            let refused = wire.call(method, json!({})).await;
+            assert!(refused["error"].is_object(), "{method}: {refused}");
+        }
+    }
+
     /// A client in the middle of a turn, and what it was told so far.
     struct Reader {
         wire: Wire,
@@ -1553,7 +1672,7 @@ mod tests {
         let author = json!({"id": "p1", "name": "Mia"});
         wire.call("session/prompt", prompt(author.clone())).await;
         let bridge = state.registry.bridge();
-        let first = bridge.transcript(&id).remove(0).update;
+        let first = bridge.transcript(&id).remove(0).update.clone();
         assert_eq!(first["sessionUpdate"], json!("user_message_chunk"));
         assert_eq!(first["_meta"]["author"], author);
         let shown = transcript_notifications(&SessionId::from(id), &bridge.transcript(&record.id));
@@ -1747,6 +1866,108 @@ mod tests {
         }
     }
 
+    /// Prompt a session with no harness to run: its turn ends at once.
+    fn prompt_of(load: &Value) -> Value {
+        json!({
+            "sessionId": load["sessionId"],
+            "prompt": [{"type": "text", "text": "go"}],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_turn_answers_before_it_sends_the_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        for loaded in [false, true] {
+            let dir = crate::test_support::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let (workdir, load) = repository_session(&state, dir.path());
+            let mut wire = Wire::connect(state.registry.clone());
+            wire.call("initialize", json!({"protocolVersion": 1})).await;
+            if loaded {
+                wire.call("session/load", load.clone()).await;
+                wire.frames().await;
+            }
+            std::fs::write(workdir.join("tracked.txt"), "newer\n").expect("write");
+            let answer = format!("answer {}", wire.send("session/prompt", prompt_of(&load)));
+
+            let frames = wire.frames().await;
+            let names = frame_names(&frames);
+            assert!(
+                names.ends_with(&[
+                    "_rig/session_context".into(),
+                    answer,
+                    "_rig/git_status".into(),
+                    "_rig/file_diff".into()
+                ]),
+                "loaded: {loaded}, {names:?}"
+            );
+            let diff = frames[frames.len() - 1]["params"]["diff"]["diff"].as_str();
+            assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_last_of_two_quick_turns_sends_its_git_state() {
+        if !sandboxed_git_available() {
+            return;
+        }
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let (workdir, load) = repository_session(&state, dir.path());
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/prompt", prompt_of(&load)).await;
+        std::fs::write(workdir.join("tracked.txt"), "newer\n").expect("write");
+        let answer = format!("answer {}", wire.send("session/prompt", prompt_of(&load)));
+
+        let frames = wire.frames().await;
+        let names = frame_names(&frames);
+        assert!(
+            names.ends_with(&[answer, "_rig/git_status".into(), "_rig/file_diff".into()]),
+            "{names:?}"
+        );
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "_rig/file_diff")
+                .count(),
+            1,
+            "{names:?}"
+        );
+        let diff = frames[frames.len() - 1]["params"]["diff"]["diff"].as_str();
+        assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
+    }
+
+    #[tokio::test]
+    async fn a_session_loaded_after_a_prompt_is_followed() {
+        let dir = crate::test_support::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, "echo", None);
+        let store = SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Idle;
+        store.upsert(&record).expect("upsert");
+        let load = json!({
+            "sessionId": id, "cwd": "/w", "mcpServers": [],
+            "_meta": {"rig": {"resume": false}},
+        });
+        let mut wire = Wire::connect(state.registry.clone());
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+        wire.call("session/prompt", prompt_of(&load)).await;
+        wire.call("session/load", load).await;
+        wire.frames().await;
+        state.registry.bridge().push_update(
+            &id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "live"},
+            }),
+        );
+        assert_eq!(frame_names(&wire.frames().await), ["session/update"]);
+    }
+
     #[tokio::test]
     async fn a_turns_git_state_is_not_followed_by_that_of_an_earlier_load() {
         if !sandboxed_git_available() {
@@ -1755,10 +1976,7 @@ mod tests {
         let dir = crate::test_support::tempdir().expect("tempdir");
         let state = test_state(dir.path());
         let (workdir, load) = repository_session(&state, dir.path());
-        let prompt = json!({
-            "sessionId": load["sessionId"],
-            "prompt": [{"type": "text", "text": "go"}],
-        });
+        let prompt = prompt_of(&load);
         let mut wire = Wire::connect(state.registry.clone());
         wire.call("initialize", json!({"protocolVersion": 1})).await;
         wire.call("session/load", load).await;
@@ -1770,10 +1988,18 @@ mod tests {
         let frames = wire.frames().await;
         let names = frame_names(&frames);
         assert!(
-            names.ends_with(&["_rig/git_status".into(), "_rig/file_diff".into(), answer]),
+            names.ends_with(&[answer, "_rig/git_status".into(), "_rig/file_diff".into()]),
             "{names:?}"
         );
-        let diff = frames[frames.len() - 2]["params"]["diff"]["diff"].as_str();
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| *name == "_rig/file_diff")
+                .count(),
+            1,
+            "{names:?}"
+        );
+        let diff = frames[frames.len() - 1]["params"]["diff"]["diff"].as_str();
         assert!(diff.is_some_and(|diff| diff.contains("+newer")), "{diff:?}");
     }
 

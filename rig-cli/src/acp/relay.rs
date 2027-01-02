@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::runtime::attach::connect_ws_path;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::RuntimeEndpoint;
-use crate::runtime::session::SessionFs;
+use rig_core::session_wire::SessionFsView;
 
 /// The proxy names itself in `agentInfo`, with the agent when `--agent` pins one.
 const AGENT_NAME: &str = "rig";
@@ -50,8 +50,6 @@ pub struct RelayOptions<'a> {
 
 struct Relay {
     options: RelayOptionsOwned,
-    /// Runtime request id to the id the client sees.
-    to_client: HashMap<String, String>,
     /// Client-visible id back to the runtime's own id, keeping its JSON type.
     to_runtime: HashMap<String, Value>,
     next_relay_id: u64,
@@ -71,8 +69,6 @@ struct Relay {
     /// Session id → the editor cwd it was opened for, so the paths a runtime
     /// reports later can start file sync.
     session_cwd: HashMap<String, String>,
-    /// Whether the pinned transcript was requested already.
-    pinned_replayed: bool,
 }
 
 struct RelayOptionsOwned {
@@ -91,7 +87,6 @@ impl Relay {
                 sync: options.sync.clone(),
                 version: options.version.to_string(),
             },
-            to_client: HashMap::new(),
             to_runtime: HashMap::new(),
             next_relay_id: 1,
             internal_requests: HashMap::new(),
@@ -100,7 +95,6 @@ impl Relay {
             pinned_id: None,
             pending_new: HashMap::new(),
             session_cwd: HashMap::new(),
-            pinned_replayed: false,
         }
     }
 
@@ -109,7 +103,6 @@ impl Relay {
     /// The proxy speaks v1 whatever the editor asks for. T3 Code prefers the v2
     /// preview and negotiates down when the agent answers v1.
     fn initialize_response(&self, request: &Value) -> Value {
-        let protocol = json!(1);
         let mut agent_name = AGENT_NAME.to_string();
         if let Some(agent) = &self.options.agent {
             agent_name = format!("{AGENT_NAME} {agent}");
@@ -129,7 +122,7 @@ impl Relay {
             "jsonrpc": "2.0",
             "id": request.get("id").cloned().unwrap_or(Value::Null),
             "result": {
-                "protocolVersion": protocol,
+                "protocolVersion": 1,
                 "agentCapabilities": capabilities,
                 "agentInfo": {
                     "name": agent_name,
@@ -153,7 +146,6 @@ impl Relay {
         if method.is_none() {
             let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
             if let Some(original) = self.to_runtime.remove(id) {
-                self.to_client.remove(&original.to_string());
                 let mut rewritten = frame.clone();
                 rewritten["id"] = original;
                 return Some(rewritten);
@@ -183,7 +175,7 @@ impl Relay {
     ///
     /// A pinned session's `session/load` answer is where a token that cannot
     /// read sessions learns where the files live.
-    fn pinned_sync_from(&mut self, frame: &Value) -> Option<(String, String, SessionFs)> {
+    fn pinned_sync_from(&mut self, frame: &Value) -> Option<(String, String, SessionFsView)> {
         let (session, cwd) = self.pending_pinned_sync.take()?;
         let fs = rig_fs_from(frame.get("result"))?;
         Some((session, cwd, fs))
@@ -264,7 +256,10 @@ impl Relay {
 
     /// The session id a `session/new` answer names, if this is that answer,
     /// with the runtime filesystem the answer carries.
-    fn take_new_session(&mut self, frame: &Value) -> Option<(String, String, Option<SessionFs>)> {
+    fn take_new_session(
+        &mut self,
+        frame: &Value,
+    ) -> Option<(String, String, Option<SessionFsView>)> {
         if frame.get("method").is_some() {
             return None;
         }
@@ -282,11 +277,7 @@ impl Relay {
 
     /// A frame from the runtime, ready for the editor.
     fn inbound(&mut self, mut frame: Value) -> Option<Value> {
-        let method = frame
-            .get("method")
-            .and_then(|method| method.as_str())
-            .map(str::to_string);
-        if method.is_none() {
+        if frame.get("method").and_then(Value::as_str).is_none() {
             return Some(frame);
         }
         if frame.get("id").is_none() {
@@ -294,10 +285,8 @@ impl Relay {
             return Some(frame);
         }
         let original = frame["id"].clone();
-        let original_key = original.to_string();
         let relayed = format!("{RELAY_ID_PREFIX}{}", self.next_relay_id);
         self.next_relay_id += 1;
-        self.to_client.insert(original_key, relayed.clone());
         self.to_runtime.insert(relayed.clone(), original);
         frame["id"] = Value::String(relayed);
         Some(frame)
@@ -309,7 +298,6 @@ impl Relay {
         let id = format!("{RELAY_ID_PREFIX}internal-{}", self.next_internal_id);
         self.next_internal_id += 1;
         self.internal_requests.insert(id.clone(), ());
-        self.pinned_replayed = true;
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -441,10 +429,8 @@ where
                                 }
                                 _ => {}
                             }
-                            if let Some(session) = relay.pinned_id.clone() {
-                                let request = relay.pinned_replay_request(&session);
-                                send(&outbound, &request).await?;
-                            }
+                            let request = relay.pinned_replay_request(&session);
+                            send(&outbound, &request).await?;
                         }
                         Err(err) => {
                             // A pinned session that cannot be opened must fail
@@ -588,18 +574,18 @@ pub(crate) fn project_workdir_name(cwd: &str) -> String {
 ///
 /// The proxy starts its file sync from this, so it never has to read the
 /// session over HTTP — which a session-scoped token cannot do.
-fn rig_fs_from(result: Option<&Value>) -> Option<SessionFs> {
+fn rig_fs_from(result: Option<&Value>) -> Option<SessionFsView> {
     serde_json::from_value(result?.get("_meta")?.get("rig")?.clone()).ok()
 }
 
 /// The `_rig/session_fs` notification a runtime sends when a create settles.
-fn session_fs_update(frame: &Value) -> Option<(&str, SessionFs)> {
+fn session_fs_update(frame: &Value) -> Option<(&str, SessionFsView)> {
     if frame.get("method").and_then(Value::as_str) != Some("_rig/session_fs") {
         return None;
     }
     let params = frame.get("params")?;
     let session = params.get("sessionId").and_then(Value::as_str)?;
-    let fs: SessionFs = serde_json::from_value(params.clone()).ok()?;
+    let fs: SessionFsView = serde_json::from_value(params.clone()).ok()?;
     Some((session, fs))
 }
 
@@ -613,7 +599,7 @@ fn start_sync_with(
     sync: &Option<std::sync::Arc<dyn crate::sync::SyncControl>>,
     session: &str,
     client_cwd: &str,
-    fs: &SessionFs,
+    fs: &SessionFsView,
 ) {
     let Some(sync) = sync else { return };
     match fs.guest_workdir.as_deref() {
@@ -639,7 +625,7 @@ fn start_sync_with(
 async fn pinned_session(
     client: &RuntimeClient,
     pinned: &str,
-) -> Result<(String, Option<SessionFs>), RigError> {
+) -> Result<(String, Option<SessionFsView>), RigError> {
     match client.find(pinned).await {
         // A recycled session starts over on the runtime's `session/load`, in a
         // fresh home whose paths arrive as `_rig/session_fs`.
@@ -1245,8 +1231,6 @@ mod tests {
 
     #[test]
     fn relays_an_editor_session_through_the_runtime() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1378,7 +1362,6 @@ mod tests {
     type ClientOutput = tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>;
 
     async fn send_frame(input: &mut ClientInput, frame: Value) {
-        use tokio::io::AsyncWriteExt;
         input
             .write_all(format!("{frame}\n").as_bytes())
             .await
@@ -1837,5 +1820,83 @@ mod tests {
             assert!(name != "." && name != "..", "{path}: {name}");
             assert!(name.starts_with("t3-"), "{path}: {name}");
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingSync {
+        started: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl crate::sync::SyncControl for RecordingSync {
+        fn session_started(&self, session: &str, local: &str, remote: &str) {
+            self.started.lock().unwrap().push((
+                session.to_string(),
+                local.to_string(),
+                remote.to_string(),
+            ));
+        }
+        fn stopped(&self) {}
+    }
+
+    #[test]
+    fn an_absent_guest_workdir_keeps_syncing_and_a_different_one_does_not() {
+        let sparse = json!({
+            "homeDir": "/data/sessions/s1/home",
+            "workdirHostPath": "/data/sessions/s1/workdir",
+        });
+        let fs = rig_fs_from(Some(&json!({ "_meta": { "rig": sparse } }))).expect("paths");
+        assert_eq!(fs.guest_workdir, None);
+
+        let recorder = std::sync::Arc::new(RecordingSync::default());
+        let sync: Option<std::sync::Arc<dyn crate::sync::SyncControl>> = Some(recorder.clone());
+        start_sync_with(&sync, "s1", "/home/dev/project", &fs);
+        assert_eq!(
+            recorder.started.lock().unwrap().as_slice(),
+            [(
+                "s1".to_string(),
+                "/home/dev/project".to_string(),
+                "/data/sessions/s1/workdir".to_string()
+            )]
+        );
+
+        let elsewhere: SessionFsView = serde_json::from_value(json!({
+            "homeDir": "/data/sessions/s2/home",
+            "workdirHostPath": "/data/sessions/s2/workdir",
+            "guestWorkdir": "/srv/other",
+        }))
+        .unwrap();
+        // The mismatched path is skipped with the not-syncing line: nothing
+        // reaches the sync engine.
+        let before = recorder.started.lock().unwrap().len();
+        start_sync_with(&sync, "s2", "/home/dev/project", &elsewhere);
+        assert_eq!(recorder.started.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn a_nine_field_session_fs_parses_every_field_as_sent() {
+        let fs: SessionFsView = serde_json::from_value(json!({
+            "homeDir": "/data/sessions/s1/home",
+            "workdirHostPath": "/data/sessions/s1/workdir",
+            "guestWorkdir": "/home/dev/project",
+            "rootStorePath": "/nix/store/does-not-exist",
+            "nixUpper": "/data/sessions/s1/nix/upper",
+            "nixWork": "/data/sessions/s1/nix/work",
+            "nixState": "/data/sessions/s1/nix/state",
+            "nixBin": "/nix/store/nix/bin",
+            "materializePath": "/data/sessions/s1/materialize",
+        }))
+        .unwrap();
+        assert_eq!(fs.home_dir, "/data/sessions/s1/home");
+        assert_eq!(fs.workdir_host_path, "/data/sessions/s1/workdir");
+        assert_eq!(fs.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert_eq!(fs.root_store_path, "/nix/store/does-not-exist");
+        assert_eq!(fs.nix_upper.as_deref(), Some("/data/sessions/s1/nix/upper"));
+        assert_eq!(fs.nix_work.as_deref(), Some("/data/sessions/s1/nix/work"));
+        assert_eq!(fs.nix_state.as_deref(), Some("/data/sessions/s1/nix/state"));
+        assert_eq!(fs.nix_bin.as_deref(), Some("/nix/store/nix/bin"));
+        assert_eq!(
+            fs.materialize_path.as_deref(),
+            Some("/data/sessions/s1/materialize")
+        );
     }
 }

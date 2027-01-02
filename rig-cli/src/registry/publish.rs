@@ -30,7 +30,6 @@ use crate::registry::cache_sync::{
     CardPullSizes,
 };
 
-// `cli/commands/publish.rs` imports this from `publish`; the type lives with the cache sync.
 pub(crate) use crate::registry::cache_sync::SyncedCache;
 
 use crate::registry::card_build::{
@@ -38,7 +37,7 @@ use crate::registry::card_build::{
     website_url, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::render_artifact_card;
-use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
+use crate::registry::catalog::{agent_infos, layer_infos, AgentInfo, LayerInfo};
 use crate::registry::catalog_store::CatalogStore;
 use crate::registry::layer_source::{copy_dir_all, LayerSource};
 use crate::registry::pull::{
@@ -1252,7 +1251,12 @@ pub fn plan_publish_all(
     tags: &[String],
     system: Option<NixSystem>,
 ) -> Result<PublishPlan, RigError> {
-    let selection = bulk_publish_selection(&list_layers(root)?, &list_agents(root)?);
+    // The whole catalog, which `publish_images` reads next: evaluated once.
+    let catalog = eval_catalog(root)?;
+    let selection = bulk_publish_selection(
+        &layer_infos(root, catalog.layers),
+        &agent_infos(root, catalog.agents),
+    );
     for skipped in &selection.skipped {
         log(&format!(
             "skip {} {}: {}",
@@ -1261,8 +1265,6 @@ pub fn plan_publish_all(
             skipped.reason
         ));
     }
-    let layers = selection.layers.into_iter();
-    let agents = selection.agents.into_iter();
     Ok(PublishPlan {
         repo: parse_image_ref(
             &format!("{}/layers/any:latest", repo.trim_end_matches('/')),
@@ -1270,9 +1272,16 @@ pub fn plan_publish_all(
             ImageKind::Layer,
         )?
         .repo,
-        images: layers
+        images: selection
+            .layers
+            .into_iter()
             .map(|name| (ImageKind::Layer, name))
-            .chain(agents.map(|name| (ImageKind::Agent, name)))
+            .chain(
+                selection
+                    .agents
+                    .into_iter()
+                    .map(|name| (ImageKind::Agent, name)),
+            )
             .collect(),
         tags: normalize_publish_tags(tags),
         probe: TagProbe::Primary,

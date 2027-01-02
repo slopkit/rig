@@ -16,13 +16,16 @@ use std::time::Duration;
 use rig_core::core::digest::hmac_sha256;
 use rig_core::core::error::RigError;
 
+use crate::bwrap::BwrapOpts;
+use crate::session::SessionRecord;
+use crate::session_fs::SessionFs;
+
 /// Longest first so `github_pat_` wins over `ghp_`.
 pub const SECRET_FAKE_PREFIXES: [&str; 5] = ["github_pat_", "glpat-", "gho_", "ghp_", "sk-"];
 const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 #[derive(Debug, Clone)]
 pub struct SecretGuardConfig {
-    pub enabled: bool,
     pub protect: Vec<String>,
     pub privileged: Vec<String>,
 }
@@ -85,7 +88,6 @@ pub fn read_secret_guard_config(home_dir: &Path) -> Result<Option<SecretGuardCon
         Some(_) => string_array(&parsed, "privileged")?,
     };
     Ok(Some(SecretGuardConfig {
-        enabled: true,
         protect,
         privileged,
     }))
@@ -295,17 +297,9 @@ pub struct ApplySecretGuardOpts {
     pub root_store_path: String,
     pub process_id: String,
     pub env: Vec<(String, String)>,
-    pub raw: bool,
 }
 
 pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwrap, RigError> {
-    if opts.raw {
-        return Ok(SecretGuardBwrap {
-            env: opts.env.clone(),
-            extra_args: Vec::new(),
-            privileged: false,
-        });
-    }
     let home_dir = Path::new(&opts.home_dir);
     let config_root = match &opts.layer_root {
         Some(root) => PathBuf::from(root),
@@ -366,6 +360,44 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
             sock_host.to_string_lossy().into_owned(),
             "/run/secretGuard.sock".into(),
         ],
+    })
+}
+
+/// The bwrap options for a session process that runs under the secret guard:
+/// the session's filesystem and store mount, `env` as the guard leaves it, and
+/// the namespaces the guard's privileged verdict chooses
+/// ([`SecretGuardBwrap::session_ns`] / [`SecretGuardBwrap::net_session`]).
+///
+/// Every guarded process starts here, so its environment is cleared and it
+/// joins the namespace the verdict names without the spawn site restating
+/// either. Callers add the flags their own process needs (`new_session`,
+/// `unshare_pid`, `die_with_parent`).
+pub fn guarded_bwrap_opts(
+    session: &SessionRecord,
+    fs: &SessionFs,
+    command: Vec<String>,
+    process_id: String,
+    env: Vec<(String, String)>,
+) -> Result<BwrapOpts, RigError> {
+    let guard = apply_secret_guard(&ApplySecretGuardOpts {
+        session_id: session.id.clone(),
+        home_dir: fs.home_dir.clone(),
+        layer_root: fs.materialize_path.clone(),
+        root_store_path: fs.root_store_path.clone(),
+        process_id,
+        env,
+    })?;
+    let session_ns = guard.session_ns(&session.id);
+    let net_session = guard.net_session(&session.id);
+    Ok(BwrapOpts {
+        clear_env: Some(true),
+        env: guard.env,
+        session_id: session_ns,
+        no_workspace_env: guard.privileged,
+        net_session,
+        extra_args: guard.extra_args,
+        nix_store: fs.nix_store_mount(),
+        ..BwrapOpts::for_session(fs, command)
     })
 }
 
@@ -443,7 +475,6 @@ mod tests {
                     "GITHUB_TOKEN".into(),
                     "ghp_realrealrealrealrealrealreal".into(),
                 )],
-                raw: false,
             })
             .unwrap()
         };

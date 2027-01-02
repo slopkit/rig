@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use rig_core::registry::local_images::PulledFrom;
-use rig_core::registry::store_trust::StoreTarget;
+use rig_core::registry::store_trust::{is_trusted_pull, StoreTarget};
 
 use crate::token_bags::TokenTree;
 
@@ -123,6 +123,20 @@ impl LayerOrigin {
             tenants,
         }
     }
+}
+
+/// Whether the root was installed by a pull from a registry the operator trusts,
+/// then and now (`RIG_TRUSTED_REGISTRIES`). Uploads, imports, OCI pulls, local
+/// builds and a root outside the runtime's own store are not.
+pub fn is_from_trusted_registry(root: &Path) -> bool {
+    data_dir_of_store_path(root)
+        .and_then(|(data_dir, logical)| {
+            StoreTarget::chroot(&data_dir.join("store"))
+                .trusted_pull(&logical)
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|image| is_trusted_pull(&image))
 }
 
 /// `<data>/store/nix/store/<base>` → (`<data>`, `/nix/store/<base>`).

@@ -161,8 +161,6 @@ fn write_value(value: Option<&Value>, out: &mut String) {
     match value {
         None | Some(Value::Null) => {}
         Some(Value::String(text)) => out.push_str(text),
-        Some(Value::Bool(value)) => out.push_str(if *value { "true" } else { "false" }),
-        Some(Value::Number(number)) => out.push_str(&number.to_string()),
         Some(other) => out.push_str(&other.to_string()),
     }
 }

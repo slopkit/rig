@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use axum::Router;
 use rig_core::core::error::RigError;
+use rig_core::session_wire::SessionView;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -178,7 +179,8 @@ async fn import_session(
     let forked = state.registry.fork_overlay(parts.clone(), options).await;
     let _ = tokio::fs::remove_file(&parts).await;
     match forked {
-        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        // The administrative import route answers the record directly.
+        Ok(record) => (StatusCode::CREATED, Json(SessionView::from(record))).into_response(),
         Err(err) => bad_request_or_not_found(err),
     }
 }

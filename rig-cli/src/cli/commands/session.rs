@@ -11,17 +11,15 @@ use crate::core::root::workspace_root;
 use crate::core::url::encode_path_segment;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve_flag};
-use crate::runtime::session::RuntimeSession;
 use crate::runtime::supervisor;
 use rig_core::analytics::lifecycle::{self, RuntimeConnected};
 use rig_core::analytics::sanitize::sanitize_agent_ref;
 use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
-use rig_core::session_wire::{CreateSessionRequest, SessionWork, WorkdirSpec};
+use rig_core::session_wire::{CreateSessionRequest, SessionView, SessionWork, WorkdirSpec};
 
-/// One row per session, matching `formatSessionRows` in the TypeScript CLI.
-pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
+pub fn format_session_rows(sessions: &[SessionView]) -> String {
     if sessions.is_empty() {
         return "(no sessions)".to_string();
     }
@@ -330,7 +328,7 @@ pub fn login_ticket(client: &RuntimeClient) -> Option<String> {
 }
 
 pub fn format_session_started(
-    session: &RuntimeSession,
+    session: &SessionView,
     runtime_url: &str,
     login: Option<&str>,
 ) -> String {

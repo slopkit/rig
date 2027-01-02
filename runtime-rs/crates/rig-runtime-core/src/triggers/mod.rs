@@ -1,6 +1,4 @@
 //! Layer trigger engine. Vendor-blind: only the catalog decides behavior.
-//!
-//! Ported from `runtime/src/triggers/*.ts`.
 
 pub mod auth;
 pub mod catalog;

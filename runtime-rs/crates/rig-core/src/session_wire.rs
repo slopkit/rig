@@ -308,6 +308,13 @@ pub struct SessionView {
     pub extra: Map<String, Value>,
 }
 
+impl SessionView {
+    /// The name-or-id label used in human output.
+    pub fn label(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.id.clone())
+    }
+}
+
 /// Body for `POST /v1/sessions`: the CLI builds it and the runtime parses it.
 ///
 /// The union of the CLI's and the runtime's create bodies, with `image` gone:

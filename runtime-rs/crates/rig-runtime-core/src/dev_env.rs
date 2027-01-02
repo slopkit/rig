@@ -294,7 +294,7 @@ pub fn prepare(
 }
 
 /// Evaluate (or reuse) the session's workspace environment and record it. A
-/// root runtime evaluates inside the session ([`evaluate_in_session`]); a
+/// root runtime evaluates inside the session ([`session_eval_argv`]); a
 /// runtime that is not root keeps [`prepare`].
 pub fn prepare_session(
     data_dir: &Path,
@@ -322,7 +322,7 @@ pub fn prepare_session(
     let env = match recorded {
         Some(env) => env,
         None => {
-            let json = evaluate_in_session(session_id, fs, kind)?;
+            let json = run_eval(&session_eval_argv(session_id, fs, kind)?)?;
             from_print_dev_env(&json, kind, &fingerprint)?
         }
     };
@@ -359,15 +359,6 @@ pub fn session_eval_argv(
         no_workspace_env: true,
         ..crate::bwrap::BwrapOpts::for_session(fs, inner)
     })
-}
-
-fn evaluate_in_session(
-    session_id: &str,
-    fs: &crate::session_fs::SessionFs,
-    kind: Kind,
-) -> Result<Vec<u8>, RigError> {
-    let argv = session_eval_argv(session_id, fs, kind)?;
-    run_eval(&argv)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), RigError> {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sourced. Run the deploy gate, then load the content-addressed tag and skip
-# flag it wrote to deploy-image.env into this job's environment:
+# flag it wrote to deploy-image.env into this job's environment. Exits 0, which
+# ends the job, when the running image is already the right one:
 #
 #   . scripts/ci/deploy-gate-env.sh
 #
@@ -17,3 +18,9 @@ set -a
 . ./deploy-image.env
 set +a
 echo "deploy-gate: image tag GIT_COMMIT=${GIT_COMMIT:-<commit>}"
+# The Push component would build the image again: other layers, another digest,
+# and so a restart although nothing changed.
+if [ "${RIG_DEPLOY_SKIPPED:-0}" = 1 ]; then
+  echo "deploy: the runtime image did not change; nothing to roll out"
+  exit 0
+fi

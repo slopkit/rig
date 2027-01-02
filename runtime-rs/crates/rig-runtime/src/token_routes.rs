@@ -339,14 +339,6 @@ async fn unset_secret(
     }
 }
 
-/// A JWT's bag as a session receives it: `None` for any other credential.
-pub(crate) fn session_bag(
-    state: &AppState,
-    token: &Token,
-) -> Result<Option<rig_runtime_core::session::SessionBag>, rig_core::core::error::RigError> {
-    state.tokens.session_bag(token)
-}
-
 /// How often one token's request re-resolves every session it created, on a
 /// route that names none (`/v1/acp`).
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -364,12 +356,8 @@ enum Reach {
 }
 
 fn reach(path: &str) -> Option<Reach> {
-    if let Some(rest) = path.strip_prefix("/v1/sessions/") {
-        let id = rest.split('/').next().unwrap_or("");
-        if !id.is_empty() && id != "by-name" && id != "import" {
-            return Some(Reach::Session(id.to_string()));
-        }
-        return None;
+    if let Some(id) = crate::auth::session_path_segment(path) {
+        return crate::auth::is_session_id_segment(id).then(|| Reach::Session(id.to_string()));
     }
     (path == "/v1/acp" || path.starts_with("/v1/acp/")).then_some(Reach::Sweep)
 }
@@ -441,7 +429,7 @@ fn refresh(state: &AppState, raw: &str, reach: Reach) {
     if ids.is_empty() {
         return;
     }
-    let values: BTreeMap<String, String> = match session_bag(state, &token) {
+    let values: BTreeMap<String, String> = match state.tokens.session_bag(&token) {
         Ok(Some(bag)) => bag.values,
         _ => return,
     };
@@ -458,9 +446,7 @@ mod tests {
     use crate::test_support::{
         call, connect_token, delete, get, mint_jwt, post, seed_owned, test_state,
     };
-    use axum::http::StatusCode;
     use rig_runtime_core::session::SessionStatus;
-    use serde_json::json;
 
     #[test]
     fn requests_reach_the_session_they_name() {

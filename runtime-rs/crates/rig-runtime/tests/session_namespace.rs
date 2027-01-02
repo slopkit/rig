@@ -371,3 +371,36 @@ fn the_inherited_descriptors_are_only_the_sessions_own_namespaces() {
     assert!(!fds.iter().any(|fd| fd.starts_with("ipc:[")), "{out}");
     session_ns::stop_session_namespace("fds");
 }
+
+/// Entries that arrive together at a session that has no holder yet start one
+/// and share it; sessions that start together each get their own.
+#[test]
+fn entries_at_the_same_time_share_one_holder_per_session() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let sessions = ["together-a", "together-b", "together-c"];
+    let mut seen: Vec<(&str, String)> = std::thread::scope(|scope| {
+        let entries: Vec<_> = (0..12)
+            .map(|i| {
+                let (fx, session) = (&fx, sessions[i % sessions.len()]);
+                scope.spawn(move || {
+                    let (code, out, err) = fx.run(session, "readlink /proc/self/ns/pid");
+                    assert_eq!(code, 0, "{out}{err}");
+                    (session, out)
+                })
+            })
+            .collect();
+        entries.into_iter().map(|e| e.join().unwrap()).collect()
+    });
+    for session in sessions {
+        session_ns::stop_session_namespace(session);
+        assert!(!session_ns::has_session_namespace(session));
+    }
+    seen.sort();
+    seen.dedup();
+    let names: Vec<&str> = seen.iter().map(|(session, _)| *session).collect();
+    assert_eq!(names, sessions, "one namespace per session: {seen:?}");
+    seen.sort_by(|a, b| a.1.cmp(&b.1));
+    seen.dedup_by(|a, b| a.1 == b.1);
+    assert_eq!(seen.len(), sessions.len(), "none shared: {seen:?}");
+}

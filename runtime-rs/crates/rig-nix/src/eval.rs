@@ -316,14 +316,6 @@ fn nix_eval_key(root: &Path, installable: &str, ctx: &EvalContext) -> String {
     )
 }
 
-/// Drop every memoized `nix eval` result. Exposed for tests and long-lived
-/// callers that know the workspace changed.
-pub fn clear_nix_eval_cache() {
-    if let Ok(mut cache) = nix_eval_cache().lock() {
-        cache.clear();
-    }
-}
-
 /// Run `nix eval --json <installable>` in `root` and return the parsed JSON.
 ///
 /// A hit on the process-global cache returns without spawning `nix`.
@@ -397,6 +389,68 @@ fn eval_typed<T: DeserializeOwned>(
     let value = nix_eval_json(root, installable, ctx)?;
     serde_json::from_value(value)
         .map_err(|e| Error::new(format!("nix eval returned unexpected JSON: {e}")))
+}
+
+/// What a listing prints of each layer. The rest of a layer (skills, services,
+/// files) is most of the work of evaluating it, and Nix does only what is asked.
+/// `or`: the workspace may lock an engine older than the field.
+const LAYER_SUMMARY: &str = "builtins.mapAttrs (_: l: { description = l.description or \"\"; \
+    compose = l.compose or [ ]; publish = l.publish or true; })";
+const AGENT_SUMMARY: &str = "builtins.mapAttrs (_: a: { compose = a.compose or [ ]; \
+    publish = a.publish or true; })";
+const AGENT_NAMES: &str = "builtins.mapAttrs (_: a: a.name or \"\")";
+
+/// `.#rig.catalog.<kind>` through `apply`.
+fn eval_catalog_part<T: DeserializeOwned>(
+    root: &Path,
+    kind: &str,
+    apply: &str,
+) -> Result<BTreeMap<String, T>, Error> {
+    eval_typed(
+        root,
+        &format!(".#rig.catalog.{kind}"),
+        EvalContext {
+            command: "rig inspect".to_string(),
+            target: "workspace catalog".to_string(),
+            apply: Some(apply.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+/// Every layer by name, with only its description, compose and publish read.
+pub fn eval_layer_summaries(root: &Path) -> Result<BTreeMap<String, LayerMeta>, Error> {
+    eval_catalog_part(root, "layers", LAYER_SUMMARY)
+}
+
+/// Every agent by its directory name, with only its compose and publish read.
+pub fn eval_agent_summaries(root: &Path) -> Result<BTreeMap<String, AgentMeta>, Error> {
+    eval_catalog_part(root, "agents", AGENT_SUMMARY)
+}
+
+/// The name each agent exports, by its directory name.
+pub fn eval_agent_names(root: &Path) -> Result<BTreeMap<String, String>, Error> {
+    eval_catalog_part(root, "agents", AGENT_NAMES)
+}
+
+/// The agent in directory `name`, whole, so a broken one fails here, and
+/// without evaluating any other. Only for a plain name: in the attribute path
+/// Nix gives quotes, `%` and `^` a meaning, and would answer with something
+/// else.
+pub fn eval_one_agent(root: &Path, name: &str) -> Result<AgentMeta, Error> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    if name.is_empty() || !name.bytes().all(plain) {
+        return Err(Error::new(format!("'{name}' is not a plain agent name")));
+    }
+    eval_typed(
+        root,
+        &format!(".#rig.catalog.agents.{}", nix_string(name)),
+        EvalContext {
+            command: "rig inspect".to_string(),
+            target: format!("agent '{name}'"),
+            ..Default::default()
+        },
+    )
 }
 
 /// `.#rig.catalog` as a typed [`Catalog`].
@@ -801,6 +855,14 @@ mod tests {
     }
 
     #[test]
+    fn one_agent_is_asked_for_by_a_plain_name_only() {
+        for name in ["", "a%62", "a\"b", "a^out", "a b", "a${b}", "../a"] {
+            let err = eval_one_agent(Path::new("/nowhere"), name).unwrap_err();
+            assert!(err.message.contains("not a plain agent name"), "{name}");
+        }
+    }
+
+    #[test]
     fn argv_puts_impure_and_apply_before_installable() {
         let argv = eval_argv(
             Path::new("/nix/bin/nix"),
@@ -1017,7 +1079,7 @@ mod tests {
     #[test]
     fn identical_calls_hit_the_cache() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap();
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
         let root = std::env::temp_dir().join(format!(
             "rig-eval-cache-{}-{}",
             std::process::id(),
@@ -1040,13 +1102,13 @@ mod tests {
         let value = nix_eval_json(&root, installable, ctx).unwrap();
         assert_eq!(value["cached"], true);
         assert!(nix_eval_cache().lock().unwrap().contains_key(&key));
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
     }
 
     #[test]
     fn eval_layer_reports_a_deserialization_failure_distinctly() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap();
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
         let root = std::env::temp_dir().join(format!(
             "rig-eval-deser-{}-{}",
             std::process::id(),
@@ -1075,7 +1137,7 @@ mod tests {
         );
         assert!(err.message.contains(installable), "got: {}", err.message);
         assert!(!err.message.contains("is not in this workspace"));
-        clear_nix_eval_cache();
+        nix_eval_cache().lock().unwrap().clear();
     }
 
     #[test]

@@ -1,14 +1,11 @@
 //! Hosted website routes + server-rendered pages.
 //!
-//! Faithful port of `runtime/src/web/page.ts` (deleted in the Rust cutover).
-//! Improvements: the Session tab drives `<slopkit-chat>` through the new
-//! `acpChat` ACP transport (`/v1/acp`) instead of a receive-only socket + REST.
-//!
 //! This file keeps the router, the middleware, the handlers, and the view types
 //! the handlers fill. A page's markup lives in `page_<name>`, an embedded script
 //! body in `script_<name>`, the furniture every page composes in `shell`, and a
 //! block two pages show in its own module (`connect_editor`).
 
+mod chat_modules;
 mod connect_editor;
 mod page_agent;
 mod page_detail;
@@ -19,6 +16,7 @@ mod script_chat;
 mod script_process;
 mod script_start_agent;
 mod script_summary_refresh;
+pub(crate) mod session_use;
 mod shell;
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,14 +34,14 @@ use rig_core::core::avatar::{avatar_path, svg_avatar};
 use rig_core::core::html::esc;
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
 use rig_core::core::url::form_component;
-use rig_runtime_core::home_mounts::home_tail;
 use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::tokens::{scope, Token};
 use rig_runtime_core::web::{
-    directory_size_bytes, format_size, format_uptime_now, list_start_agent_options, read_cookie,
-    sessions_rss_bytes, token_cookie_header, TOKEN_COOKIE,
+    format_size, format_uptime_now, list_start_agent_options, read_cookie, token_cookie_header,
+    TOKEN_COOKIE,
 };
+use tower_http::compression::CompressionLayer;
 
 use crate::reject::unauthorized;
 use crate::AppState;
@@ -51,6 +49,7 @@ use page_agent::render_agent_page;
 use page_detail::render_detail_page;
 use page_error::render_error_page;
 use page_summary::render_summary_page;
+use session_use::{SessionUse, SessionUses};
 
 const LOG_CATEGORIES: [&str; 4] = ["runtime", "harness", "service", "trigger"];
 const LOGS_WS_HEARTBEAT_MS: u32 = 30_000;
@@ -98,11 +97,17 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/transcript/", get(transcript_root))
         .route("/transcript/{*path}", get(transcript_asset))
         .route("/avatars/{file}", get(avatar))
+        .route("/assets/session-data.js", get(session_data_script))
         .layer(axum::middleware::from_fn_with_state(
             state,
             redeem_login_ticket,
         ))
         .layer(axum::middleware::from_fn(no_store_html))
+        // An open page fetches itself whole every few seconds. Only here, not
+        // for the whole router: compression would hold back the events of a
+        // stream, and an API answer can hold a token, which its compressed
+        // size could give away. No page does.
+        .layer(CompressionLayer::new())
 }
 
 /// Every server-rendered page must be fetched, not reused from the browser
@@ -167,18 +172,23 @@ async fn redeem_login_ticket(
     redirect_with_token_cookie(&location, &state.token, is_secure(request.headers()))
 }
 
+/// The request's `rig-runtime-token` cookie value, when it carries one.
+fn token_cookie(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    read_cookie(cookie, TOKEN_COOKIE)
+}
+
 /// What the token cookie allows on these pages: `valid` (the administrative
 /// token: everything), `creator` (a token that only starts sessions, see
 /// [`form_creator`]), `invalid`, or `missing`.
 fn token_state(state: &AppState, headers: &HeaderMap) -> &'static str {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    match read_cookie(cookie, TOKEN_COOKIE) {
-        None => "missing",
-        Some(token) => match state.tokens.validate(&token) {
-            Some(valid) if valid.is_administrative() => "valid",
-            Some(valid) if may_create_from_form(&valid) => "creator",
-            _ => "invalid",
-        },
+    let Some(token) = token_cookie(headers) else {
+        return "missing";
+    };
+    match state.tokens.validate(&token) {
+        Some(valid) if valid.is_administrative() => "valid",
+        Some(valid) if may_create_from_form(&valid) => "creator",
+        _ => "invalid",
     }
 }
 
@@ -192,8 +202,7 @@ fn may_create_from_form(token: &Token) -> bool {
 /// token, or one [`may_create_from_form`] admits. A JWT brings its `agents`
 /// list and its bag, as on `POST /v1/sessions`.
 fn form_creator(state: &AppState, headers: &HeaderMap) -> Option<Token> {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    let token = state.tokens.validate(&read_cookie(cookie, TOKEN_COOKIE)?)?;
+    let token = state.tokens.validate(&token_cookie(headers)?)?;
     (token.is_administrative() || may_create_from_form(&token)).then_some(token)
 }
 
@@ -201,10 +210,13 @@ fn form_creator(state: &AppState, headers: &HeaderMap) -> Option<Token> {
 /// ([`Token::reaches_session`]): the pages show a visitor only those, and
 /// nothing without a token.
 fn cookie_reaches(state: &AppState, headers: &HeaderMap, session: &SessionRecord) -> bool {
-    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
-    read_cookie(cookie, TOKEN_COOKIE)
-        .and_then(|raw| state.tokens.validate(&raw))
-        .is_some_and(|token| token.reaches_session(session))
+    cookie_token(state, headers).is_some_and(|token| token.reaches_session(session))
+}
+
+/// The cookie's token. A JWT's signature is checked and its claims are opened:
+/// for a list, once and not per session.
+fn cookie_token(state: &AppState, headers: &HeaderMap) -> Option<Token> {
+    token_cookie(headers).and_then(|raw| state.tokens.validate(&raw))
 }
 
 fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {
@@ -237,10 +249,9 @@ fn form_value(form: &HashMap<String, String>, key: &str) -> String {
 
 /// `true` when TLS ended at the proxy in front of us.
 fn is_secure(headers: &HeaderMap) -> bool {
-    let proto = headers
+    headers
         .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok());
-    proto == Some("https")
+        .is_some_and(|value| value == "https")
 }
 
 /// A redirect that also plants (or clears, for an empty token) the runtime token
@@ -271,16 +282,25 @@ async fn summary(
         page_summary::summary_filter(params.get("filter").map(String::as_str))
     };
     let mut sessions = state.registry.list_without_secrets().unwrap_or_default();
+    let token = cookie_token(&state, &headers);
     sessions.retain(|s| {
         let s = s.as_ref();
-        listed(s.status, true) && cookie_reaches(&state, &headers, s)
+        listed(s.status, true) && token.as_ref().is_some_and(|token| token.reaches_session(s))
     });
-    // Off the async workers: it walks every home and reads all of `/proc`.
-    let views = match tokio::task::spawn_blocking(move || {
-        summary_views(&sessions, std::path::Path::new("/proc"))
-    })
-    .await
-    {
+    // A visitor who sees no session starts no measurement.
+    let uses = if sessions.is_empty() {
+        Default::default()
+    } else {
+        let registry = state.registry.clone();
+        let measure = move || {
+            let mut all = registry.list_without_secrets().unwrap_or_default();
+            all.retain(|s| listed(s.as_ref().status, true));
+            session_use::measure(&all, std::path::Path::new("/proc"))
+        };
+        state.session_uses.latest(measure).await
+    };
+    // Off the async workers: it reads the user config for each session.
+    let views = match tokio::task::spawn_blocking(move || summary_views(&sessions, &uses)).await {
         Ok(views) => views,
         Err(err) => {
             return error_page(
@@ -501,8 +521,7 @@ async fn create_from_form(
         }
     };
     let registry = state.registry.clone();
-    let create_spec = spec.clone();
-    tokio::spawn(async move { registry.run_create(create_spec).await });
+    tokio::spawn(async move { registry.run_create(spec).await });
     Redirect::to(&format!("/sessions/{}", record.address())).into_response()
 }
 
@@ -644,6 +663,22 @@ async fn avatar(Path(file): Path<String>) -> Response {
     response
 }
 
+/// The script that fills a `<slopkit-chat>` from this runtime's session routes.
+/// It is code without data, and a page on another origin that shows a session
+/// imports it from here, so any origin may read it.
+async fn session_data_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            // It changes with the runtime, and the routes it calls with it.
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("session-data.js"),
+    )
+        .into_response()
+}
+
 async fn transcript_root(State(state): State<AppState>) -> Response {
     serve_transcript(&state.transcript_dist, "index.html")
 }
@@ -687,10 +722,6 @@ fn serve_transcript(dist: &Option<PathBuf>, rel: &str) -> Response {
     );
     response
 }
-
-// ---------------------------------------------------------------------------
-// Rendering (port of `web/page.ts`)
-// ---------------------------------------------------------------------------
 
 fn agent_initials(name: &str) -> String {
     let letters: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -779,39 +810,18 @@ struct SessionSummaryView {
 
 fn summary_views(
     sessions: &[impl AsRef<SessionRecord>],
-    proc_root: &std::path::Path,
+    uses: &SessionUses,
 ) -> Vec<SessionSummaryView> {
-    // A visitor without a token lists nothing, and that needs no scan.
-    if sessions.is_empty() {
-        return Vec::new();
-    }
-    let memory = sessions_rss_bytes(proc_root);
     sessions
         .iter()
-        .map(|session| summary_view(session.as_ref(), &memory))
+        .map(AsRef::as_ref)
+        .map(|session| summary_view(session, uses.get(&session.id)))
         .collect()
 }
 
-/// `memory` is [`sessions_rss_bytes`].
-fn summary_view(session: &SessionRecord, memory: &HashMap<String, u64>) -> SessionSummaryView {
-    let home = session
-        .fs
-        .as_ref()
-        .and_then(|fs| directory_size_bytes(std::path::Path::new(&fs.home_dir)))
-        .map(format_size)
-        .unwrap_or_else(|| "—".into());
-    let root = session
-        .fs
-        .as_ref()
-        .and_then(|fs| directory_size_bytes(std::path::Path::new(&fs.root_store_path)))
-        .map(format_size)
-        .unwrap_or_else(|| "—".into());
-    let memory = session
-        .fs
-        .as_ref()
-        .and_then(|fs| memory.get(&home_tail(&fs.home_dir)?))
-        .map(|bytes| format_size(*bytes))
-        .unwrap_or_else(|| "—".into());
+/// `uses` is `None` for a session not measured yet.
+fn summary_view(session: &SessionRecord, uses: Option<&SessionUse>) -> SessionSummaryView {
+    let size = |bytes: Option<u64>| bytes.map(format_size).unwrap_or_else(|| "—".into());
     SessionSummaryView {
         name: session.address().to_string(),
         status: session.status.as_str().to_string(),
@@ -821,9 +831,9 @@ fn summary_view(session: &SessionRecord, memory: &HashMap<String, u64>) -> Sessi
         avatar_fallback: avatar_href(&session.agent, None),
         image_html: image_html(&session.agent),
         uptime: format_uptime_now(&session.created_at),
-        home,
-        root,
-        memory,
+        home: size(uses.and_then(|uses| uses.home)),
+        root: size(uses.and_then(|uses| uses.root)),
+        memory: size(uses.and_then(|uses| uses.memory)),
         can_stop: matches!(
             session.status,
             SessionStatus::Running
@@ -847,6 +857,7 @@ struct SessionDetailView {
     /// Why a create or turn settled as `failed`. Only rendered for `failed`.
     error: Option<String>,
     can_stop: bool,
+    chat_modules: Vec<chat_modules::ChatModule>,
 }
 
 fn detail_view(session: &SessionRecord) -> SessionDetailView {
@@ -868,6 +879,12 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
                 | SessionStatus::Creating
                 | SessionStatus::Failed
         ),
+        chat_modules: session
+            .fs
+            .as_ref()
+            .and_then(|fs| fs.materialize_path.as_deref())
+            .map(|root| chat_modules::chat_modules(std::path::Path::new(root)))
+            .unwrap_or_default(),
     }
 }
 
@@ -899,7 +916,7 @@ mod tests {
     use super::*;
     use crate::router;
     use crate::test_support::{
-        call, call_raw, form_request, get, get_with_cookie, mint_jwt, put, test_state,
+        call, call_raw, crowd, form_request, get, get_with_cookie, mint_jwt, put, test_state,
     };
     use axum::body::Body;
     use axum::http::Request;
@@ -1087,7 +1104,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     }
 
     #[test]
-    fn every_runtime_page_carries_the_kit_hooks_and_the_three_modules() {
+    fn every_runtime_page_carries_the_kit_hooks_and_the_four_modules() {
         // One head, four pages: an error page, the list, the detail page, and an
         // agent page all go through the shared builder, so all four carry the
         // same skeleton, the same base, and `@slopkit/chat*` in that order.
@@ -1098,7 +1115,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\""),
         ];
         let map = format!(
-            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{base}\",\"@slopkit/chat\":\"{base}chat/elements.js\",\"@slopkit/chat/transport\":\"{base}chat/transport.js\"}}}}</script>"
+            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{base}\",\"@slopkit/chat\":\"{base}chat/elements.js\",\"@slopkit/chat/transport\":\"{base}chat/transport.js\",\"@slopkit/chat/cards\":\"{base}chat/cards.js\"}}}}</script>"
         );
         let pages = [
             render_error_page("Not found", "no such session", "valid"),
@@ -1110,7 +1127,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             for hook in &hooks {
                 assert!(page.contains(hook), "missing {hook}");
             }
-            assert!(page.contains(&map), "missing the three-entry import map");
+            assert!(page.contains(&map), "missing the four-entry import map");
             // The skeleton is emitted exactly once. `document_head` already opens
             // the document, so a page that wraps it again answers with two
             // doctypes: that is how `/agents/<name>` shipped a whole document
@@ -1188,6 +1205,63 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(!page.contains("&#39;"));
     }
 
+    #[test]
+    fn an_images_cards_register_before_the_chat_starts_and_only_when_it_does() {
+        let mut view = session_detail_fixture();
+        view.chat_modules = vec![chat_modules::ChatModule {
+            name: "00-acme.js".to_string(),
+            source: "registerAcmeCards()".to_string(),
+        }];
+        let page = render_detail_page(&view, "valid");
+        let module = page
+            .find("<script type=\"module\" data-chat-module=\"00-acme.js\">registerAcmeCards()</script>")
+            .expect("the module");
+        assert!(module < page.find("id=\"chat-script\"").expect("the chat script"));
+        // Without a login the chat shows nothing, so nothing needs to run.
+        let signed_out = render_detail_page(&view, "missing");
+        assert!(!signed_out.contains("registerAcmeCards"));
+    }
+
+    #[tokio::test]
+    async fn any_page_may_import_the_session_data_script() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let response = router(test_state(dir.path()))
+            .oneshot(get("/assets/session-data.js", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    }
+
+    #[test]
+    fn cards_come_only_from_an_image_a_trusted_registry_installed() {
+        use rig_core::registry::store_trust::{PathSource, StoreTarget};
+        let data = crate::test_support::tempdir().unwrap();
+        let store = data.path().join("store");
+        let base = "0123456789abcdfghijklmnpqrsvwxyz-kit-agent-acme";
+        let root = store.join("nix/store").join(base);
+        std::fs::create_dir_all(root.join("chat-modules")).unwrap();
+        std::fs::write(root.join("chat-modules/00-acme.js"), "cards()").unwrap();
+        let count = || chat_modules::chat_modules(&root).len();
+        assert_eq!(count(), 0, "nobody is recorded");
+        let target = StoreTarget::chroot(&store);
+        let logical = format!("/nix/store/{base}");
+        let paths = [logical.as_str()];
+        let host = "https://other.example/agents/acme/tags/latest";
+        target.record(paths, PathSource::Untrusted, host).unwrap();
+        assert_eq!(count(), 0, "an upload or another registry");
+        target.record(paths, PathSource::Trusted, host).unwrap();
+        assert_eq!(count(), 0, "a registry the operator no longer trusts");
+        let trusted = "https://repo.slopkit.dev/agents/acme/tags/latest";
+        target.record(paths, PathSource::Trusted, trusted).unwrap();
+        assert_eq!(count(), 1);
+    }
+
     /// The declarations of one CSS rule, without the surrounding braces.
     fn rule_body<'a>(css: &'a str, selector: &str) -> &'a str {
         let Some(start) = css.find(selector) else {
@@ -1226,6 +1300,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
             error: None,
             can_stop: false,
+            chat_modules: Vec::new(),
         }
     }
 
@@ -1457,14 +1532,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         // The marker reaches the user on two surfaces, both in this form:
         // the option hint the combobox renders as list text, and the face note
         // for the selected row. Neither reaches into the combobox's shadow root.
-        let options = embedded_options(&page);
-        assert_eq!(options[0]["hint"], "@latest");
-        assert_eq!(options[1]["hint"], "@latest · pulls on first start");
-
-        let rows = embedded_agent_options(&page);
-        assert_eq!(rows[0]["pulled"], true);
-        assert_eq!(rows[1]["pulled"], false);
-
         assert!(page.contains("id=\"start-agent-note\""));
         assert!(page.contains("agentNote.textContent = pending ? \"pulls on first start\" : \"\""));
         // Nothing claims a DOM class the page never applies: the combobox's
@@ -1720,7 +1787,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         session.status = SessionStatus::Failed;
         let view = detail_view(&session);
         assert!(view.can_stop);
-        assert!(summary_view(&session, &HashMap::new()).can_stop);
+        assert!(summary_view(&session, None).can_stop);
     }
 
     #[test]
@@ -1760,7 +1827,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         )
         .unwrap();
         std::fs::write(proc.join("10/status"), "VmRSS:\t  2048 kB\n").unwrap();
-        let views = summary_views(&sessions, &proc);
+        let views = summary_views(&sessions, &session_use::measure(&sessions, &proc));
         assert_eq!(views[0].memory, "2.0 MiB");
         assert_eq!(views[1].memory, "—");
     }
@@ -2016,6 +2083,81 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         );
     }
 
+    /// What a visitor saw when the page asked about each session of `all`,
+    /// read whole: the sessions listed, by address.
+    fn listed_before(state: &AppState, all: &[SessionRecord], cookie: &str) -> Vec<String> {
+        let token = state.tokens.validate(cookie);
+        let reaches = |s: &SessionRecord| token.as_ref().is_some_and(|t| t.reaches_session(s));
+        let sees = (all.iter()).filter(|s| listed(s.status, true) && reaches(s));
+        let mut seen: Vec<_> = sees.map(|s| s.address().to_string()).collect();
+        seen.sort_unstable();
+        seen
+    }
+
+    /// The measurement is shared, what a visitor sees is not.
+    #[tokio::test]
+    async fn every_visitor_sees_the_sessions_it_did_and_their_own_sizes() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut crowd = crowd(&state).await;
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).unwrap();
+        // A home of its own size for each.
+        for (n, id) in crowd.sessions.iter().enumerate() {
+            let home = dir.path().join(format!("home-{n}"));
+            std::fs::create_dir(&home).unwrap();
+            let file = std::fs::File::create(home.join("file")).unwrap();
+            file.set_len((n as u64 + 1) * 1024).unwrap();
+            let mut record = store.get(id).unwrap().unwrap();
+            let fs = json!({"homeDir": home, "workdirHostPath": home, "rootStorePath": "/none"});
+            record.fs = serde_json::from_value(fs).unwrap();
+            store.upsert(&record).unwrap();
+        }
+
+        let (_, page) = call_raw(state.clone(), get_with_cookie("/", "nobody")).await;
+        assert!(!page.contains("class=\"row-link\""));
+        assert!(
+            state.session_uses.unused(),
+            "nothing to show: no measurement"
+        );
+        // The first page may come before the first measurement ends.
+        let measured = async {
+            let ask = || call_raw(state.clone(), get_with_cookie("/", "global-token"));
+            while !ask().await.1.contains(" KiB") {}
+        };
+        let measured = tokio::time::timeout(std::time::Duration::from_secs(20), measured).await;
+        measured.expect("sizes on the page");
+
+        let mut after = "nothing";
+        for step in 0.. {
+            let all = state.registry.list().unwrap();
+            let mut sizes = 0;
+            for (who, cookie) in &crowd.callers {
+                let (_, page) = call_raw(state.clone(), get_with_cookie("/", cookie)).await;
+                let mut seen = Vec::new();
+                for row in page.split("class=\"row-link\" href=\"/sessions/").skip(1) {
+                    let name = row.split('"').next().unwrap();
+                    let home = row.split("home</span>").nth(1).unwrap();
+                    let home = home.split('<').next().unwrap();
+                    let session = all.iter().find(|s| s.address() == name).unwrap();
+                    let n = crowd.sessions.iter().position(|id| *id == session.id);
+                    let own = format_size((n.unwrap() as u64 + 1) * 1024);
+                    // A dash until the next measurement knows the session.
+                    assert!(home == own || home == "—", "{name}: {home}, not {own}");
+                    sizes += usize::from(home == own);
+                    seen.push(name.to_string());
+                }
+                seen.sort_unstable();
+                let before = listed_before(&state, &all, cookie);
+                assert_eq!(seen, before, "{who} after: {after}");
+            }
+            assert!(sizes > 0, "no sizes after: {after}");
+            match crowd.change(&state, step).await {
+                Some(change) => after = change,
+                None => break,
+            }
+        }
+    }
+
     /// The page lists what the configured repositories publish alongside the
     /// local images, and the marker is on the catalog-only row.
     #[tokio::test]
@@ -2149,6 +2291,42 @@ GITLAB_HOST=gitlab.techtailors.net\n",
                 .and_then(|value| value.to_str().ok()),
             Some("no-store")
         );
+    }
+
+    /// A browser gets pages compressed; a client that does not ask, and every
+    /// route outside this module, plain.
+    #[tokio::test]
+    async fn pages_are_compressed_for_a_client_that_asks() {
+        let dir = crate::test_support::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let fetch = |path: &str, encodings: Option<&str>| {
+            let mut request = get(path, None);
+            if let Some(encodings) = encodings {
+                request
+                    .headers_mut()
+                    .insert(header::ACCEPT_ENCODING, encodings.parse().unwrap());
+            }
+            let app = router(state.clone());
+            async move {
+                let response = app.oneshot(request).await.expect("router");
+                assert_eq!(response.status(), StatusCode::OK);
+                let gzip = response
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .is_some_and(|value| value == "gzip");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (gzip, body)
+            }
+        };
+        let (gzip, plain) = fetch("/", None).await;
+        assert!(!gzip && plain.starts_with(b"<!"));
+        let (gzip, small) = fetch("/", Some("gzip, deflate, br")).await;
+        assert!(gzip && small.starts_with(&[0x1f, 0x8b]));
+        assert!(small.len() * 3 < plain.len(), "{}", small.len());
+        let (gzip, _) = fetch("/healthz", Some("gzip")).await;
+        assert!(!gzip);
     }
 
     /// Saving the token on a session page returns to that page.

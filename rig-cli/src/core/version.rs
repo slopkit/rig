@@ -1,6 +1,5 @@
 //! Build/version metadata baked at compile time by `build.rs`.
 
-/// Replace with the values baked by `build.rs`.
 pub struct BuildInfo {
     pub version: &'static str,
     pub date: &'static str,

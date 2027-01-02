@@ -680,10 +680,10 @@ mod tests {
             false
         )
         .is_ok());
-        // What deploy.nix sets for production.
-        let production =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../deploy.nix"))
-                .unwrap();
+        // What deploy.nix sets for production. Cargo runs tests in the crate's
+        // directory. `env!("CARGO_MANIFEST_DIR")` would compile the checkout's
+        // path in, and mbx would share these tests with no other checkout.
+        let production = std::fs::read_to_string("../../../deploy.nix").unwrap();
         let entries: Vec<&str> = production
             .lines()
             .map(str::trim)
@@ -996,15 +996,7 @@ secrets = ["LAST30DAYS_CONFIG"]
         std::sync::Arc<crate::sessions::SessionRegistry>,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let registry = crate::sessions::SessionRegistry::new(
-            dir.path(),
-            dir.path(),
-            crate::sessions::LifecycleDefaults {
-                idle_timeout_ms: 0,
-                recycle_after_ms: 0,
-            },
-        )
-        .unwrap();
+        let registry = registry_at(dir.path());
         (dir, registry)
     }
 

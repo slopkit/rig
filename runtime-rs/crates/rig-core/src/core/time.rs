@@ -36,43 +36,31 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Format an instant as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
-pub fn rfc3339_millis(secs: i64, millis: u32) -> String {
+/// The UTC date and clock parts of an instant: year, month, day, hour, minute
+/// and second.
+fn utc_parts(secs: i64) -> (i64, u32, u32, i64, i64, i64) {
     let days = secs.div_euclid(SECONDS_PER_DAY);
     let rem = secs.rem_euclid(SECONDS_PER_DAY);
     let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    (year, month, day, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// Format an instant as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+pub fn rfc3339_millis(secs: i64, millis: u32) -> String {
+    let (year, month, day, hour, minute, second) = utc_parts(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// Format an instant as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn rfc3339_secs(secs: i64) -> String {
-    let days = secs.div_euclid(SECONDS_PER_DAY);
-    let rem = secs.rem_euclid(SECONDS_PER_DAY);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    let (year, month, day, hour, minute, second) = utc_parts(secs);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Format an instant as an AWS `x-amz-date` (`YYYYMMDDTHHMMSSZ`).
 pub fn amz_date(secs: i64) -> String {
-    let days = secs.div_euclid(SECONDS_PER_DAY);
-    let rem = secs.rem_euclid(SECONDS_PER_DAY);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
+    let (year, month, day, hour, minute, second) = utc_parts(secs);
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
 fn unix_secs() -> i64 {

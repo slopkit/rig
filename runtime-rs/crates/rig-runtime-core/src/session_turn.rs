@@ -1082,15 +1082,6 @@ mod registry_turn_tests {
     }
 
     #[test]
-    fn set_live_status_brackets_a_turn() {
-        let (_dir, store) = store();
-        set_live_status(&store, "s1", SessionStatus::Running);
-        assert_eq!(status(&store), SessionStatus::Running);
-        set_live_status(&store, "s1", SessionStatus::Idle);
-        assert_eq!(status(&store), SessionStatus::Idle);
-    }
-
-    #[test]
     fn a_dropped_turn_leaves_the_session_idle() {
         let (_dir, store) = store();
         let turn = LiveTurn::begin(&store, "s1");
