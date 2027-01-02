@@ -1,3 +1,6 @@
+---
+mr_iid: 373
+---
 # Format the model, sandbox and agent-wiring Nix files and delete their nixfmt waivers
 
 ## Problem statement
