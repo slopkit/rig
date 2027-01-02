@@ -488,7 +488,7 @@
                   workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name
                 }" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,cinetic-demo,diagram-design-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,cinetic-demo,diagram-design-demo,last30days-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
