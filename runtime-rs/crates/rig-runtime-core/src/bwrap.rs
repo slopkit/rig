@@ -607,6 +607,10 @@ pub struct BwrapOpts {
     /// `--new-session`: no controlling terminal to inject keystrokes into.
     /// Every process with pipes; a PTY needs its terminal for job control.
     pub new_session: bool,
+    /// End with the runtime. Only for a process that joins no namespace of a
+    /// session: what does ends with the session's holder, which ends with the
+    /// runtime. The kernel sends this signal when the *thread* that spawned
+    /// the process exits, and the runtime spawns from pool threads.
     pub die_with_parent: bool,
     /// Extra bwrap args inserted before the command (secretGuard socket bind).
     pub extra_args: Vec<String>,
@@ -712,7 +716,11 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
         opts
     };
     let argv = if ns.is_some() {
-        build_argv(&bwrap, bwrap_keep_host_env(), opts)
+        let opts = BwrapOpts {
+            die_with_parent: false,
+            ..opts.clone()
+        };
+        build_argv(&bwrap, bwrap_keep_host_env(), &opts)
     } else {
         // No session namespace to join: a namespace of its own, so it still
         // sees neither the runtime nor other sessions. On a root runtime it
@@ -725,6 +733,8 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
                 unshare_pid: true,
                 unshare_ipc: true,
                 unshare_net: opts.unshare_net || (crate::session_net::enabled() && net.is_none()),
+                // A root runtime is its pod's first process: nothing outlives it.
+                die_with_parent: opts.die_with_parent && !crate::session_net::enabled(),
                 ..opts.clone()
             },
         )

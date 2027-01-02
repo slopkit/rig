@@ -2,8 +2,11 @@
 //! registry, cancellation and runtime notification metadata.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use agent_client_protocol::schema::v1::{
     AgentNotification, ExtNotification, Meta, PromptResponse, SessionId, SessionNotification,
@@ -15,6 +18,7 @@ use rig_runtime_core::acp::{
     turn_event, update_turn_id, AcpBridge, AcpUpdate, Numbered, TurnEvent,
 };
 use rig_runtime_core::harness_runner::HarnessRunResult;
+use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::SessionRecord;
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
@@ -440,6 +444,49 @@ fn read_git_state(session: &SessionRecord, mut send: impl FnMut(&'static str, Va
     }
 }
 
+/// The turn of one prompt. Its task ends with the connection that prompted, and
+/// a turn that runs must not: the harness would work on with nobody at the
+/// other end, the session would look idle, and the next prompt would reach a
+/// harness that is still busy. So a running turn goes on to its end, where a
+/// client that loads the session can follow or cancel it. One that waits in the
+/// queue goes: its client prompts again.
+struct PromptTurn {
+    run: Option<Pin<Box<dyn Future<Output = HarnessRunResult> + Send>>>,
+    bridge: AcpBridge,
+    session_id: String,
+    turn_id: String,
+}
+
+impl Future for PromptTurn {
+    type Output = HarnessRunResult;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(run) = self.run.as_mut() else {
+            return Poll::Pending;
+        };
+        let result = std::task::ready!(run.as_mut().poll(cx));
+        self.run = None;
+        Poll::Ready(result)
+    }
+}
+
+impl Drop for PromptTurn {
+    fn drop(&mut self) {
+        // Nothing else polls it, so a turn that waits cannot start meanwhile.
+        let Some(run) = self.run.take() else { return };
+        if self.bridge.active_turn(&self.session_id).as_deref() != Some(&self.turn_id) {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime_log(format!(
+                "session {} turn {} goes on without the connection that asked for it",
+                self.session_id, self.turn_id
+            ));
+            runtime.spawn(run);
+        }
+    }
+}
+
 /// Run one ACP prompt turn off the dispatch loop: stream its updates live,
 /// honour `session/cancel` (abort the active turn) and `$/cancel_request` (drop
 /// a queued prompt), then respond with `_meta.turnId`.
@@ -490,8 +537,19 @@ pub(super) async fn run_prompt_turn(
         }
     };
 
-    let mut turn =
-        Box::pin(registry.run_turn_and_wait_with_turn(session, prompt, author, Some(&turn_id)));
+    let mut turn = PromptTurn {
+        run: Some(Box::pin({
+            let (registry, turn_id) = (registry.clone(), turn_id.clone());
+            async move {
+                registry
+                    .run_turn_and_wait_with_turn(session, prompt, author, Some(&turn_id))
+                    .await
+            }
+        })),
+        bridge: bridge.clone(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+    };
     let mut cancelled = Box::pin(cancellation.cancelled());
 
     enum Outcome {
