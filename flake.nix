@@ -367,6 +367,227 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # Careful declares gstack's pinned destructive-command check as one
+          # wrapper package and its only hook; only careful-demo composes it.
+          # The hook runs under `env -i` with an empty PATH directory on PATH so
+          # only its own runtime inputs resolve: both the Claude Code stdin
+          # answers and the OpenCode KIT_HOOK_META exits, including the project
+          # rule and /dev redirect that need grep, every truncated or malformed
+          # meta shape, a TTY and a closed stdin. Then the generated OpenCode
+          # plugin blocks a destructive shell call, and the hook package and
+          # pinned gstack tree are in the demo root's closure.
+          bundled-careful-layer =
+            let
+              careful = workspace.rig.layers.careful;
+              hook = builtins.head careful.hooks;
+              composers = builtins.filter (n: builtins.elem "careful" catalog.agents.${n}.compose) (
+                builtins.attrNames catalog.agents
+              );
+              root = workspace.packages.${system}.agents-careful-demo-root;
+            in
+            pkgs.runCommand "rig-bundled-careful-layer"
+              {
+                agent = workspace.packages.${system}.agents-careful-demo;
+                closure = pkgs.closureInfo { rootPaths = [ root ]; };
+                nativeBuildInputs = [
+                  pkgs.bash
+                  pkgs.jq
+                  pkgs.python3
+                  pkgs.nodejs_26
+                ];
+              }
+              ''
+                test "${builtins.concatStringsSep "," careful.compose}" = ""
+                test "${toString (builtins.length careful.packages)}" = 1
+                test "${toString (builtins.length careful.skills)}" = 0
+                test "${toString (builtins.length careful.hooks)}" = 1
+                test '${builtins.toJSON careful.hooks}' = '[{"command":"${hook.command}","id":"tool.before"}]'
+                test "${hook.command}" = "${builtins.head careful.packages}/bin/rig-careful-hook"
+                test '${
+                  builtins.toJSON {
+                    inherit (careful)
+                      mcp
+                      secrets
+                      services
+                      tools
+                      ;
+                  }
+                }' \
+                  = '{"mcp":{},"secrets":{},"services":{},"tools":{}}'
+                test '${builtins.toJSON careful.sandbox}' \
+                  = '{"fsWriteAllow":[],"fsWriteDeny":[],"networkAllow":[],"networkDeny":[]}'
+                test "${builtins.concatStringsSep "," composers}" = careful-demo
+                test "${builtins.concatStringsSep "," catalog.agents.careful-demo.compose}" = "base,git,careful,opencode,openrouter"
+                test "${catalog.agents.careful-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+                test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
+                test -f "$agent/AGENTS.md"
+                grep -q 'careful hook blocks destructive shell commands' "$agent/AGENTS.md"
+                grep -q 'mr_ask_human' "$agent/AGENTS.md"
+                jq -e '.hooks.PreToolUse | length == 1 and .[0].matcher == "*"
+                  and .[0].hooks[0].command == "${hook.command}"' "$agent/.claude/settings.json" >/dev/null
+                grep -q 'layer: "careful"' "$agent/.opencode/plugins/kit-hooks.js"
+                grep -q 'execute.before' "$agent/.opencode/plugins/kit-hooks.js"
+
+                hook='${hook.command}'
+                export HOME="$TMPDIR/home"
+                mkdir -p "$HOME/.gstack" "$TMPDIR/empty-path"
+                empty="$TMPDIR/empty-path"
+                printf 'dangerword\n' > "$HOME/.gstack/careful-patterns.txt"
+
+                # run_claude <payload> — runs the hook as Claude Code does.
+                run_claude() {
+                  printf '%s' "$1" | env -i HOME="$HOME" PATH="$empty" "$hook" > out 2> err
+                }
+                # run_meta <KIT_HOOK_META> — runs the hook as OpenCode does.
+                run_meta() {
+                  env -i HOME="$HOME" PATH="$empty" KIT_HOOK_META="$1" "$hook" > out 2> err </dev/null
+                }
+
+                # Allowed calls answer exactly {} with exit 0.
+                for cmd in "ls" "rm -rf ./build" "rm -rf ./node_modules"; do
+                  payload=$(jq -cn --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}')
+                  run_claude "$payload"
+                  test "$(cat out)" = "{}"
+                done
+                run_claude '{"tool_name":"Read","tool_input":{"file_path":"x"}}'
+                test "$(cat out)" = "{}"
+
+                # expect_deny <command> <reason substring>: Claude Code deny with
+                # the upstream family reason and the ask-a-human sentence.
+                expect_deny() {
+                  local cmd="$1" family="$2" payload
+                  payload=$(jq -cn --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}')
+                  run_claude "$payload"
+                  jq -e --arg family "$family" '
+                    .hookSpecificOutput.hookEventName == "PreToolUse"
+                    and .hookSpecificOutput.permissionDecision == "deny"
+                    and (.hookSpecificOutput.permissionDecisionReason | contains($family))
+                    and (.hookSpecificOutput.permissionDecisionReason | contains("No one can approve this here."))
+                    and (.hookSpecificOutput.permissionDecisionReason | contains("mr_ask_human"))
+                  ' out >/dev/null || { echo "unexpected answer for: $cmd" >&2; cat out >&2; exit 1; }
+                }
+                expect_deny "git push -f origin x" "force-push"
+                expect_deny "git push --force-with-lease origin x" "force-push"
+                expect_deny "git reset --hard HEAD~3" "git reset --hard"
+                expect_deny "psql -c 'DELETE FROM users WHERE id=7'" "SQL DELETE"
+                expect_deny "kubectl delete pod x" "kubectl delete"
+                expect_deny "terraform destroy" "terraform"
+                expect_deny "rm -rf /var/data" "recursive delete"
+                expect_deny "rm -rf ~" "Recursive delete"
+                expect_deny "git status && rm -rf /" "Recursive delete"
+
+                # Quotes and a newline still produce a well-formed deny.
+                payload=$(jq -cn '{tool_name:"Bash",tool_input:{command:"echo \"a\nb\" && rm -rf /var/data"}}')
+                run_claude "$payload"
+                jq -e '.hookSpecificOutput.permissionDecision == "deny"
+                  and (.hookSpecificOutput.permissionDecisionReason | contains("recursive delete"))
+                  and (.hookSpecificOutput.permissionDecisionReason | contains("mr_ask_human"))' out >/dev/null \
+                  || { cat out >&2; exit 1; }
+
+                # A project rule and a /dev redirect need grep as well.
+                payload=$(jq -cn --arg c "echo dangerword" '{tool_name:"Bash",tool_input:{command:$c}}')
+                run_claude "$payload"
+                jq -e '.hookSpecificOutput.permissionDecision == "deny"
+                  and (.hookSpecificOutput.permissionDecisionReason | contains("Project rule matched: dangerword"))' out >/dev/null \
+                  || { cat out >&2; exit 1; }
+                payload=$(jq -cn --arg c "echo x > /dev/sda" '{tool_name:"Bash",tool_input:{command:$c}}')
+                run_claude "$payload"
+                jq -e '.hookSpecificOutput.permissionDecision == "deny"
+                  and (.hookSpecificOutput.permissionDecisionReason | contains("Writing to, formatting or wiping a whole disk"))' out >/dev/null \
+                  || { cat out >&2; exit 1; }
+
+                # OpenCode: a destructive shell call exits 2 with the reason on
+                # stderr; an allowed call exits 0.
+                rc=0
+                run_meta '{"hook":"tool.before","layer":"careful","input":{"tool":"shell","sessionID":"ses_1","callID":"call_1"},"output":{"args":{"command":"git push -f origin x"}}}' || rc=$?
+                test "$rc" = 2
+                test ! -s out
+                grep -q 'force-push' err
+                grep -q 'No one can approve this here.' err
+                grep -q 'mr_ask_human' err
+                rc=0
+                run_meta '{"hook":"tool.before","layer":"careful","input":{"tool":"shell","sessionID":"ses_1","callID":"call_2"},"output":{"args":{"command":"ls"}}}' || rc=$?
+                test "$rc" = 0
+                test ! -s out
+                test ! -s err
+
+                # Missing, null, truncated or malformed meta, closed stdin and a
+                # TTY stdin all let the call proceed in OpenCode.
+                for meta in \
+                  '{"hook":"tool.before","layer":"careful","input":{"tool":"shell"}}' \
+                  '{"hook":"tool.before","layer":"careful","input":{"tool":"shell"},"output":null,"outputOmitted":true}' \
+                  '{"hook":"tool.before","layer":"careful","metaOmitted":true}' \
+                  'not json'; do
+                  rc=0
+                  run_meta "$meta" || rc=$?
+                  test "$rc" = 0
+                done
+                rc=0
+                env -i HOME="$HOME" PATH="$empty" \
+                  KIT_HOOK_META='{"hook":"tool.before","layer":"careful","input":{"tool":"shell"},"output":{"args":{"command":"ls"}}}' \
+                  "$hook" > out 2> err <&- || rc=$?
+                test "$rc" = 0
+                test ! -s out
+
+                # A TTY stdin never blocks or hangs the hook, in either harness.
+                python3 - "$hook" "$HOME" "$empty" <<'PY'
+                import os, pty, subprocess, sys
+                hook, home, empty = sys.argv[1:4]
+                master, slave = pty.openpty()
+                def run(env, want):
+                    p = subprocess.run([hook], stdin=slave, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=env, timeout=30)
+                    if p.returncode != 0 or p.stdout != want:
+                        sys.stderr.write("unexpected tty result: %r %r\n" % (p.returncode, p.stdout))
+                        sys.exit(1)
+                base = {"HOME": home, "PATH": empty}
+                run(dict(base), b"{}\n")
+                run(dict(base, KIT_HOOK_META='{"hook":"tool.before","layer":"careful","input":{"tool":"shell"},"output":{"args":{"command":"ls"}}}'), b"")
+                os.close(slave)
+                os.close(master)
+                PY
+
+                # The generated OpenCode 2.x plugin drives the hook before a tool
+                # call: destructive shell call blocked with the reason, allow
+                # resolved.
+                mkdir -p oc/.opencode/plugins oc/harness/opencode
+                cp "$agent/.opencode/plugins/kit-hooks.js" oc/.opencode/plugins/kit-hooks.js
+                cp "$agent/harness/opencode/hook-meta.mjs" oc/harness/opencode/hook-meta.mjs
+                cat > oc/plugin-check.mjs <<'MJS'
+                const plugin = (await import("./.opencode/plugins/kit-hooks.js")).default;
+                const hooks = {};
+                const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
+                await plugin.setup({ tool: domain("tool"), session: domain("session"), permission: domain("permission") });
+                const before = hooks["tool:execute.before"];
+                if (!before) { console.error("plugin registered no execute.before"); process.exit(1); }
+                let blocked = "";
+                try {
+                  await before({ tool: "shell", sessionID: "ses_1", id: "call_1", input: { command: "git push -f origin x" } });
+                } catch (error) {
+                  blocked = String(error.message);
+                }
+                if (!/force-push/.test(blocked) || !/mr_ask_human/.test(blocked)) {
+                  console.error("plugin did not block with the reason: " + blocked);
+                  process.exit(1);
+                }
+                await before({ tool: "shell", sessionID: "ses_1", id: "call_2", input: { command: "ls" } });
+                console.log("plugin tool.before ok");
+                MJS
+                (cd oc && HOME="$HOME" node plugin-check.mjs)
+
+                # The hook package and the pinned gstack tree it names ride in
+                # the demo root's closure.
+                hook_path='${builtins.head careful.packages}'
+                gstack_check=$(grep -o '/nix/store/[^/"]*/careful/bin/check-careful.sh' "$hook_path/bin/rig-careful-hook" | head -1)
+                gstack_path=''${gstack_check%/careful/bin/check-careful.sh}
+                test -f "$gstack_path/careful/bin/check-careful.sh"
+                for path in "$hook_path" "$gstack_path"; do
+                  case "$path" in /nix/store/*) ;; *) echo "not a store path: $path" >&2; exit 1 ;; esac
+                  grep -qx "$path" "$closure/store-paths" || { echo "$path is not in the root's closure" >&2; exit 1; }
+                  echo "in root closure: $path"
+                done
+                touch "$out"
+              '';
           bundled-cinetic-layer = pkgs.runCommand "rig-bundled-cinetic-layer" { } ''
             test "${workspace.rig.layers.cinetic.name}" = cinetic
             test "${builtins.concatStringsSep "," workspace.rig.layers.cinetic.compose}" = node
@@ -514,7 +735,7 @@
                   workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name
                 }" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,cinetic-demo,diagram-design-demo,last30days-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,careful-demo,cinetic-demo,diagram-design-demo,last30days-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
