@@ -5,6 +5,7 @@ kind: task
 spec: guardian-nixfmt-secret-sandbox
 source_mr_iid: 373
 split_from_mr_iid: 373
+mr_iid: 374
 ---
 # The five model, sandbox and agent-wiring Nix files are formatted and their nixfmt waivers are gone
 
