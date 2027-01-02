@@ -1703,6 +1703,10 @@
             # FHS scripts use /usr/bin/env; the root mirrors /bin there.
             test -x "$root/usr/bin/env"
             test "$(readlink -f "$root/usr/bin/env")" = "$(readlink -f "$root/bin/env")"
+            # The runtime mounts the session's own over them: plain files, no links.
+            for file in passwd group; do
+              test -f "$root/etc/$file" && test ! -L "$root/etc/$file"
+            done
             touch "$out"
           '';
           file-conflicts =

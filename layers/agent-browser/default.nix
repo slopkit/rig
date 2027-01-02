@@ -14,14 +14,28 @@ let
     "slopkit.dev"
     "*.slopkit.dev"
   ];
+  # Where a page may come from. A session's own servers count too: that is
+  # where an agent tries what it just built, and its shell reaches them anyway.
+  browsedDomains = allowedDomains ++ [
+    "localhost"
+    "127.0.0.1"
+  ];
 
   # libfontconfig reads /etc/fonts/fonts.conf, and a session root has none
   # unless a layer ships it: Chromium then starts with no fonts and hung
   # rendering pages that load web fonts (the agency tester on rig!151). The
-  # session root links every package's /etc, so this file lands there.
+  # session root links every package's /etc, so this file lands there. Without
+  # fontconfig's own rules no family has a fallback, and every page that names
+  # `system-ui`, `sans-serif` or `monospace` was drawn in the first font found,
+  # DejaVu Math TeX Gyre, which has serifs.
   fontsConf = pkgs.runCommand "agent-browser-fonts-conf" { } ''
     mkdir -p "$out/etc/fonts"
-    cp ${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }} "$out/etc/fonts/fonts.conf"
+    cp ${
+      pkgs.makeFontsConf {
+        fontDirectories = [ pkgs.dejavu_fonts ];
+        includes = [ "${pkgs.fontconfig.out}/etc/fonts/conf.d" ];
+      }
+    } "$out/etc/fonts/fonts.conf"
   '';
 
   extractedSkills =
@@ -61,7 +75,7 @@ in
     AGENT_BROWSER_ALLOWED_DOMAINS = {
       description = "Comma-separated domain patterns for agent-browser navigation";
       required = false;
-      default = "slopkit.dev,*.slopkit.dev";
+      default = lib.concatStringsSep "," browsedDomains;
     };
   };
 

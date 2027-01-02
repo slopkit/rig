@@ -61,6 +61,7 @@ mod helper;
 mod holder;
 mod identity;
 mod ownership;
+mod users;
 
 pub use entry::net_exec_argv;
 pub use helper::{helper_main, scrub_process_env};
@@ -74,6 +75,7 @@ pub use identity::{
 };
 pub(crate) use ownership::open_beneath;
 pub use ownership::{grant_search, own_new_dir, own_session_files, own_session_files_as};
+pub use users::{user_files, UserFiles};
 
 /// First argument that turns the runtime binary into the sandbox helper.
 pub const HELPER_ARG: &str = "__rig-sandbox";

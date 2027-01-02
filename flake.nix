@@ -87,9 +87,35 @@
             pkgs.runCommand "rig-bundled-layer-root"
               {
                 root = workspace.packages.${system}.layers-shell-root;
+                base = workspace.packages.${system}.layers-base-root;
               }
               ''
                 test -x "$root/bin/bash"
+                # What agents looked for in vain before the base layer had it.
+                for tool in ps pgrep pkill tar gzip file getent; do
+                  test -x "$base/bin/$tool" || { echo "missing $tool" >&2; exit 1; }
+                done
+                touch "$out"
+              '';
+          # Pages in an agent's browser: a session's own servers open, and a
+          # generic family gets a font of its kind.
+          bundled-agent-browser-layer =
+            let
+              browser = workspace.rig.layers.agent-browser;
+              fonts = lib.findFirst (lib.hasSuffix "agent-browser-fonts-conf") null browser.packages;
+            in
+            pkgs.runCommand "rig-bundled-agent-browser-layer"
+              {
+                FONTCONFIG_FILE = "${fonts}/etc/fonts/fonts.conf";
+                nativeBuildInputs = [ pkgs.fontconfig ];
+              }
+              ''
+                test "${browser.secrets.AGENT_BROWSER_ALLOWED_DOMAINS.default}" \
+                  = "slopkit.dev,*.slopkit.dev,localhost,127.0.0.1"
+                export HOME=$PWD
+                test "$(fc-match -f '%{family}' system-ui)" = "DejaVu Sans"
+                test "$(fc-match -f '%{family}' sans-serif)" = "DejaVu Sans"
+                test "$(fc-match -f '%{family}' monospace)" = "DejaVu Sans Mono"
                 touch "$out"
               '';
           bundled-agent-compose = pkgs.runCommand "rig-bundled-agent-compose" { } ''

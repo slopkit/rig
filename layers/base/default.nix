@@ -9,7 +9,7 @@ let
   '';
 in
 {
-  description = "Shared agent runtime: curl, jq, find, htop, grep, sed, vi, nano, which, clear, CA certs, and agentfile conventions.";
+  description = "Shared agent runtime: curl, jq, find, ps, htop, grep, sed, tar, gzip, file, getent, vi, nano, which, clear, CA certs, and agentfile conventions.";
   image = "repo.slopkit.dev/base:latest";
 
   skills = [
@@ -24,6 +24,13 @@ in
     pkgs.jq
     pkgs.findutils
     pkgs.htop
+    # What an agent reaches for to see and end what it started (`ps`, `pgrep`,
+    # `pkill`), to unpack a download, and to ask what a file or a host is.
+    pkgs.procps
+    pkgs.gnutar
+    pkgs.gzip
+    pkgs.file
+    pkgs.getent
     pkgs.gnugrep
     pkgs.gnused
     busyboxVi
