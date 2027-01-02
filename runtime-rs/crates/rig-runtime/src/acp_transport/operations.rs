@@ -1195,6 +1195,18 @@ mod tests {
             frames
         }
 
+        /// The next frame, waiting as long as a loaded runner needs.
+        async fn frame(&mut self) -> Value {
+            loop {
+                let next =
+                    tokio::time::timeout(std::time::Duration::from_secs(60), self.peer.rx.next());
+                let frame = next.await.expect("a frame in time").expect("a frame");
+                if let TransportFrame::Single(message) = frame {
+                    return serde_json::to_value(&message).expect("json");
+                }
+            }
+        }
+
         /// Send a request and return its response, skipping notifications.
         async fn call(&mut self, method: &str, params: Value) -> Value {
             let id = self.send(method, params);
@@ -1517,6 +1529,8 @@ mod tests {
         text: String,
         positions: Vec<u64>,
         ended: bool,
+        /// The load has been answered.
+        loaded: bool,
         /// The position in the last answer to a load.
         total: Value,
     }
@@ -1535,22 +1549,39 @@ mod tests {
                 "session/load",
                 json!({"sessionId": id, "cwd": "/w", "mcpServers": [], "_meta": {"rig": rig}}),
             );
+            self.loaded = false;
+            self.until(|client| client.loaded).await;
             self.read().await;
         }
 
+        /// Reads what arrives until `done`, however long a busy machine takes:
+        /// a quiet second proves nothing when the whole suite shares few cores.
+        async fn until(&mut self, done: impl Fn(&Reader) -> bool) {
+            while !done(self) {
+                let frame = self.wire.frame().await;
+                self.take(frame);
+            }
+        }
+
+        /// Reads what arrives until the connection has been quiet for a second.
         async fn read(&mut self) {
             for frame in self.wire.frames().await {
-                if frame["method"] == "session/update" {
-                    assert!(!self.ended, "after the end of the turn: {frame}");
-                    let params = &frame["params"];
-                    let text = params["update"]["content"]["text"].as_str();
-                    self.text.push_str(text.expect("text"));
-                    self.positions.extend(params["_meta"]["position"].as_u64());
-                } else if frame["params"]["state"] == "ended" {
-                    self.ended = true;
-                } else if frame.get("result").is_some() {
-                    self.total = frame["result"]["_meta"]["rig"]["position"].clone();
-                }
+                self.take(frame);
+            }
+        }
+
+        fn take(&mut self, frame: Value) {
+            if frame["method"] == "session/update" {
+                assert!(!self.ended, "after the end of the turn: {frame}");
+                let params = &frame["params"];
+                let text = params["update"]["content"]["text"].as_str();
+                self.text.push_str(text.expect("text"));
+                self.positions.extend(params["_meta"]["position"].as_u64());
+            } else if frame["params"]["state"] == "ended" {
+                self.ended = true;
+            } else if frame.get("result").is_some() {
+                self.loaded = true;
+                self.total = frame["result"]["_meta"]["rig"]["position"].clone();
             }
         }
     }
@@ -1581,6 +1612,7 @@ mod tests {
             text: String::new(),
             positions: Vec::new(),
             ended: false,
+            loaded: false,
             total: Value::Null,
         };
 
@@ -1602,7 +1634,9 @@ mod tests {
         assert_eq!((&plain.text, &numbered.text), (&whole(6), &whole(6)));
 
         (7..=501).for_each(push);
-        plain.read().await;
+        plain
+            .until(|client| client.text.len() == whole(501).len())
+            .await;
         assert_eq!(plain.text, whole(501));
         numbered.read().await;
         assert!(whole(501).starts_with(&numbered.text));
@@ -1619,8 +1653,7 @@ mod tests {
         (505..=4000).for_each(push);
         bridge.end_turn(&id, "end_turn");
         for client in [&mut numbered, &mut late] {
-            client.read().await;
-            assert!(client.ended);
+            client.until(|client| client.ended).await;
         }
         assert_eq!(numbered.text, whole(4000));
         assert!(whole(4000).ends_with(&late.text));
@@ -1635,7 +1668,7 @@ mod tests {
         lost.load(&state, &id, Some(99_999)).await;
         assert_eq!((lost.text.as_str(), &lost.total), ("", &json!(total)));
         push(1);
-        lost.read().await;
+        lost.until(|client| !client.text.is_empty()).await;
         assert_eq!((lost.text, lost.positions), (chunk(1), vec![total + 1]));
         // Nobody else hears of positions.
         assert_eq!((plain.positions, plain.total), (Vec::new(), Value::Null));
