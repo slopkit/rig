@@ -49,8 +49,8 @@ Easy on clusters without KVM; **must not** claim Firecracker-style RAM suspend. 
 
 - The runtime container stays `privileged = true`, so bwrap user namespaces work.
 - The published session root already provides `/bin/bash`; nothing bind-mounts the runtime
-  container's own bash over it. Session-root tools (find, htop, grep, sed, vi, nano, which,
-  clear) and CA certificates come from the `base` layer, not from runtime workarounds.
+  container's own bash over it. Session-root tools (find, ps, htop, grep, sed, tar,
+  gzip, file, getent, vi, nano, which, clear) and CA certificates come from the `base` layer, not from runtime workarounds.
 - Session create skips `nix copy` when the agent's store path is already on the runtime PVC;
   the first create after a republish (new hash) pulls.
 - The turn drain plus the service drain stay below the pod's `terminationGracePeriodSeconds`

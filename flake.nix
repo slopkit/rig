@@ -87,9 +87,35 @@
             pkgs.runCommand "rig-bundled-layer-root"
               {
                 root = workspace.packages.${system}.layers-shell-root;
+                base = workspace.packages.${system}.layers-base-root;
               }
               ''
                 test -x "$root/bin/bash"
+                # What agents looked for in vain before the base layer had it.
+                for tool in ps pgrep pkill tar gzip file getent; do
+                  test -x "$base/bin/$tool" || { echo "missing $tool" >&2; exit 1; }
+                done
+                touch "$out"
+              '';
+          # Pages in an agent's browser: a session's own servers open, and a
+          # generic family gets a font of its kind.
+          bundled-agent-browser-layer =
+            let
+              browser = workspace.rig.layers.agent-browser;
+              fonts = lib.findFirst (lib.hasSuffix "agent-browser-fonts-conf") null browser.packages;
+            in
+            pkgs.runCommand "rig-bundled-agent-browser-layer"
+              {
+                FONTCONFIG_FILE = "${fonts}/etc/fonts/fonts.conf";
+                nativeBuildInputs = [ pkgs.fontconfig ];
+              }
+              ''
+                test "${browser.secrets.AGENT_BROWSER_ALLOWED_DOMAINS.default}" \
+                  = "slopkit.dev,*.slopkit.dev,localhost,127.0.0.1"
+                export HOME=$PWD
+                test "$(fc-match -f '%{family}' system-ui)" = "DejaVu Sans"
+                test "$(fc-match -f '%{family}' sans-serif)" = "DejaVu Sans"
+                test "$(fc-match -f '%{family}' monospace)" = "DejaVu Sans Mono"
                 touch "$out"
               '';
           bundled-agent-compose = pkgs.runCommand "rig-bundled-agent-compose" { } ''
@@ -600,6 +626,53 @@
             }" = "cinetic-demo"
             touch "$out"
           '';
+          # The last30days layer declares its one pinned skill, the pure-Python
+          # engine and setup-complete defaults with no required secret, and an
+          # egress list limited to its core lanes. Only its demo composes it.
+          bundled-last30days-layer =
+            let
+              layer = workspace.rig.layers.last30days;
+              skill = builtins.head layer.skills;
+              hosts = map (n: n.domain) layer.sandbox.networkAllow;
+              composers = builtins.filter (n: builtins.elem "last30days" catalog.agents.${n}.compose) (
+                builtins.attrNames catalog.agents
+              );
+            in
+            pkgs.runCommand "rig-bundled-last30days-layer" { } ''
+              test "${layer.name}" = last30days
+              test "${builtins.concatStringsSep "," layer.compose}" = python
+              test "${toString (builtins.length layer.packages)}" -gt 0
+              test "${toString (builtins.length layer.skills)}" = 1
+              test '${
+                builtins.toJSON {
+                  inherit (skill)
+                    name
+                    repo
+                    rev
+                    hash
+                    ;
+                  skill = skill.skill;
+                }
+              }' \
+                = '{"hash":"sha256-Up7fRIAb+ktLF4tcsPBp//4Y4fHpLyFXhIi+jFG/GUw=","name":"last30days","repo":"mvanhorn/last30days-skill","rev":"9e8da8e096b8c15d1e93406d649b7ca80a78f94c","skill":"last30days"}'
+              test "${layer.secrets.LAST30DAYS_ENGINE.default}" = python
+              test "${builtins.toJSON layer.secrets.LAST30DAYS_ENGINE.required}" = false
+              test "${layer.secrets.LAST30DAYS_NO_STAR_PROMPT.default}" = 1
+              test "${builtins.toJSON layer.secrets.LAST30DAYS_NO_STAR_PROMPT.required}" = false
+              test "${layer.secrets.LAST30DAYS_CONFIG.file}" = .config/last30days/.env
+              test "${layer.secrets.LAST30DAYS_CONFIG.mode}" = 0600
+              test '${layer.secrets.LAST30DAYS_CONFIG.default}' = 'SETUP_COMPLETE=true'
+              test "${builtins.toJSON layer.secrets.LAST30DAYS_CONFIG.required}" = false
+              test "${builtins.toJSON (builtins.any (s: s.required) (builtins.attrValues layer.secrets))}" = false
+              test '${builtins.toJSON hosts}' = '["hn.algolia.com","hacker-news.firebaseio.com","news.ycombinator.com","www.youtube.com","youtubei.googleapis.com","gamma-api.polymarket.com","www.reddit.com","reddit.com","arctic-shift.photon-reddit.com","html.duckduckgo.com","www.startpage.com","search.brave.com","api.search.brave.com"]'
+              for forbidden in api.scrapecreators.com r.jina.ai api.ht-ml.app; do
+                case "${builtins.concatStringsSep "," hosts}" in *"$forbidden"*) echo "forbidden host $forbidden in last30days" >&2; exit 1;; esac
+              done
+              test "${builtins.concatStringsSep "," composers}" = last30days-demo
+              test "${builtins.concatStringsSep "," catalog.agents.last30days-demo.compose}" = "base,python,last30days,opencode,openrouter"
+              test "${catalog.agents.last30days-demo.models.default}" = "openrouter/z-ai/glm-5.3:free"
+              touch "$out"
+            '';
           # Ponytail is skills, one AGENTS.md line and command files: it grants
           # nothing, and only its demo composes it. The demo's model is set on
           # the agent, so openrouter's other agents keep theirs. Then OpenCode
@@ -662,7 +735,7 @@
                   workspace.rig.layers.openrouter.models.providers.openrouter.models."z-ai/glm-5.3:free".name
                 }" = "GLM 5.3 (OpenRouter, free)"
                 test "${builtins.concatStringsSep "," composers}" = ponytail-demo
-                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,careful-demo,cinetic-demo,diagram-design-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo
+                test "${builtins.concatStringsSep "," onFreeModel}" = archify-demo,careful-demo,cinetic-demo,diagram-design-demo,last30days-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo
                 test "${builtins.concatStringsSep "," catalog.agents.ponytail-demo.compose}" = "base,git,ponytail,opencode,openrouter,python"
                 test "${catalog.agents.wito-opencode.models.default}" = deepseek/deepseek-v4-flash
                 jq -e '.model == "openrouter/z-ai/glm-5.3:free"' "$agent/opencode.json" >/dev/null
