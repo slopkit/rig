@@ -43,6 +43,9 @@ in
         # Sessions whose agent composes the `openrouter` layer (agency's developer
         # and tester, for free-model demo runs) resolve it from here.
         OPENROUTER_API_KEY = variables.OPENROUTER_API_KEY or "";
+        # Agency's `rust-cache` layer: reads the shared cache of compiled Rust
+        # code and nothing else. Group CI variable.
+        MBX_CACHE_TOKEN = variables.MBX_CACHE_TOKEN or "";
         SLACK_SIGNING_SECRET = variables.SLACK_SIGNING_SECRET;
         SLACK_BOT_TOKEN = variables.SLACK_BOT_TOKEN;
         # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
@@ -83,8 +86,8 @@ in
         # never the GitLab, Slack or database credentials above. The id
         # changes when that home is deleted and made again.
         RIG_AGENT_RUNTIME_SECRETS = builtins.concatStringsSep ";" [
-          "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL,OPENROUTER_API_KEY,HUNT_TOKEN"
-          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL,OPENROUTER_API_KEY,HUNT_TOKEN"
+          "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL,OPENROUTER_API_KEY,HUNT_TOKEN,MBX_CACHE_TOKEN"
+          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL,OPENROUTER_API_KEY,HUNT_TOKEN,MBX_CACHE_TOKEN"
           "operator|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN"
           "trigger:slack-agent:slack:webhooks/slack|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_BOT_TOKEN"
           "operator|repo.slopkit.dev/heckle-moderator=DEEPSEEK_API_KEY,HECKLE_WEBHOOK_SECRET,HECKLE_CALLBACK_SECRET"
@@ -108,7 +111,7 @@ in
         # below opens them. Push cannot pass the downward API's status.hostIP,
         # so the node's addresses are listed. GitLab and the registry resolve
         # to omega's ingress (192.168.8.100) inside the pod, which serves every
-        # LAN-only host too, so it stays blocked (but for Pile's tester, below):
+        # LAN-only host too, so it stays blocked (but for Agency's roles, below):
         # sessions get their public (Cloudflare) addresses instead. Cloudflare caps a request body at
         # 100 MB, so a session cannot push a larger registry layer.
         RIG_SESSION_NET_DENY = "51.255.95.233/32;[2001:41d0:1004:25e9::/64]";
@@ -139,12 +142,15 @@ in
               "51.255.95.233/32:tcp:80,443"
               "[2001:41d0:1004:25e9::1/128]:tcp:80,443"
             ]
-            # Pile's tester compiles what it tries, and the Rust cache
+            # Every Agency role may compile, and the Rust cache
             # (mbx-cache.techtailors.net) is behind omega's ingress. This opens
-            # every other LAN-only host there to that one role too: the user's
-            # choice of 2026-12-31. Do not widen it to another role without asking.
-            # The /32 also lets the session look up names that point there.
-            ++ [ "${pile}|repo.slopkit.dev/agency-pile-tester=192.168.8.100/32:tcp:443" ]
+            # every other LAN-only host there to them too: the user's choice of
+            # 2027-01-02 (Pile's tester alone before). Do not widen it to other
+            # agents or to hosted tenants without asking. The /32 also lets the
+            # session look up names that point there.
+            ++ map (tenant: "${tenant}|repo.slopkit.dev/agency-*=192.168.8.100/32:tcp:443") (
+              tenants ++ [ pile ]
+            )
             ++ (
               if preview then
                 [ ]

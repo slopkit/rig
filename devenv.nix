@@ -85,6 +85,10 @@ in
     # only when one is exported (MBX_REMOTE_TOKEN, the `slopkit` group read
     # token). Without one, mbx keeps to the local cache in ~/.cache/mbx instead of
     # logging a 401 per compiler action.
+    # An agent session has that token as MBX_CACHE_TOKEN, the name CI uses.
+    if [ -n "''${MBX_CACHE_TOKEN:-}" ]; then
+      export MBX_REMOTE_TOKEN="''${MBX_REMOTE_TOKEN:-$MBX_CACHE_TOKEN}"
+    fi
     if [ -n "''${MBX_REMOTE_TOKEN:-}" ]; then
       export MBX_REMOTE_URL="''${MBX_REMOTE_URL:-https://mbx-cache.techtailors.net}"
       export MBX_REMOTE_NAMESPACE="''${MBX_REMOTE_NAMESPACE:-slopkit/rig}"
