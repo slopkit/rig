@@ -1,0 +1,1 @@
+A careful hook blocks destructive shell commands (force-push, reset --hard over work, rm -r outside scratch, SQL DELETE/DROP/TRUNCATE, kubectl or cloud deletes): do not work around it; the hook cannot see database or MCP tools or SQL in files, so count the rows and get a human yes (mr_ask_human) before any DELETE, DROP or TRUNCATE there too.
