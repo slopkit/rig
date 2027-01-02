@@ -95,7 +95,8 @@ layout shift from a banner prepended after 300 ms, headless, with no network.
   `tool.before` to `PreToolUse` with matcher `*`; non-shell tools get `{}`.
   `layers/opencode/files.nix` runs it from `execute.before` with
   `KIT_HOOK_META` and blocks the call on a non-zero exit.
-- **Compose.** Nothing. The package carries its own tools.
+- **Compose.** Nothing. The package carries its own tools; `careful-demo`
+  composes `layers.git` for its proof prompt (see Acceptance).
 - **State.** `check-careful.sh` reads optional user rules from
   `${GSTACK_HOME:-$HOME/.gstack}/careful-patterns.txt`. The layer ships none.
   The hook script makes no network call.
@@ -115,15 +116,20 @@ layout shift from a banner prepended after 300 ms, headless, with no network.
     `chromium_headless_shell` (revision 1255 at rig's lock) and Playwright's
     ffmpeg (revision 1013), which `recordVideo` needs.
   - A `layout-shift-tools` package (`pkgs.runCommand`) that links
-    `share/node_modules -> ${pkgs.playwright-test}/lib/node_modules` (holds
+    `lib/node_modules -> ${pkgs.playwright-test}/lib/node_modules` (holds
     `playwright-core`, `playwright` and `@playwright/test`) and
-    `share/playwright-browsers -> ${browsers}`, so both ride in the root's
-    closure the way `diagram-design-python` carries its browsers.
+    `lib/playwright-browsers -> ${browsers}`. `modules/agent/session-root.nix`
+    links only `/bin`, `/usr`, `/lib` and `/etc` of a package (plus its
+    `sessionRootLinks`), so a `share/` link never reaches the session root and
+    both stores would drop out of its closure; under `lib/` they ride in the
+    root's closure the way `diagram-design-python` carries its browsers. A
+    wrapped `bin/` node, the other option, would collide with `layers.node`'s
+    `bin/node`.
   - `pkgs.ffmpeg-headless` for the side-by-side `hstack` command in Phase 6.
 - **Compose.** `layers.node` (the harness is a Node script).
 - **Settings.** Non-secret, non-required `secrets` entries with defaults, as
   `layers/diagram-design` does:
-  - `NODE_PATH = "${tools}/share/node_modules"`. `require('playwright-core')`
+  - `NODE_PATH = "${tools}/lib/node_modules"`. `require('playwright-core')`
     resolves through it; ESM `import` does not read `NODE_PATH`, which the
     `AGENTS.md` line says.
   - `PLAYWRIGHT_BROWSERS_PATH = "${browsers}"`.
@@ -163,15 +169,28 @@ agent, a root check and a recording.
     input fails the check.
   - `bundled-layout-shift-layer`: compose is `node`; exactly one skill with
     `repo = "emilkowalski/skills"`, `skill = "fix-layout-shift"` and the rev
-    and hash below; the three `secrets` defaults point at store paths in the
-    root's closure; a CommonJS script launches Chromium headless from
-    `NODE_PATH` and `PLAYWRIGHT_BROWSERS_PATH` and reads a non-zero
-    `layout-shift` entry from a page that prepends a block after 300 ms.
+    and hash below; `layout-shift-tools` is in `packages` and links
+    `lib/node_modules` and `lib/playwright-browsers`, so both stores are in
+    the session root's closure, and the three `secrets` defaults name paths
+    inside it; a CommonJS script launches Chromium headless from `NODE_PATH`
+    and `PLAYWRIGHT_BROWSERS_PATH` and reads a non-zero `layout-shift` entry
+    from a page that prepends a block after 300 ms.
   - `bun run test:nix` (`nix flake check`) passes.
 - Demo agents `agents/careful-demo` and `agents/layout-shift-demo`, each
   composing its layer with `opencode` and `openrouter`,
-  `models.default = "openrouter/z-ai/glm-5.3:free"`, and added to the
-  `onFreeModel` list check in the root `flake.nix`.
+  `models.default = "openrouter/z-ai/glm-5.3:free"`. Their root `flake.nix`
+  checks pin the resolved compose string:
+  - `careful-demo`: `base,git,careful,opencode,openrouter`. The demo composes
+    `layers.git` as well: `layers.base` and `opencode` bring no git, and the
+    hook's `runtimeInputs` reach only the hook, so the proof prompt's scratch
+    repo, bare remote, `git reset --hard` and force-push would have no git.
+    `layers.careful`'s own compose stays empty.
+  - `layout-shift-demo`: `base,node,layout-shift,opencode,openrouter,python`.
+    The demo composes `layers.python` as well, for the fixture server, the
+    same demo-only exception as `layers.git` in `careful-demo`.
+- Both demos go into the `onFreeModel` list check in the root `flake.nix` in
+  sorted order:
+  `archify-demo,careful-demo,cinetic-demo,diagram-design-demo,layout-shift-demo,marketing-skills-demo,pile-demo,ponytail-demo,rea-demo`.
 - **Proof video**, one per demo. Record with `asciinema rec`, commit the casts
   to `docs/recordings/careful-demo.cast` and
   `docs/recordings/layout-shift-demo.cast`, render each with `agg` (nixpkgs
@@ -186,7 +205,7 @@ agent, a root check and a recording.
     inserted above a button after a delay and a web font without a fallback
     metric. The recording shows the skill loading, the harness run, the
     report table with CLS before and after, and `ffmpeg` writing
-    `compare/*.mp4`. The demo composes `layers.python` too, for the server.
+    `compare/*.mp4`.
 - No shipped agent other than the two demos composes the new layers.
 
 ## Implementation Decisions
